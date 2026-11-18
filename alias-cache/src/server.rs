@@ -270,7 +270,7 @@ async fn handle_connection(
                     Err(error) => {
                         write_frame(
                             &mut stream,
-                            Frame::error(format!("ERR {error}")),
+                            crate::protocol::error_frame(&error),
                             resp_version,
                         )
                         .await?;
@@ -291,11 +291,11 @@ async fn handle_connection(
                                 let mut state = node_state.lock().await;
                                 match state.execute(request) {
                                     Ok(response) => response,
-                                    Err(error) => Frame::error(format!("ERR {error}")),
+                                    Err(error) => crate::protocol::error_frame(error),
                                 }
                             }
                         }
-                        Err(error) => Frame::error(format!("ERR {error}")),
+                        Err(error) => crate::protocol::error_frame(error),
                     };
                     write_frame(&mut stream, response, resp_version).await?;
                 }
@@ -340,7 +340,7 @@ async fn handle_raft_connection(
                     Err(error) => {
                         write_frame(
                             &mut stream,
-                            Frame::error(format!("ERR {error}")),
+                            crate::protocol::error_frame(&error),
                             resp_version,
                         )
                         .await?;
@@ -482,7 +482,7 @@ async fn handle_raft_connection(
                             )
                             .await
                         }
-                        Err(error) => Frame::error(format!("ERR {error}")),
+                        Err(error) => crate::protocol::error_frame(error),
                     };
                     buffer_response(&mut stream, &mut output, &response, resp_version).await?;
                 }
@@ -834,7 +834,7 @@ async fn handle_transaction_command(
                 }
                 Frame::simple_string("OK")
             }
-            Err(error) => Frame::error(format!("ERR {error}")),
+            Err(error) => crate::protocol::error_frame(error),
         };
     }
     if let Some(requests) = transaction {
@@ -880,9 +880,9 @@ async fn execute_transaction_with_tls(
         .await
         {
             Ok(response) => response,
-            Err(error) => Frame::error(format!("ERR {error}")),
+            Err(error) => crate::protocol::error_frame(error),
         },
-        Err(error) => Frame::error(format!("ERR {error}")),
+        Err(error) => crate::protocol::error_frame(error),
     }
 }
 
@@ -933,7 +933,7 @@ async fn execute_read_run_with_tls(
                             tls_connector.clone(),
                         )
                         .await
-                        .unwrap_or_else(|error| Frame::error(format!("ERR {error}"))),
+                        .unwrap_or_else(crate::protocol::error_frame),
                     );
                 }
                 return Ok(frames);
@@ -958,7 +958,7 @@ async fn execute_read_run_with_tls(
                     let (_, response) = state_machine
                         .prepare_request_live(request, write_time, Some(request_id))
                         .await
-                        .map_err(|error| Frame::error(format!("ERR {error}")))?;
+                        .map_err(crate::protocol::error_frame)?;
                     Ok::<_, Frame>(response)
                 })
             })
@@ -991,10 +991,10 @@ async fn execute_client_command_with_tls(
             .await
             {
                 Ok(response) => response,
-                Err(error) => Frame::error(format!("ERR {error}")),
+                Err(error) => crate::protocol::error_frame(error),
             }
         }
-        Err(error) => Frame::error(format!("ERR {error}")),
+        Err(error) => crate::protocol::error_frame(error),
     }
 }
 
@@ -2435,7 +2435,7 @@ mod tests {
         assert_eq!(frames.next_frame(&mut client).await, Frame::Integer(15));
         assert_eq!(
             frames.next_frame(&mut client).await,
-            Frame::error("ERR protocol error: value is not an integer or out of range")
+            Frame::error("ERR value is not an integer or out of range")
         );
         assert_eq!(frames.next_frame(&mut client).await, Frame::Integer(17));
         assert_eq!(

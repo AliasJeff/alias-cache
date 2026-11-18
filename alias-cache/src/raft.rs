@@ -6589,7 +6589,7 @@ mod tests {
             batch_response,
             ClientBatchOutcome::Applied(vec![
                 Frame::Integer(2),
-                Frame::error("ERR protocol error: value is not an integer or out of range"),
+                Frame::error("ERR value is not an integer or out of range"),
                 Frame::Integer(5),
             ])
         );

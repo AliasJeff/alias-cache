@@ -16,7 +16,10 @@ pub enum Error {
         source: io::Error,
     },
 
-    #[error("protocol error: {0}")]
+    /// A reply-bound error. The message is the full Redis error text with
+    /// its own code (`WRONGTYPE ...`) or without one, in which case the
+    /// reply layer adds `ERR`.
+    #[error("{0}")]
     Protocol(String),
 
     #[error("server error: {0}")]

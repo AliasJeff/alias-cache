@@ -803,6 +803,41 @@ impl Request {
     }
 }
 
+/// Error codes that pass through to the wire as written. Anything else
+/// is an unclassed message and gets the generic `ERR` code.
+const ERROR_CODES: &[&str] = &[
+    "ERR",
+    "WRONGTYPE",
+    "NOAUTH",
+    "WRONGPASS",
+    "NOSCRIPT",
+    "EXECABORT",
+    "OOM",
+    "MOVED",
+    "ASK",
+    "BUSYGROUP",
+    "NOPERM",
+    "LOADING",
+    "READONLY",
+    "NOGOODANNOY",
+    "INDEXOUTOFRANGE",
+    "NOTBUSY",
+];
+
+/// Build a client error reply from a message, adding `ERR` unless the
+/// message already carries an error code.
+pub fn error_frame(message: impl std::fmt::Display) -> Frame {
+    let message = message.to_string();
+    let coded = message
+        .split_once(' ')
+        .is_some_and(|(code, _)| ERROR_CODES.contains(&code));
+    if coded {
+        Frame::error(message)
+    } else {
+        Frame::error(format!("ERR {message}"))
+    }
+}
+
 pub fn command_from_frame(frame: Frame) -> Result<Request> {
     let Frame::Array(values) = frame else {
         return Err(Error::protocol("command must be a RESP array"));
@@ -833,6 +868,57 @@ mod tests {
 
     fn decode(input: &[u8]) -> Result<Vec<Frame>> {
         Decoder::new(ProtocolLimits::default()).push(input)
+    }
+
+    #[test]
+    fn error_replies_carry_exactly_one_code() {
+        assert_eq!(
+            error_frame("WRONGTYPE Operation against a key holding the wrong kind of value"),
+            Frame::error("WRONGTYPE Operation against a key holding the wrong kind of value")
+        );
+        assert_eq!(
+            error_frame("OOM command not allowed when used memory > 'maxmemory'"),
+            Frame::error("OOM command not allowed when used memory > 'maxmemory'")
+        );
+        // Uppercase words that are not error codes still get the generic one.
+        assert_eq!(
+            error_frame("SET expiration options are invalid"),
+            Frame::error("ERR SET expiration options are invalid")
+        );
+        assert_eq!(
+            error_frame("ERR wrong number of arguments for 'set' command"),
+            Frame::error("ERR wrong number of arguments for 'set' command")
+        );
+    }
+
+    #[test]
+    fn command_names_are_normalized_to_uppercase() {
+        for (spelled, expected) in [("hgetall", "HGETALL"), ("GeT", "GET"), ("SET", "SET")] {
+            let input = format!("*2\r\n${}\r\n{}\r\n$1\r\nk\r\n", spelled.len(), spelled);
+            let frames = decode(input.as_bytes()).unwrap();
+            assert_eq!(
+                command_from_frame(frames.into_iter().next().unwrap()).unwrap(),
+                Request::Command(vec![
+                    Bytes::copy_from_slice(expected.as_bytes()),
+                    Bytes::from_static(b"k"),
+                ]),
+                "{spelled}"
+            );
+        }
+    }
+
+    #[test]
+    fn verbatim_strings_lose_their_prefix_on_resp2() {
+        let frame = Frame::VerbatimString {
+            format: Bytes::from_static(b"txt"),
+            data: Bytes::from_static(b"# Health\n"),
+        };
+        let mut resp2 = BytesMut::new();
+        frame.encode_for(RespVersion::Resp2, &mut resp2).unwrap();
+        assert_eq!(resp2, b"$9\r\n# Health\n\r\n".as_slice());
+        let mut resp3 = BytesMut::new();
+        frame.encode_for(RespVersion::Resp3, &mut resp3).unwrap();
+        assert_eq!(resp3, b"=13\r\ntxt:# Health\n\r\n".as_slice());
     }
 
     #[test]

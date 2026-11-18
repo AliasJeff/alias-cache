@@ -24,9 +24,14 @@ const OVERFLOW: &str = "ERR increment or decrement would overflow";
 /// a read observe a stale value, and a read command listed here would only
 /// lose concurrency, never correctness.
 pub fn is_replicated_write(command: &[u8]) -> bool {
-    WRITES
+    command_spec(command).is_some_and(|(_, _, _, write)| *write)
+}
+
+/// The table row for a command name, matched case-insensitively.
+fn command_spec(command: &[u8]) -> Option<&'static (&'static [u8], usize, usize, bool)> {
+    COMMANDS
         .iter()
-        .any(|candidate| command.eq_ignore_ascii_case(candidate))
+        .find(|(name, ..)| command.eq_ignore_ascii_case(name))
 }
 
 /// Whether a write is safe to combine into a bounded batch RPC.
@@ -77,47 +82,96 @@ pub fn batchable_write_has_bounded_response(command: &[u8], request: &Request) -
     true
 }
 
-/// Replicated write commands, mirroring the write arms of
-/// `prepare_request_inner` one-to-one.
-const WRITES: &[&[u8]] = &[
-    b"SET",
-    b"DEL",
-    b"MSET",
-    b"INCRBY",
-    b"INCR",
-    b"DECR",
-    b"DECRBY",
-    b"SETEX",
-    b"SETNX",
-    b"APPEND",
-    b"HSET",
-    b"HMSET",
-    b"HSETNX",
-    b"HINCRBY",
-    b"HDEL",
-    b"LPUSH",
-    b"RPUSH",
-    b"LPOP",
-    b"RPOP",
-    b"LREM",
-    b"LSET",
-    b"LTRIM",
-    b"SADD",
-    b"SREM",
-    b"SPOP",
-    b"ZADD",
-    b"ZINCRBY",
-    b"ZREM",
-    b"EXPIRE",
-    b"PEXPIRE",
-    b"PERSIST",
-    b"SETBIT",
-    b"BITOP",
-    b"BF.RESERVE",
-    b"BF.ADD",
-    b"XADD",
-    b"XDEL",
-    b"XTRIM",
+/// Argument-count bounds for one command, counted with the command name.
+const ANY_ARGS: usize = usize::MAX;
+
+/// One row per command the state machine dispatches: the argument-count
+/// bounds checked before any executor indexes into the arguments, and
+/// whether the command writes. The write flag is the single source for
+/// pipeline routing: a command cannot become dispatchable without being
+/// classified here.
+const COMMANDS: &[(&[u8], usize, usize, bool)] = &[
+    (b"GET", 2, 2, false),
+    (b"SET", 3, ANY_ARGS, true),
+    (b"DEL", 2, ANY_ARGS, true),
+    (b"EXISTS", 2, ANY_ARGS, false),
+    (b"MGET", 2, ANY_ARGS, false),
+    (b"MSET", 3, ANY_ARGS, true),
+    (b"INCRBY", 3, 3, true),
+    (b"INCR", 2, 2, true),
+    (b"DECR", 2, 2, true),
+    (b"DECRBY", 3, 3, true),
+    (b"SETEX", 4, 4, true),
+    (b"SETNX", 3, 3, true),
+    (b"APPEND", 3, 3, true),
+    (b"STRLEN", 2, 2, false),
+    (b"SETBIT", 4, 4, true),
+    (b"GETBIT", 3, 3, false),
+    (b"BITCOUNT", 2, 5, false),
+    (b"BITPOS", 3, 5, false),
+    (b"BITOP", 4, ANY_ARGS, true),
+    (b"BF.RESERVE", 4, 4, true),
+    (b"BF.ADD", 3, 3, true),
+    (b"BF.EXISTS", 3, 3, false),
+    (b"BF.INFO", 2, 3, false),
+    (b"XADD", 5, ANY_ARGS, true),
+    (b"XLEN", 2, 2, false),
+    (b"XRANGE", 4, 6, false),
+    (b"XDEL", 3, ANY_ARGS, true),
+    (b"XTRIM", 4, 4, true),
+    (b"HSET", 4, ANY_ARGS, true),
+    (b"HMSET", 4, ANY_ARGS, true),
+    (b"HSETNX", 4, 4, true),
+    (b"HINCRBY", 4, 4, true),
+    (b"HDEL", 3, ANY_ARGS, true),
+    (b"HGET", 3, 3, false),
+    (b"HMGET", 3, ANY_ARGS, false),
+    (b"HGETALL", 2, 2, false),
+    (b"HKEYS", 2, 2, false),
+    (b"HVALS", 2, 2, false),
+    (b"HLEN", 2, 2, false),
+    (b"HEXISTS", 3, 3, false),
+    (b"LPUSH", 3, ANY_ARGS, true),
+    (b"RPUSH", 3, ANY_ARGS, true),
+    (b"LPOP", 2, 3, true),
+    (b"RPOP", 2, 3, true),
+    (b"LINDEX", 3, 3, false),
+    (b"LRANGE", 4, 4, false),
+    (b"LLEN", 2, 2, false),
+    (b"LREM", 4, 4, true),
+    (b"LSET", 4, 4, true),
+    (b"LTRIM", 4, 4, true),
+    (b"SADD", 3, ANY_ARGS, true),
+    (b"SREM", 3, ANY_ARGS, true),
+    (b"SPOP", 2, 3, true),
+    (b"SRANDMEMBER", 2, 3, false),
+    (b"HRANDFIELD", 2, 4, false),
+    (b"SMEMBERS", 2, 2, false),
+    (b"SISMEMBER", 3, 3, false),
+    (b"SCARD", 2, 2, false),
+    (b"SDIFF", 3, ANY_ARGS, false),
+    (b"SINTER", 3, ANY_ARGS, false),
+    (b"SUNION", 3, ANY_ARGS, false),
+    (b"ZADD", 4, ANY_ARGS, true),
+    (b"ZINCRBY", 4, 4, true),
+    (b"ZREM", 3, ANY_ARGS, true),
+    (b"ZSCORE", 3, 3, false),
+    (b"ZCARD", 2, 2, false),
+    (b"ZRANGE", 4, 5, false),
+    (b"ZREVRANGE", 4, 5, false),
+    (b"ZRANK", 3, 3, false),
+    (b"ZREVRANK", 3, 3, false),
+    (b"TYPE", 2, 2, false),
+    (b"DBSIZE", 1, 1, false),
+    (b"SCAN", 2, ANY_ARGS, false),
+    (b"HSCAN", 3, ANY_ARGS, false),
+    (b"SSCAN", 3, ANY_ARGS, false),
+    (b"ZSCAN", 3, ANY_ARGS, false),
+    (b"PEXPIRE", 3, 3, true),
+    (b"EXPIRE", 3, 3, true),
+    (b"TTL", 2, 2, false),
+    (b"PTTL", 2, 2, false),
+    (b"PERSIST", 2, 2, true),
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -514,6 +568,10 @@ fn request_memory_bytes(request: &Request) -> u64 {
         .sum()
 }
 
+/// Largest capacity BF.RESERVE accepts; the filter is allocated in full
+/// up front, so the bound keeps one command from allocating without limit.
+const MAX_BLOOM_CAPACITY: u64 = 100_000_000;
+
 /// Default capacity for BF.ADD on an unreserved key.
 const DEFAULT_BF_CAPACITY: u64 = 1_024;
 /// Default error-rate numerator over 1,000 (i.e. one percent).
@@ -688,9 +746,7 @@ impl StateMachine {
                             self.check_memory_with_limit(&operation, Some(limit))
                                 .is_err()
                         }) {
-                            Frame::error(
-                                "ERR protocol error: OOM command not allowed when used memory > 'maxmemory'",
-                            )
+                            Frame::error("OOM command not allowed when used memory > 'maxmemory'")
                         } else {
                             match self.apply(operation) {
                                 ApplyResult::Response(response) => response,
@@ -699,7 +755,7 @@ impl StateMachine {
                         }
                     }
                     Ok((None, response)) => response,
-                    Err(error) => Frame::error(format!("ERR {error}")),
+                    Err(error) => crate::protocol::error_frame(error),
                 };
                 self.cache_client_response(request_id, response.clone());
                 ApplyResult::Response(response)
@@ -963,8 +1019,10 @@ impl StateMachine {
                                             text.parse::<i64>().map_err(|_| NOT_INTEGER)
                                         }) {
                                         Ok(value) => value,
-                                        Err(message) => {
-                                            return ApplyResult::Response(Frame::error(message));
+                                        Err(error) => {
+                                            return ApplyResult::Response(
+                                                crate::protocol::error_frame(error),
+                                            );
                                         }
                                     }
                                 }
@@ -1569,8 +1627,8 @@ impl StateMachine {
                         .and_then(|text| text.parse::<i64>().map_err(|_| NOT_INTEGER))
                     {
                         Ok(value) => value,
-                        Err(message) => {
-                            return ApplyResult::Response(Frame::error(message));
+                        Err(error) => {
+                            return ApplyResult::Response(crate::protocol::error_frame(error));
                         }
                     },
                     Some(_) => return ApplyResult::Response(wrong_type_frame()),
@@ -1905,11 +1963,12 @@ impl StateMachine {
                         }
                         explicit
                     }
-                    None => {
-                        let ms = self.logical_time.max(last_id.0);
-                        let seq = if ms == last_id.0 { last_id.1 + 1 } else { 0 };
-                        (ms, seq)
-                    }
+                    None => match auto_stream_id(self.logical_time, last_id) {
+                        Ok(id) => id,
+                        Err(error) => {
+                            return ApplyResult::Response(crate::protocol::error_frame(error));
+                        }
+                    },
                 };
                 let entry_bytes = 16
                     + fields
@@ -2242,6 +2301,20 @@ impl StateMachine {
         let command = arguments
             .first()
             .ok_or_else(|| Error::protocol("command array must not be empty"))?;
+        // Name and arity come from the table before any executor runs, so
+        // no client input can index past its argument list.
+        let Some((name, min_args, max_args, _)) = command_spec(command) else {
+            return Err(Error::protocol(format!(
+                "ERR unknown command '{}'",
+                String::from_utf8_lossy(command)
+            )));
+        };
+        if arguments.len() < *min_args || arguments.len() > *max_args {
+            return Err(Error::protocol(format!(
+                "ERR wrong number of arguments for '{}' command",
+                String::from_utf8_lossy(name).to_ascii_lowercase()
+            )));
+        }
         if command.eq_ignore_ascii_case(b"GET") {
             return self.execute_get(arguments);
         }
@@ -3153,6 +3226,11 @@ impl StateMachine {
         if capacity == 0 {
             return Err(Error::protocol("ERR capacity must be positive"));
         }
+        if capacity > MAX_BLOOM_CAPACITY {
+            return Err(Error::protocol(
+                "ERR capacity must be not greater than 100000000",
+            ));
+        }
         if self
             .values
             .get(&key)
@@ -3257,6 +3335,7 @@ impl StateMachine {
         expect_arity("SETBIT", &arguments, 4)?;
         let key = arguments[1].clone();
         let offset = parse_bit_offset(&arguments[2])?;
+        check_bit_offset(offset)?;
         let bit = match arguments[3].as_ref() {
             b"0" => false,
             b"1" => true,
@@ -3277,6 +3356,7 @@ impl StateMachine {
         expect_arity("GETBIT", &arguments, 3)?;
         let key = arguments[1].clone();
         let offset = parse_bit_offset(&arguments[2])?;
+        check_bit_offset(offset)?;
         let bit = self
             .bitmap_bytes(&key)?
             .and_then(|bytes| bytes.get((offset / 8) as usize).copied())
@@ -3293,7 +3373,9 @@ impl StateMachine {
             ));
         }
         let bytes = self.bitmap_bytes(&arguments[1])?.unwrap_or_default();
-        let count = if arguments.len() >= 4 {
+        let count = if arguments.len() >= 4 && bytes.is_empty() {
+            0
+        } else if arguments.len() >= 4 {
             let start = parse_signed_i64(&arguments[2], "BITCOUNT")?;
             let end = parse_signed_i64(&arguments[3], "BITCOUNT")?;
             let (start, end) = resolve_byte_range(start, end, bytes.len())?;
@@ -3373,6 +3455,7 @@ impl StateMachine {
         Ok(Some((ms, seq)))
     }
 
+    /// XTRIM threshold parse shared with the preview's arithmetic.
     /// Render an ID as `ms-seq`.
     fn stream_id_text(id: (u64, u64)) -> Bytes {
         Bytes::from(format!("{}-{}", id.0, id.1))
@@ -3423,9 +3506,7 @@ impl StateMachine {
                 // (max(logical_ms, last_ms), last_seq + 1) within the same
                 // millisecond. The old preview hardcoded seq 1, so the
                 // second auto append in one logical tick diverged.
-                let (last_ms, last_seq) = self.stream_last_id(&key);
-                let ms = self.logical_time.max(last_ms);
-                let seq = if ms == last_ms { last_seq + 1 } else { 0 };
+                let (ms, seq) = auto_stream_id(self.logical_time, self.stream_last_id(&key))?;
                 Frame::bulk_string(format!("{ms}-{seq}"))
             }
         };
@@ -3551,7 +3632,11 @@ impl StateMachine {
             },
             _ => 0,
         };
-        let removed = (current_len - max_len as i64).max(0);
+        let removed = if max_len >= current_len as u64 {
+            0
+        } else {
+            current_len - max_len as i64
+        };
         Ok((
             Some(Operation::StreamTrim {
                 key: arguments[1].clone(),
@@ -4523,7 +4608,7 @@ impl StateMachine {
                 },
             ));
         };
-        let count = parse_signed_i64(count_bytes, "SRANDMEMBER")?;
+        let count = parse_repetition_count(count_bytes)?;
         let Some(set) = set else {
             return Ok((None, Frame::Array(Vec::new())));
         };
@@ -4591,7 +4676,7 @@ impl StateMachine {
                 },
             ));
         };
-        let count = parse_signed_i64(count_bytes, "HRANDFIELD")?;
+        let count = parse_repetition_count(count_bytes)?;
         let Some(hash) = hash else {
             return Ok((None, Frame::Array(Vec::new())));
         };
@@ -4812,6 +4897,51 @@ static SAMPLER_NONCE: std::sync::atomic::AtomicU64 =
 fn read_sampler(key: &Bytes, logical_time: u64) -> DeterministicRng {
     let nonce = SAMPLER_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     DeterministicRng::new(key, logical_time ^ nonce.rotate_left(17))
+}
+
+/// Largest `count` for the with-repetition random commands. The reply
+/// carries one element per repetition, so the bound keeps a single command
+/// from allocating without limit.
+const MAX_REPETITIONS: i64 = 1_000_000;
+
+/// The next automatic stream ID: the clock millisecond (never below the
+/// last ID's) and, inside the same millisecond, the last sequence + 1.
+fn auto_stream_id(clock_ms: u64, last_id: (u64, u64)) -> Result<(u64, u64)> {
+    let ms = clock_ms.max(last_id.0);
+    if ms != last_id.0 {
+        return Ok((ms, 0));
+    }
+    last_id
+        .1
+        .checked_add(1)
+        .map(|seq| (ms, seq))
+        .ok_or_else(|| {
+            Error::protocol(
+                "ERR The stream has exhausted the last possible ID for the current millisecond",
+            )
+        })
+}
+
+/// Largest bit offset Redis accepts: 2^32 - 1, a 512 MB bitmap.
+const MAX_BIT_OFFSET: u64 = u32::MAX as u64;
+
+fn check_bit_offset(offset: u64) -> Result<()> {
+    if offset > MAX_BIT_OFFSET {
+        return Err(Error::protocol(
+            "ERR bit offset is not an integer or out of range",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_repetition_count(value: &Bytes) -> Result<i64> {
+    let count = parse_signed_i64(value, "count")?;
+    if count < -MAX_REPETITIONS {
+        return Err(Error::protocol(
+            "ERR value is out of range, must be positive",
+        ));
+    }
+    Ok(count)
 }
 
 fn parse_bit_offset(value: &Bytes) -> Result<u64> {
@@ -5198,6 +5328,201 @@ mod tests {
                 .map(|part| Bytes::copy_from_slice(part))
                 .collect(),
         )
+    }
+
+    /// States the probe walks: every key type at `k`, so each command
+    /// also hits its wrong-type, empty and overflow branches.
+    fn probe_seed(seed: usize) -> StateMachine {
+        let mut state = StateMachine::default();
+        let k: &[u8] = b"k";
+        let k2: &[u8] = b"k2";
+        match seed {
+            1 => {
+                let _ = state.execute_request(command(&[b"SET", k, b"1"]));
+                let _ = state.execute_request(command(&[b"SET", k2, b"abc"]));
+            }
+            2 => {
+                let _ = state.execute_request(command(&[b"RPUSH", k, b"a", b"b", b"c"]));
+                let _ = state.execute_request(command(&[b"RPUSH", k2, b"a"]));
+            }
+            3 => {
+                let _ = state.execute_request(command(&[b"SADD", k, b"a", b"b", b"c", b"d"]));
+                let _ = state.execute_request(command(&[b"SADD", k2, b"a"]));
+            }
+            4 => {
+                let _ = state.execute_request(command(&[b"HSET", k, b"a", b"1", b"b", b"2"]));
+                let _ = state.execute_request(command(&[b"HSET", k2, b"a", b"1"]));
+            }
+            5 => {
+                let _ = state.execute_request(command(&[b"ZADD", k, b"1", b"a", b"2", b"b"]));
+                let _ = state.execute_request(command(&[b"ZADD", k2, b"1", b"a"]));
+            }
+            6 => {
+                let _ = state.execute_request(command(&[b"XADD", k, b"1-0", b"f", b"v"]));
+                let _ = state.execute_request(command(&[b"XADD", k2, b"1-0", b"f", b"v"]));
+            }
+            7 => {
+                let _ = state.execute_request(command(&[b"BF.ADD", k, b"a"]));
+                let _ = state.execute_request(command(&[b"BF.ADD", k2, b"a"]));
+            }
+            8 => {
+                let _ = state.execute_request(command(&[b"SET", k, b"\xff\x0f\x00"]));
+                let _ = state.execute_request(command(&[b"SET", k2, b"\x80"]));
+            }
+            9 => {
+                let _ = state.execute_request(command(&[b"SET", k, b"9223372036854775807"]));
+                let _ = state.execute_request(command(&[b"SET", k2, b"-9223372036854775808"]));
+            }
+            _ => {}
+        }
+        state
+    }
+
+    /// Invocations the generic probes do not reach; each must prepare into
+    /// an operation.
+    const WRITE_PROBES: &[&[&[u8]]] = &[
+        &[b"BF.RESERVE", b"probe-bloom", b"0.01", b"100"],
+        &[b"BITOP", b"AND", b"probe-dest", b"probe-a", b"probe-b"],
+        &[b"LREM", b"probe-list", b"1", b"a"],
+        &[b"XTRIM", b"probe-stream", b"MAXLEN", b"1"],
+        &[b"PERSIST", b"probe-ttl"],
+    ];
+
+    #[test]
+    fn no_client_input_can_panic_the_state_machine() {
+        const TOKENS: &[&[u8]] = &[
+            b"k",
+            b"0",
+            b"1",
+            b"-1",
+            b"2",
+            b"9223372036854775807",
+            b"-9223372036854775808",
+            b"18446744073709551615",
+            b"1.5",
+            b"a",
+            b"*",
+            b"-",
+            b"+",
+            b"EX",
+            b"PX",
+            b"GET",
+            b"COUNT",
+            b"WITHSCORES",
+            b"MATCH",
+            b"LIMIT",
+            b"NX",
+            b"0-0",
+            b"k2",
+            b"1-1",
+            b"MAXLEN",
+            b"BYSCORE",
+        ];
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let mut panics = Vec::new();
+        let mut produced_writes = std::collections::BTreeSet::new();
+        for seed in 0..10 {
+            for (name, ..) in COMMANDS {
+                for argc in 0..=8_usize {
+                    for offset in 0..TOKENS.len() {
+                        let mut state = probe_seed(seed);
+                        let mut arguments = vec![Bytes::from_static(name)];
+                        if argc >= 2 {
+                            // The typed seed key always lands in the key slot.
+                            arguments.push(Bytes::from_static(b"k"));
+                        }
+                        for index in 2..argc {
+                            arguments
+                                .push(Bytes::from_static(TOKENS[(offset + index) % TOKENS.len()]));
+                        }
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match state
+                                .prepare_request_inner(Request::Command(arguments))
+                            {
+                                Ok((Some(operation), _)) => {
+                                    produced_writes
+                                        .insert(String::from_utf8_lossy(name).into_owned());
+                                    state.apply(operation)
+                                }
+                                Ok((None, frame)) => ApplyResult::Response(frame),
+                                Err(_) => ApplyResult::NoResponse,
+                            }));
+                        if outcome.is_err() {
+                            panics.push(format!(
+                                "{} seed={seed} argc={argc} offset={offset}",
+                                String::from_utf8_lossy(name)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        std::panic::set_hook(previous_hook);
+        assert!(panics.is_empty(), "client input that panics: {panics:#?}");
+
+        // Routing follows the table's write flag, so the flag must match
+        // what the dispatcher really does: anything that prepares into an
+        // operation is a write, and every write must be reachable.
+        for probe in WRITE_PROBES {
+            let mut state = probe_seed(0);
+            let _ = state.execute_request(command(&[b"SET", b"probe-a", b"\xff"]));
+            let _ = state.execute_request(command(&[b"SET", b"probe-b", b"\x0f"]));
+            let _ = state.execute_request(command(&[b"RPUSH", b"probe-list", b"a", b"b"]));
+            let _ = state.execute_request(command(&[b"XADD", b"probe-stream", b"1-0", b"f", b"v"]));
+            let _ = state.execute_request(command(&[b"SET", b"probe-ttl", b"v", b"EX", b"100"]));
+            let (operation, _) =
+                state
+                    .prepare_request_inner(command(probe))
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "{} must prepare: {error}",
+                            String::from_utf8_lossy(probe[0])
+                        )
+                    });
+            assert!(
+                operation.is_some(),
+                "{} must produce an operation",
+                String::from_utf8_lossy(probe[0])
+            );
+            produced_writes.insert(String::from_utf8_lossy(probe[0]).into_owned());
+        }
+        let table_writes: std::collections::BTreeSet<String> = COMMANDS
+            .iter()
+            .filter(|(_, _, _, write)| *write)
+            .map(|(name, ..)| String::from_utf8_lossy(name).into_owned())
+            .collect();
+        assert_eq!(
+            produced_writes
+                .difference(&table_writes)
+                .collect::<Vec<_>>(),
+            Vec::<&String>::new(),
+            "commands that write but are not flagged as writes"
+        );
+        assert_eq!(
+            table_writes
+                .difference(&produced_writes)
+                .collect::<Vec<_>>(),
+            Vec::<&String>::new(),
+            "flagged writes that never produced an operation"
+        );
+
+        let mut names: Vec<String> = COMMANDS
+            .iter()
+            .map(|(name, ..)| String::from_utf8_lossy(name).into_owned())
+            .collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), COMMANDS.len(), "duplicate command rows");
+        assert!(
+            COMMANDS.iter().all(|(name, min, max, _)| {
+                name.iter()
+                    .all(|byte| byte.is_ascii_uppercase() || *byte == b'.')
+                    && min <= max
+                    && *min >= 1
+            }),
+            "command rows must be uppercase with a sane arity range"
+        );
     }
 
     #[test]
@@ -8179,7 +8504,7 @@ mod tests {
             vec![
                 Frame::simple_string("OK"),
                 Frame::Integer(12),
-                Frame::error("ERR protocol error: value is not an integer or out of range"),
+                Frame::error("ERR value is not an integer or out of range"),
                 Frame::Integer(15),
                 Frame::Null,
             ]
@@ -8331,9 +8656,7 @@ mod tests {
             vec![
                 Frame::simple_string("OK"),
                 Frame::simple_string("OK"),
-                Frame::error(
-                    "ERR protocol error: OOM command not allowed when used memory > 'maxmemory'"
-                ),
+                Frame::error("OOM command not allowed when used memory > 'maxmemory'"),
             ]
         );
         assert_eq!(follower.memory_usage(), 4);
@@ -8387,9 +8710,7 @@ mod tests {
             vec![
                 Frame::simple_string("OK"),
                 Frame::simple_string("OK"),
-                Frame::error(
-                    "ERR protocol error: OOM command not allowed when used memory > 'maxmemory'"
-                ),
+                Frame::error("OOM command not allowed when used memory > 'maxmemory'"),
             ]
         );
         assert_eq!(follower.memory_usage(), 4);
@@ -8849,6 +9170,166 @@ mod tests {
             "APPLY-BENCH: {rounds} sets on 400k-key state in {elapsed:?} ({:.0} ops/s, {:.1}us/op)",
             rounds as f64 / elapsed.as_secs_f64(),
             elapsed.as_micros() as f64 / rounds as f64
+        );
+    }
+
+    #[test]
+    fn malformed_commands_are_rejected_before_they_can_panic_apply() {
+        // A short SET used to index past its arguments inside apply, on
+        // every replica, because the batch path re-prepares at apply.
+        let mut state = StateMachine::default();
+        let short = command(&[b"SET", b"key"]);
+        assert_eq!(
+            state
+                .prepare_request_inner(short.clone())
+                .unwrap_err()
+                .to_string(),
+            "ERR wrong number of arguments for 'set' command"
+        );
+        let response = state.apply(Operation::ClientBatch {
+            request_id: 7,
+            request: short,
+            write_time: 1,
+            max_memory: None,
+            max_batch_memory: u64::MAX,
+        });
+        assert_eq!(
+            response,
+            ApplyResult::Response(Frame::error(
+                "ERR wrong number of arguments for 'set' command"
+            ))
+        );
+        assert_eq!(
+            state
+                .prepare_request_inner(command(&[b"GET", b"a", b"b"]))
+                .unwrap_err()
+                .to_string(),
+            "ERR wrong number of arguments for 'get' command"
+        );
+        assert_eq!(
+            state
+                .prepare_request_inner(command(&[b"NOPE"]))
+                .unwrap_err()
+                .to_string(),
+            "ERR unknown command 'NOPE'"
+        );
+    }
+
+    #[test]
+    fn allocations_sized_by_client_arguments_are_bounded() {
+        let mut state = StateMachine::default();
+        // One command must not be able to ask for gigabytes at apply.
+        for request in [
+            command(&[b"SETBIT", b"k", b"4294967296", b"1"]),
+            command(&[b"GETBIT", b"k", b"18446744073709551615"]),
+        ] {
+            assert_eq!(
+                state
+                    .prepare_request_inner(request)
+                    .unwrap_err()
+                    .to_string(),
+                "ERR bit offset is not an integer or out of range"
+            );
+        }
+        assert_eq!(
+            state
+                .prepare_request_inner(command(&[b"BF.RESERVE", b"k", b"0.01", b"100000001"]))
+                .unwrap_err()
+                .to_string(),
+            "ERR capacity must be not greater than 100000000"
+        );
+        assert!(
+            state
+                .prepare_request_inner(command(&[b"BF.RESERVE", b"k", b"0.01", b"100000000"]))
+                .is_ok()
+        );
+        for request in [
+            command(&[b"SRANDMEMBER", b"k", b"-1000001"]),
+            command(&[b"HRANDFIELD", b"k", b"-9223372036854775808"]),
+        ] {
+            state
+                .execute_request(command(&[b"SET", b"k", b"v"]))
+                .unwrap();
+            assert_eq!(
+                state
+                    .prepare_request_inner(request)
+                    .unwrap_err()
+                    .to_string(),
+                "WRONGTYPE Operation against a key holding the wrong kind of value"
+            );
+        }
+        state
+            .execute_request(command(&[b"DEL", b"k", b"s", b"h"]))
+            .unwrap();
+        state
+            .execute_request(command(&[b"SADD", b"s", b"a"]))
+            .unwrap();
+        state
+            .execute_request(command(&[b"HSET", b"h", b"f", b"v"]))
+            .unwrap();
+        for request in [
+            command(&[b"SRANDMEMBER", b"s", b"-1000001"]),
+            command(&[b"HRANDFIELD", b"h", b"-9223372036854775808"]),
+        ] {
+            assert_eq!(
+                state
+                    .prepare_request_inner(request)
+                    .unwrap_err()
+                    .to_string(),
+                "ERR value is out of range, must be positive"
+            );
+        }
+        // BITCOUNT with a range on a missing key is zero, not a slice panic.
+        assert_eq!(
+            state
+                .prepare_request_inner(command(&[b"BITCOUNT", b"missing", b"0", b"1"]))
+                .unwrap()
+                .1,
+            Frame::Integer(0)
+        );
+    }
+
+    #[test]
+    fn xadd_reports_an_exhausted_sequence_instead_of_overflowing() {
+        let mut state = StateMachine::default();
+        state.apply(Operation::AdvanceTime { write_time: 5 });
+        state
+            .execute_request(command(&[
+                b"XADD",
+                b"s",
+                b"5-18446744073709551615",
+                b"f",
+                b"v",
+            ]))
+            .unwrap();
+        let exhausted = command(&[b"XADD", b"s", b"*", b"f", b"v"]);
+        assert_eq!(
+            state
+                .prepare_request_inner(exhausted.clone())
+                .unwrap_err()
+                .to_string(),
+            "ERR The stream has exhausted the last possible ID for the current millisecond"
+        );
+        assert_eq!(
+            state.apply(Operation::ClientBatch {
+                request_id: 9,
+                request: exhausted,
+                write_time: 5,
+                max_memory: None,
+                max_batch_memory: u64::MAX,
+            }),
+            ApplyResult::Response(Frame::error(
+                "ERR The stream has exhausted the last possible ID for the current millisecond"
+            ))
+        );
+        // One millisecond later the sequence starts over.
+        state.apply(Operation::AdvanceTime { write_time: 6 });
+        assert_eq!(
+            state
+                .execute_request(command(&[b"XADD", b"s", b"*", b"f", b"v"]))
+                .unwrap()
+                .1,
+            Frame::bulk_string("6-0")
         );
     }
 }
