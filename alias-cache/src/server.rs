@@ -351,8 +351,26 @@ async fn handle_raft_connection(
                 // submit them concurrently so one fsync batch covers the whole
                 // segment, then write replies back in request order. Segments
                 // with transaction or connection state stay strictly ordered.
-                let parsed: Vec<_> = frames.into_iter().map(command_from_frame).collect();
+                let mut parsed: Vec<_> = frames.into_iter().map(command_from_frame).collect();
+                // QUIT answers +OK and closes the connection; nothing
+                // queued behind it in the same segment runs.
+                let quit = parsed
+                    .iter()
+                    .position(|result| {
+                        matches!(
+                            result,
+                            Ok(crate::protocol::Request::Command(arguments))
+                                if arguments.len() == 1 && arguments[0].as_ref() == b"QUIT"
+                        )
+                    })
+                    .is_some_and(|index| {
+                        parsed.truncate(index + 1);
+                        true
+                    });
+                // An unauthenticated connection always takes the ordered
+                // path: that is where the NOAUTH gate lives.
                 let parallel = transaction.is_none()
+                    && (password.is_none() || authenticated)
                     && parsed.iter().all(|result| {
                         matches!(result, Ok(request) if is_pipeline_safe(request))
                 });
@@ -469,6 +487,12 @@ async fn handle_raft_connection(
                     buffer_response(&mut stream, &mut output, &response, resp_version).await?;
                 }
                 flush_buffered(&mut stream, &mut output).await?;
+                if quit {
+                    stream.shutdown().await.map_err(|source| {
+                        Error::io("close client connection", source)
+                    })?;
+                    return Ok(());
+                }
             }
             result = wait_for_shutdown(shutdown.clone()) => {
                 result?;
@@ -492,16 +516,29 @@ fn is_pipeline_safe(request: &crate::protocol::Request) -> bool {
     let Some(command) = arguments.first() else {
         return false;
     };
-    !matches!(
-        command.as_ref(),
-        b"MULTI" | b"EXEC" | b"DISCARD" | b"WATCH" | b"UNWATCH" | b"SENTINEL" | b"INFO"
-        // Lua executes on the leader through the ordered path's handler;
-        // the parallel staging has no branch for it.
-        | b"EVAL" | b"EVALSHA" | b"SCRIPT"
-    ) && !connection_command_names()
+    !ORDERED_COMMAND_NAMES
         .iter()
         .any(|name| command.eq_ignore_ascii_case(name))
+        && !connection_command_names()
+            .iter()
+            .any(|name| command.eq_ignore_ascii_case(name))
 }
+
+/// Commands that need transaction state or the ordered path's handlers.
+const ORDERED_COMMAND_NAMES: &[&[u8]] = &[
+    b"MULTI",
+    b"EXEC",
+    b"DISCARD",
+    b"WATCH",
+    b"UNWATCH",
+    b"SENTINEL",
+    b"INFO",
+    // Lua executes on the leader through the ordered path's handler;
+    // the parallel staging has no branch for it.
+    b"EVAL",
+    b"EVALSHA",
+    b"SCRIPT",
+];
 
 /// Connection-level command names that must stay on the ordered path.
 const fn connection_command_names() -> &'static [&'static [u8]; 7] {
@@ -534,7 +571,10 @@ fn connection_command(
         return Some(auth_command(arguments, authenticated, configured_password));
     }
     if command.eq_ignore_ascii_case(b"QUIT") {
-        return Some(Frame::simple_string("OK"));
+        return Some(match arguments.len() {
+            1 => Frame::simple_string("OK"),
+            _ => Frame::error("ERR wrong number of arguments for 'quit' command"),
+        });
     }
     if configured_password.is_some() && !*authenticated {
         return Some(Frame::error("NOAUTH Authentication required."));
@@ -1914,41 +1954,63 @@ mod tests {
 
         let mut client = TcpStream::connect(addr).await.unwrap();
         let mut frames = FrameReader::new();
-        client
-            .write_all(
-                b"*1\r\n$5\r\nMULTI\r\n\
-*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n\
-*2\r\n$4\r\nAUTH\r\n$5\r\nwrong\r\n\
-*2\r\n$4\r\nAUTH\r\n$6\r\nsecret\r\n\
-*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n\
-*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n",
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            frames.next_frame(&mut client).await,
-            Frame::error("NOAUTH Authentication required.")
-        );
-        assert_eq!(
-            frames.next_frame(&mut client).await,
-            Frame::error("NOAUTH Authentication required.")
-        );
-        assert_eq!(
-            frames.next_frame(&mut client).await,
-            Frame::error("WRONGPASS invalid username-password pair")
-        );
-        assert_eq!(
-            frames.next_frame(&mut client).await,
-            Frame::simple_string("OK")
-        );
-        assert_eq!(
-            frames.next_frame(&mut client).await,
-            Frame::simple_string("OK")
-        );
-        assert_eq!(
-            frames.next_frame(&mut client).await,
-            Frame::bulk_string("value")
-        );
+        // Each write is its own segment: a lone data command, a lone write
+        // and a mixed pipeline all take the parallel staging, which used to
+        // skip the NOAUTH gate entirely.
+        for segment in [
+            &b"*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n"[..],
+            &b"*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n"[..],
+            &b"*2\r\n$3\r\nget\r\n$3\r\nkey\r\n\
+              *3\r\n$4\r\nSADD\r\n$1\r\ns\r\n$1\r\na\r\n\
+              *2\r\n$7\r\nHGETALL\r\n$1\r\nh\r\n"[..],
+        ] {
+            client.write_all(segment).await.unwrap();
+            let replies = 1 + segment.iter().filter(|&&byte| byte == b'*').count() - 1;
+            for _ in 0..replies {
+                assert_eq!(
+                    frames.next_frame(&mut client).await,
+                    Frame::error("NOAUTH Authentication required.")
+                );
+            }
+        }
+        for (segment, expected) in [
+            (
+                &b"*2\r\n$4\r\nAUTH\r\n$5\r\nwrong\r\n"[..],
+                Frame::error("WRONGPASS invalid username-password pair"),
+            ),
+            (
+                &b"*2\r\n$4\r\nAUTH\r\n$6\r\nsecret\r\n"[..],
+                Frame::simple_string("OK"),
+            ),
+            (&b"*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n"[..], Frame::Null),
+            (
+                &b"*3\r\n$3\r\nset\r\n$3\r\nkey\r\n$5\r\nvalue\r\n"[..],
+                Frame::simple_string("OK"),
+            ),
+            (
+                &b"*2\r\n$3\r\nget\r\n$3\r\nkey\r\n"[..],
+                Frame::bulk_string("value"),
+            ),
+            // Lowercase transaction and server commands used to fall into
+            // the parallel staging and come back as unknown commands.
+            (&b"*1\r\n$5\r\nmulti\r\n"[..], Frame::simple_string("OK")),
+            (
+                &b"*3\r\n$3\r\nset\r\n$2\r\nk1\r\n$2\r\nv1\r\n"[..],
+                Frame::simple_string("QUEUED"),
+            ),
+            (
+                &b"*1\r\n$4\r\nexec\r\n"[..],
+                Frame::Array(vec![Frame::simple_string("OK")]),
+            ),
+        ] {
+            client.write_all(segment).await.unwrap();
+            assert_eq!(frames.next_frame(&mut client).await, expected);
+        }
+        client.write_all(b"*1\r\n$4\r\ninfo\r\n").await.unwrap();
+        match frames.next_frame(&mut client).await {
+            Frame::BulkString(text) => assert!(text.starts_with(b"# Health"), "{text:?}"),
+            other => panic!("expected an INFO bulk string, got {other:?}"),
+        }
 
         shutdown_tx.send(true).unwrap();
         let _ = task.await;
@@ -2000,6 +2062,96 @@ mod tests {
             ]),
             Frame::error("ERR CONFIG only supports the read-only GET subcommand")
         );
+    }
+
+    #[tokio::test]
+    async fn quit_replies_and_closes_without_running_queued_commands() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let config = Config {
+            client_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            raft_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            data_dir: unique_server_dir("quit-closes"),
+            ..Config::default()
+        };
+        let listener = TcpListener::bind(config.client_addr).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let data_dir = config.data_dir.clone();
+        let shutdown = Arc::new(shutdown_rx);
+        let raft = Arc::new(
+            open_single_node(
+                config.node_id,
+                &config.data_dir,
+                config.raft_addr.to_string(),
+                None,
+                10_000,
+            )
+            .await
+            .unwrap(),
+        );
+        let limits = config.protocol_limits();
+        let sentinel_context = SentinelContext::from_config(&config);
+        let stats = crate::info::StatsContext::new("target/stats-test", 0, None);
+        let task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                handle_raft_connection(
+                    stream,
+                    shutdown.clone(),
+                    raft.clone(),
+                    limits,
+                    sentinel_context.clone(),
+                    None,
+                    None,
+                    stats.clone(),
+                    BatchCommitterHandle::direct(),
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        let mut frames = FrameReader::new();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        // The SET queued behind QUIT must never run.
+        client
+            .write_all(b"*1\r\n$4\r\nQUIT\r\n*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            frames.next_frame(&mut client).await,
+            Frame::simple_string("OK")
+        );
+        let mut byte = [0_u8; 1];
+        let read = timeout(Duration::from_secs(5), client.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read, 0, "QUIT should close the connection");
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n")
+            .await
+            .unwrap();
+        assert_eq!(frames.next_frame(&mut client).await, Frame::Null);
+        // A malformed QUIT is an error, and the connection stays up.
+        client
+            .write_all(b"*2\r\n$4\r\nQUIT\r\n$1\r\nx\r\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            frames.next_frame(&mut client).await,
+            Frame::error("ERR wrong number of arguments for 'quit' command")
+        );
+        client.write_all(b"*1\r\n$4\r\nPING\r\n").await.unwrap();
+        assert_eq!(
+            frames.next_frame(&mut client).await,
+            Frame::simple_string("PONG")
+        );
+
+        shutdown_tx.send(true).unwrap();
+        let _ = task.await;
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]

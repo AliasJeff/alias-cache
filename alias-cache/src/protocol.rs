@@ -156,19 +156,20 @@ impl Frame {
                 }
             }
             Self::VerbatimString { format, data } => {
-                let mut payload = Vec::with_capacity(format.len() + 1 + data.len());
-                payload.extend_from_slice(format);
-                payload.push(b':');
-                payload.extend_from_slice(data);
                 if version == RespVersion::Resp3 {
+                    // The `txt:` prefix is part of the RESP3 verbatim
+                    // encoding only; RESP2 clients get the bare text.
                     output.extend_from_slice(b"=");
-                    output.extend_from_slice(payload.len().to_string().as_bytes());
+                    let length = format.len() + 1 + data.len();
+                    output.extend_from_slice(length.to_string().as_bytes());
                     output.extend_from_slice(b"\r\n");
-                    output.extend_from_slice(&payload);
+                    output.extend_from_slice(format);
+                    output.extend_from_slice(b":");
+                    output.extend_from_slice(data);
                     output.extend_from_slice(b"\r\n");
                     Ok(())
                 } else {
-                    Frame::BulkString(Bytes::from(payload)).encode_for(version, output)
+                    Frame::BulkString(data.clone()).encode_for(version, output)
                 }
             }
             Self::BulkError(value) => {
@@ -815,6 +816,13 @@ pub fn command_from_frame(frame: Frame) -> Result<Request> {
             return Err(Error::protocol("command arguments must be bulk strings"));
         };
         arguments.push(value);
+    }
+    // Command names are case-insensitive in Redis; normalize once here so
+    // every table lookup and router downstream can compare exactly.
+    if let Some(name) = arguments.first_mut()
+        && name.iter().any(u8::is_ascii_lowercase)
+    {
+        *name = Bytes::from(name.to_ascii_uppercase());
     }
     Ok(Request::Command(arguments))
 }
