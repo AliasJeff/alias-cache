@@ -78,6 +78,7 @@ impl Server {
     }
 
     pub async fn run(self) -> Result<()> {
+        crate::raft::set_request_id_node(self.config.node_id);
         self.config.ensure_data_dir()?;
         let tls_context = TlsContext::load(&self.config)?;
         let client_tls_acceptor = tls_context.client_acceptor();

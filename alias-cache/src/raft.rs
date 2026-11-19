@@ -93,9 +93,31 @@ const CLIENT_WRITE_ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 static NEXT_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Node tag folded into every client request id. Ids are minted per
+/// process from a timestamp and a counter, so without the tag two nodes
+/// forwarding in the same millisecond could mint the same id and the
+/// leader would answer the second request with the first one's cached
+/// reply, never applying it.
+static REQUEST_ID_NODE: AtomicU64 = AtomicU64::new(0);
+
+/// Bits of request counter available per millisecond; the node tag takes
+/// the rest of the low 64 bits.
+const REQUEST_ID_COUNTER_BITS: u32 = 40;
+
+pub fn set_request_id_node(node_id: NodeId) {
+    REQUEST_ID_NODE.store(
+        node_id & ((1 << (64 - REQUEST_ID_COUNTER_BITS)) - 1),
+        Ordering::SeqCst,
+    );
+}
+
 pub fn new_client_request_id() -> ClientRequestId {
     (u128::from(current_time_millis()) << 64)
-        | u128::from(NEXT_CLIENT_REQUEST_ID.fetch_add(1, Ordering::Relaxed))
+        | (u128::from(REQUEST_ID_NODE.load(Ordering::Relaxed)) << REQUEST_ID_COUNTER_BITS)
+        | u128::from(
+            NEXT_CLIENT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+                & ((1_u64 << REQUEST_ID_COUNTER_BITS) - 1),
+        )
 }
 
 openraft::declare_raft_types!(
@@ -8586,5 +8608,25 @@ mod tests {
                 .1,
             Frame::Integer(1)
         );
+    }
+
+    #[test]
+    fn client_request_ids_carry_the_node_tag() {
+        // Two nodes minting in the same millisecond must never produce the
+        // same id: the leader dedups replies by it.
+        set_request_id_node(1);
+        let first: Vec<_> = (0..256).map(|_| new_client_request_id()).collect();
+        set_request_id_node(2);
+        let second: Vec<_> = (0..256).map(|_| new_client_request_id()).collect();
+        set_request_id_node(0);
+        assert!(
+            first.iter().all(|id| !second.contains(id)),
+            "ids from different nodes collided"
+        );
+        let (left, right) = (
+            first.len(),
+            first.iter().collect::<std::collections::HashSet<_>>().len(),
+        );
+        assert_eq!(left, right, "ids from one node must stay unique");
     }
 }

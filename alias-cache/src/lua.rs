@@ -4,7 +4,8 @@
 //! scripts, so script nondeterminism (math.random, os.time) cannot split
 //! the cluster state.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use mlua::{Lua, Value as LuaValue, Variadic};
@@ -25,7 +26,14 @@ const SCRIPT_TIMEOUT: &str = "ERR Script execution timed out";
 #[derive(Clone)]
 pub struct ScriptEngine {
     lua: Arc<Lua>,
-    interrupt: Arc<std::sync::atomic::AtomicBool>,
+    interrupt: Arc<AtomicBool>,
+}
+
+thread_local! {
+    /// One interpreter per blocking thread: a fresh VM costs milliseconds,
+    /// so EVAL reuses the one living on the thread tokio hands it.
+    static THREAD_ENGINE: Result<ScriptEngine, String> =
+        ScriptEngine::new().map_err(|error| error.to_string());
 }
 
 impl ScriptEngine {
@@ -34,8 +42,14 @@ impl ScriptEngine {
         lua.set_memory_limit(MAX_MEMORY_KB * 1024)?;
         Ok(Self {
             lua: Arc::new(lua),
-            interrupt: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            interrupt: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// The flag the instruction hook checks; setting it stops the script
+    /// running on this engine within one check interval.
+    pub fn interrupt_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.interrupt)
     }
 
     /// Run `source` with KEYS/ARGV, collecting every `redis.call` into
@@ -47,15 +61,19 @@ impl ScriptEngine {
         keys: &[Bytes],
         arguments: &[Bytes],
     ) -> Result<(Vec<Request>, Frame), ScriptExecutionError> {
-        self.interrupt
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.interrupt.store(false, Ordering::SeqCst);
         let lua = &self.lua;
         // Explicit 1-based tables: KEYS[i]/ARGV[i] must read back as plain
-        // strings for redis.call, never nested tables.
+        // strings for redis.call, never nested tables. Keys and arguments
+        // are binary-safe: no lossy UTF-8 rewriting of the bytes.
         let keys_table = lua.create_table().map_err(ScriptExecutionError::Lua)?;
         for (index, key) in keys.iter().enumerate() {
             keys_table
-                .set(index + 1, String::from_utf8_lossy(key).into_owned())
+                .set(
+                    index + 1,
+                    lua.create_string(key.as_ref())
+                        .map_err(ScriptExecutionError::Lua)?,
+                )
                 .map_err(ScriptExecutionError::Lua)?;
         }
         lua.globals()
@@ -64,7 +82,11 @@ impl ScriptEngine {
         let arguments_table = lua.create_table().map_err(ScriptExecutionError::Lua)?;
         for (index, argument) in arguments.iter().enumerate() {
             arguments_table
-                .set(index + 1, String::from_utf8_lossy(argument).into_owned())
+                .set(
+                    index + 1,
+                    lua.create_string(argument.as_ref())
+                        .map_err(ScriptExecutionError::Lua)?,
+                )
                 .map_err(ScriptExecutionError::Lua)?;
         }
         lua.globals()
@@ -103,7 +125,21 @@ impl ScriptEngine {
                 Ok(vec![b"OK".to_vec()])
             })
             .map_err(ScriptExecutionError::Lua)?;
-        for dangerous in ["io", "os", "require", "dofile", "loadfile"] {
+        // Sandbox: no I/O, no module loading, and nothing that can escape
+        // the instruction hook. `debug` could remove the hook outright and
+        // a new coroutine runs without inheriting it, so both go.
+        for dangerous in [
+            "io",
+            "os",
+            "package",
+            "require",
+            "dofile",
+            "loadfile",
+            "load",
+            "loadstring",
+            "debug",
+            "coroutine",
+        ] {
             let _ = lua.globals().set(dangerous, LuaValue::Nil);
         }
 
@@ -123,7 +159,7 @@ impl ScriptEngine {
         lua.set_hook(
             mlua::HookTriggers::new().every_nth_instruction(INSTRUCTION_CHECK_EVERY),
             move |_lua, _debug| {
-                if interrupt.load(std::sync::atomic::Ordering::SeqCst) {
+                if interrupt.load(Ordering::SeqCst) {
                     return Err(mlua::Error::external("script interrupted by host"));
                 }
                 Ok(mlua::VmState::Continue)
@@ -142,7 +178,7 @@ impl ScriptEngine {
         let reply = match function.call(()) {
             Ok(value) => value,
             Err(error) => {
-                script_interrupt.store(true, std::sync::atomic::Ordering::SeqCst);
+                script_interrupt.store(true, Ordering::SeqCst);
                 return Err(ScriptExecutionError::Lua(error));
             }
         };
@@ -214,28 +250,13 @@ pub async fn eval_on_leader(
 ) -> Result<Frame, String> {
     let source = String::from_utf8(source.to_vec())
         .map_err(|_| "ERR script is not valid UTF-8".to_string())?;
-    let keys: Vec<Bytes> = keys.to_vec();
-    let arguments: Vec<Bytes> = arguments.to_vec();
-    // The interpreter blocks its thread; run it off the async workers. The
-    // budget is enforced twice: the outer timeout stops waiting, and the
-    // instruction hook (flipped here on expiry) stops the runaway script.
-    let script_future = tokio::task::spawn_blocking(move || {
-        let engine = ScriptEngine::new().map_err(|error| error.to_string())?;
-        engine
-            .collect(&source, &keys, &arguments)
-            .map_err(|error| error.to_string())
-    });
-    let (requests, reply) = match tokio::time::timeout(
+    let (requests, reply) = run_script(
+        source,
+        keys.to_vec(),
+        arguments.to_vec(),
         std::time::Duration::from_millis(EXECUTION_TIMEOUT_MS),
-        script_future,
     )
-    .await
-    {
-        Err(_elapsed) => {
-            return Err(SCRIPT_TIMEOUT.to_string());
-        }
-        Ok(joined) => joined.map_err(|error| format!("ERR script task failed: {error}"))??,
-    };
+    .await?;
     if requests.is_empty() {
         return Ok(reply);
     }
@@ -258,6 +279,48 @@ pub async fn eval_on_leader(
         crate::raft::ClientRequestOutcome::Redirect(address) => Ok(Frame::error(format!(
             "ERR script writes must be retried against the leader at {address}"
         ))),
+    }
+}
+
+/// Run one script on a blocking thread and collect its writes.
+///
+/// The interpreter blocks its thread, so the budget is enforced twice: the
+/// outer timeout stops waiting, and the instruction hook stops the script.
+/// The hook flag is flipped here on expiry — the old code only stopped
+/// waiting, so every timed-out `while true do end` leaked a spinning
+/// thread for the life of the process.
+pub async fn run_script(
+    source: String,
+    keys: Vec<Bytes>,
+    arguments: Vec<Bytes>,
+    budget: std::time::Duration,
+) -> Result<(Vec<Request>, Frame), String> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let registered: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+    let script_cancelled = Arc::clone(&cancelled);
+    let script_registered = Arc::clone(&registered);
+    let script_future = tokio::task::spawn_blocking(move || {
+        THREAD_ENGINE.with(|engine| {
+            let engine = engine.as_ref().map_err(|error| error.clone())?;
+            *script_registered.lock().unwrap() = Some(engine.interrupt_handle());
+            // A script whose caller already gave up never starts.
+            if script_cancelled.load(Ordering::SeqCst) {
+                return Err(SCRIPT_TIMEOUT.to_string());
+            }
+            engine
+                .collect(&source, &keys, &arguments)
+                .map_err(|error| error.to_string())
+        })
+    });
+    match tokio::time::timeout(budget, script_future).await {
+        Err(_elapsed) => {
+            cancelled.store(true, Ordering::SeqCst);
+            if let Some(flag) = registered.lock().unwrap().as_ref() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            Err(SCRIPT_TIMEOUT.to_string())
+        }
+        Ok(joined) => joined.map_err(|error| format!("ERR script task failed: {error}"))?,
     }
 }
 
@@ -350,6 +413,60 @@ mod tests {
                 || error.to_string().contains("timed out"),
             "memory abuse must trip a guard, got {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn timed_out_script_is_stopped_not_leaked() {
+        // The budget expires, the caller is told, and the next script
+        // still runs on the pool.
+        let error = run_script(
+            "while true do end".to_string(),
+            Vec::new(),
+            Vec::new(),
+            std::time::Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "ERR Script execution timed out");
+        let (_, reply) = run_script(
+            "return 42".to_string(),
+            Vec::new(),
+            Vec::new(),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, Frame::Integer(42));
+    }
+
+    #[test]
+    fn sandbox_cannot_escape_the_instruction_hook() {
+        let engine = ScriptEngine::new().unwrap();
+        for source in [
+            "return debug",
+            "return coroutine",
+            "return package",
+            "return load",
+            "return loadstring",
+        ] {
+            let (_, reply) = engine.collect(source, &[], &[]).unwrap();
+            assert_eq!(reply, Frame::Null, "{source}");
+        }
+    }
+
+    #[test]
+    fn keys_and_arguments_are_binary_safe() {
+        let engine = ScriptEngine::new().unwrap();
+        let (requests, _) = engine
+            .collect(
+                "redis.call('SET', KEYS[1], ARGV[1])",
+                &[Bytes::from_static(b"\xff\xfe")],
+                &[Bytes::from_static(b"\x00\x80")],
+            )
+            .unwrap();
+        let Request::Command(arguments) = &requests[0];
+        assert_eq!(arguments[1].as_ref(), b"\xff\xfe");
+        assert_eq!(arguments[2].as_ref(), b"\x00\x80");
     }
 
     #[tokio::test]
