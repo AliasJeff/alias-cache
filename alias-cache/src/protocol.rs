@@ -852,6 +852,11 @@ pub fn command_from_frame(frame: Frame) -> Result<Request> {
         };
         arguments.push(value);
     }
+    if arguments.first().is_some_and(|name| name.contains(&0)) {
+        // Reserved for peer-internal commands that travel through the same
+        // request channel; a client connection can never name one.
+        return Err(Error::protocol("ERR unknown command"));
+    }
     // Command names are case-insensitive in Redis; normalize once here so
     // every table lookup and router downstream can compare exactly.
     if let Some(name) = arguments.first_mut()

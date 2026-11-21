@@ -145,6 +145,10 @@ pub enum NetworkRequest {
     Transaction {
         request_id: ClientRequestId,
         requests: Vec<Request>,
+        /// WATCH expectations observed where the client is connected. The
+        /// leader checks them inside apply, so they must travel with the
+        /// transaction: dropped here, a follower's EXEC would commit blind.
+        watch_expectations: Vec<(Bytes, Option<u64>)>,
     },
     Snapshot {
         vote: Vote,
@@ -940,6 +944,27 @@ impl MemStateMachine {
         self.inner.read().await.state.clone()
     }
 
+    /// Whether any tracked TTL is due. A peek through the wheel under the
+    /// read guard: unlike `state()`, nothing is cloned.
+    pub async fn expiration_due(&self) -> bool {
+        self.inner.read().await.state.expiration_due()
+    }
+
+    /// Current live payload size, without cloning the state.
+    pub async fn memory_usage(&self) -> u64 {
+        self.inner.read().await.state.memory_usage()
+    }
+
+    /// WATCH versions of the given keys, without cloning the state.
+    pub async fn key_versions(&self, keys: &[Bytes]) -> Vec<(Bytes, Option<u64>)> {
+        self.inner.read().await.state.key_versions(keys)
+    }
+
+    /// Record the wall clock for read paths.
+    pub async fn observe_now(&self, now: u64) {
+        self.inner.read().await.state.observe_now(now);
+    }
+
     /// Clock carried by replicated entries so far.
     pub async fn replicated_clock(&self) -> u64 {
         self.inner.read().await.state.replicated_clock()
@@ -995,6 +1020,9 @@ impl MemStateMachine {
                 .map_err(|error| error.to_string())
         } else {
             let guard = self.inner.read().await;
+            // Reads judge expiry against the wall clock too; replicated
+            // entries alone can lag it by a second.
+            guard.state.observe_now(current_time_millis());
             guard
                 .state
                 .prepare_request_with_id(request, request_id)
@@ -1099,6 +1127,22 @@ pub async fn execute_client_request_with_id(
     request_id: ClientRequestId,
     request: Request,
 ) -> Result<ClientRequestOutcome, String> {
+    if request.command_name() == WATCH_VERSIONS_COMMAND {
+        // Peer-only WATCH read: linearizable like any read, then answered
+        // from the state machine without cloning it.
+        if let Err(redirect) = linearizable_barrier(raft).await? {
+            return Ok(redirect);
+        }
+        let Request::Command(arguments) = &request;
+        let keys: Vec<Bytes> = arguments[1..].to_vec();
+        let versions = raft
+            .with_state_machine(move |state_machine| {
+                Box::pin(async move { state_machine.key_versions(&keys).await })
+            })
+            .await
+            .map_err(|error| format!("raft state machine: {error}"))?;
+        return Ok(ClientRequestOutcome::Applied(versions_frame(versions)));
+    }
     let replicated_write = is_replicated_write(request.command_name());
     // Reads establish the leader-lease barrier BEFORE touching the state
     // machine: a valid lease proves this node still leads without a log
@@ -1743,9 +1787,12 @@ pub async fn advance_raft_time(raft: &RaftHandle) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn run_leader_time_worker(
+/// Keep the node's view of the wall clock fresh. Reads compare expiry
+/// against it directly; only an actual expiry sweep needs a consensus
+/// entry, and it carries the clock itself. The old worker here wrote one
+/// `AdvanceTime` entry per second forever, idle or not.
+pub async fn run_clock_observer(
     raft: Arc<RaftHandle>,
-    node_id: NodeId,
     shutdown: watch::Receiver<bool>,
     period: Duration,
 ) {
@@ -1754,12 +1801,12 @@ pub async fn run_leader_time_worker(
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                if raft.current_leader().await != Some(node_id) {
-                    continue;
-                }
-                if let Err(error) = advance_raft_time(&raft).await {
-                    tracing::debug!(node_id, %error, "leader time advancement skipped");
-                }
+                let now = current_time_millis();
+                let _ = raft
+                    .with_state_machine(move |state_machine| {
+                        Box::pin(async move { state_machine.observe_now(now).await })
+                    })
+                    .await;
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -1787,9 +1834,13 @@ pub async fn run_expiration_worker(
                 // O(wheel) due peek — no keyspace scan. Only when something
                 // is due does the leader spend one consensus entry, whose
                 // apply unlinks every due key on every replica.
+                let now = current_time_millis();
                 let due = raft
-                    .with_state_machine(|state_machine| {
-                        Box::pin(async move { state_machine.state().await.expiration_due() })
+                    .with_state_machine(move |state_machine| {
+                        Box::pin(async move {
+                            state_machine.observe_now(now).await;
+                            state_machine.expiration_due().await
+                        })
                     })
                     .await
                     .unwrap_or(false);
@@ -2599,13 +2650,23 @@ pub async fn send_transaction_request(
     requests: Vec<Request>,
     option: &RPCOption,
 ) -> CacheResult<Frame> {
-    send_transaction_request_with_id(address, new_client_request_id(), requests, option, None).await
+    send_transaction_request_with_id(
+        address,
+        new_client_request_id(),
+        requests,
+        Vec::new(),
+        option,
+        None,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn send_transaction_request_with_id(
     address: &str,
     request_id: ClientRequestId,
     requests: Vec<Request>,
+    watch_expectations: Vec<(Bytes, Option<u64>)>,
     option: &RPCOption,
     tls_connector: Option<TlsConnector>,
 ) -> CacheResult<Frame> {
@@ -2614,6 +2675,7 @@ pub async fn send_transaction_request_with_id(
         NetworkRequest::Transaction {
             request_id,
             requests,
+            watch_expectations,
         },
         option,
         tls_connector,
@@ -3021,16 +3083,21 @@ async fn handle_raft_rpc(
             NetworkRequest::Transaction {
                 request_id,
                 requests,
+                watch_expectations,
             } => {
-                let response =
-                    execute_transaction_request_with_id(&raft, request_id, requests, Vec::new())
-                        .await
-                        .map(|outcome| match outcome {
-                            ClientRequestOutcome::Applied(frame) => frame,
-                            ClientRequestOutcome::Redirect(address) => {
-                                Frame::error(format!("MOVED {address}"))
-                            }
-                        });
+                let response = execute_transaction_request_with_id(
+                    &raft,
+                    request_id,
+                    requests,
+                    watch_expectations,
+                )
+                .await
+                .map(|outcome| match outcome {
+                    ClientRequestOutcome::Applied(frame) => frame,
+                    ClientRequestOutcome::Redirect(address) => {
+                        Frame::error(format!("MOVED {address}"))
+                    }
+                });
                 NetworkResponse::Client(response)
             }
             NetworkRequest::ClientBatch { items } => NetworkResponse::ClientBatch(
@@ -4067,20 +4134,71 @@ pub async fn wait_for_leader(raft: &RaftHandle, node_id: NodeId) -> CacheResult<
 /// Server startup must not wait for the local node to lead: voter members that
 /// did not seed the cluster would block forever even though the cluster is
 /// already serving through another leader.
-/// Snapshot the WATCH versions of the given keys.
-///
-/// The read goes through the state machine handle on this node; callers must
-/// hold the returned versions until EXEC, which validates them inside the log
-/// so the check and the writes commit atomically on every replica.
+/// Internal command carrying a WATCH read to the leader. The leading NUL
+/// keeps it off client connections: the protocol parser rejects such
+/// names, so only a peer's forwarded request can ever reach it.
+pub const WATCH_VERSIONS_COMMAND: &[u8] = b"\x00WATCH-VERSIONS";
+
+/// Encode key versions as `[key, version-or-nil, ...]` for the trip
+/// between a follower and its leader.
+fn versions_frame(versions: Vec<(Bytes, Option<u64>)>) -> Frame {
+    let mut items = Vec::with_capacity(versions.len() * 2);
+    for (key, version) in versions {
+        items.push(Frame::BulkString(key));
+        items.push(match version {
+            Some(version) => Frame::Integer(version as i64),
+            None => Frame::Null,
+        });
+    }
+    Frame::Array(items)
+}
+
+/// The WATCH versions of the given keys, observed linearizably: behind
+/// the read barrier on the leader, forwarded there from a follower. A
+/// plain local read on a follower could hand back versions older than the
+/// client has already seen.
 pub async fn watch_key_versions(
     raft: &RaftHandle,
     keys: Vec<Bytes>,
+    tls_connector: Option<TlsConnector>,
 ) -> CacheResult<Vec<(Bytes, Option<u64>)>> {
-    raft.with_state_machine(move |state_machine| {
-        Box::pin(async move { state_machine.state().await.key_versions(&keys) })
-    })
-    .await
-    .map_err(|error| Error::server(format!("read raft state machine: {error}")))
+    let mut arguments = vec![Bytes::from_static(WATCH_VERSIONS_COMMAND)];
+    arguments.extend(keys);
+    let request = Request::Command(arguments);
+    let frame = match execute_client_request_with_id(raft, new_client_request_id(), request.clone())
+        .await
+    {
+        Ok(ClientRequestOutcome::Applied(frame)) => frame,
+        Ok(ClientRequestOutcome::Redirect(address)) => {
+            let option = openraft::network::RPCOption::new(Duration::from_secs(1));
+            send_client_request_with_id(
+                &address,
+                new_client_request_id(),
+                request,
+                &option,
+                tls_connector,
+            )
+            .await?
+        }
+        Err(error) => return Err(Error::server(error)),
+    };
+    let Frame::Array(items) = frame else {
+        return Err(Error::server("malformed WATCH versions reply"));
+    };
+    let mut versions = Vec::with_capacity(items.len() / 2);
+    let mut items = items.into_iter();
+    while let Some(key) = items.next() {
+        let (Frame::BulkString(key), Some(version)) = (key, items.next()) else {
+            return Err(Error::server("malformed WATCH versions reply"));
+        };
+        let version = match version {
+            Frame::Integer(version) => Some(version as u64),
+            Frame::Null => None,
+            _ => return Err(Error::server("malformed WATCH versions reply")),
+        };
+        versions.push((key, version));
+    }
+    Ok(versions)
 }
 
 pub async fn wait_for_any_leader(raft: &RaftHandle) -> CacheResult<()> {
@@ -5443,9 +5561,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn leader_time_worker_advances_only_on_leader_and_stops() {
+    async fn clock_observer_never_appends_log_entries() {
         let root = std::env::temp_dir().join(format!(
-            "alias-cache-leader-time-worker-{}-{}",
+            "alias-cache-clock-observer-{}-{}",
             std::process::id(),
             unique_test_id()
         ));
@@ -5468,36 +5586,55 @@ mod tests {
         .await
         .expect("leader election should finish")
         .expect("leader election should succeed");
+        let last_log = |raft: &RaftHandle| {
+            let raft = raft.clone();
+            async move {
+                let seen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let slot = Arc::clone(&seen);
+                timeout(
+                    Duration::from_secs(3),
+                    raft.wait(None).metrics(
+                        move |metrics| {
+                            if let Some(index) = metrics.last_log_index {
+                                slot.store(index, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            true
+                        },
+                        "read log index",
+                    ),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                seen.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        };
+        let before = last_log(&raft).await;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let worker = tokio::spawn(run_leader_time_worker(
+        let worker = tokio::spawn(run_clock_observer(
             Arc::new(raft.clone()),
-            1,
             shutdown_rx,
             Duration::from_millis(5),
         ));
-        timeout(
-            Duration::from_secs(3),
-            raft.wait(None).metrics(
-                |metrics| metrics.last_log_index.is_some_and(|index| index >= 2),
-                "time worker should append",
-            ),
-        )
-        .await
-        .expect("time worker should append")
-        .expect("time worker metrics wait should succeed");
-
+        // Plenty of ticks: an idle node must not grow its log.
+        tokio::time::sleep(Duration::from_millis(120)).await;
         shutdown_tx.send(true).expect("worker shutdown should send");
         timeout(Duration::from_secs(3), worker)
             .await
             .expect("worker should stop")
             .expect("worker task should join");
+        assert_eq!(
+            last_log(&raft).await,
+            before,
+            "observing the clock must not cost log entries"
+        );
         raft.shutdown().await.expect("raft should shut down");
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
-    async fn expiration_worker_removes_expired_key_after_replicated_time_advance() {
+    async fn expiration_worker_removes_expired_key_on_its_own() {
         let peers = Arc::new(Mutex::new(BTreeMap::new()));
         let raft = new_mem_raft(1, Arc::clone(&peers))
             .await
@@ -5531,12 +5668,6 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let time_worker = tokio::spawn(run_leader_time_worker(
-            Arc::new(raft.clone()),
-            1,
-            shutdown_rx.clone(),
-            Duration::from_millis(5),
-        ));
         let worker = tokio::spawn(run_expiration_worker(
             Arc::new(raft.clone()),
             1,
@@ -5546,8 +5677,9 @@ mod tests {
         timeout(
             Duration::from_secs(3),
             raft.wait(None).metrics(
-                |metrics| metrics.last_log_index.is_some_and(|index| index >= 4),
-                "expiration worker should advance and clean",
+                // Membership, the write, then the one sweep entry.
+                |metrics| metrics.last_log_index.is_some_and(|index| index >= 3),
+                "expiration worker should append its sweep",
             ),
         )
         .await
@@ -5566,10 +5698,6 @@ mod tests {
         );
 
         shutdown_tx.send(true).expect("worker shutdown should send");
-        timeout(Duration::from_secs(3), time_worker)
-            .await
-            .expect("time worker should stop")
-            .expect("time worker task should join");
         timeout(Duration::from_secs(3), worker)
             .await
             .expect("worker should stop")

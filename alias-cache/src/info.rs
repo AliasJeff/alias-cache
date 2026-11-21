@@ -214,7 +214,7 @@ pub async fn execute(raft: &RaftHandle, stats: &StatsContext, request: &Request)
         let _ = writeln!(output, "max_connections:{max_connections}");
         let memory = raft
             .with_state_machine(|state_machine| {
-                Box::pin(async move { state_machine.state().await.memory_usage() })
+                Box::pin(async move { state_machine.memory_usage().await })
             })
             .await
             .unwrap_or(0);

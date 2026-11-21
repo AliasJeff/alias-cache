@@ -17,8 +17,8 @@ use crate::raft::{
     BatchCommitterHandle, ClientBatchOutcome, ClientRequestOutcome, RaftHandle, client_batch_fits,
     current_time_millis, enable_raft_runtime, execute_client_request_with_id,
     execute_transaction_request_with_id, new_client_request_id,
-    new_tcp_raft_for_server_with_metrics, open_single_node_with_metrics, run_expiration_worker,
-    run_leader_time_worker, send_client_batch_request_with_ids, send_client_request_with_id,
+    new_tcp_raft_for_server_with_metrics, open_single_node_with_metrics, run_clock_observer,
+    run_expiration_worker, send_client_batch_request_with_ids, send_client_request_with_id,
     send_transaction_request_with_id, serve_raft_rpc_with_tls, split_client_batch_requests,
     wait_for_any_leader, watch_key_versions,
 };
@@ -110,13 +110,11 @@ impl Server {
         });
         let time_worker_raft = raft.clone();
         let time_worker_shutdown = shutdown.as_ref().clone();
-        let node_id = self.config.node_id;
         tokio::spawn(async move {
-            run_leader_time_worker(
+            run_clock_observer(
                 time_worker_raft,
-                node_id,
                 time_worker_shutdown,
-                std::time::Duration::from_secs(1),
+                std::time::Duration::from_millis(200),
             )
             .await;
         });
@@ -828,7 +826,7 @@ async fn handle_transaction_command(
             return Frame::error("ERR WATCH inside MULTI is not allowed");
         }
         let keys: Vec<Bytes> = arguments[1..].to_vec();
-        return match watch_key_versions(raft, keys).await {
+        return match watch_key_versions(raft, keys, tls_connector).await {
             Ok(versions) => {
                 for (key, version) in versions {
                     watched.insert(key, version);
@@ -866,15 +864,18 @@ async fn execute_transaction_with_tls(
         raft,
         request_id,
         requests.clone(),
-        watch_expectations,
+        watch_expectations.clone(),
     )
     .await
     {
         Ok(ClientRequestOutcome::Applied(response)) => response,
+        // The expectations travel with the transaction: on a follower the
+        // leader would otherwise run EXEC with no CAS check at all.
         Ok(ClientRequestOutcome::Redirect(address)) => match send_transaction_request_with_id(
             &address,
             request_id,
             requests,
+            watch_expectations,
             &openraft::network::RPCOption::new(std::time::Duration::from_secs(1)),
             tls_connector,
         )
@@ -2806,5 +2807,129 @@ mod tests {
             task.await.unwrap();
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn watch_on_a_follower_still_guards_the_transaction() {
+        let cluster = spawn_three_node_cluster("watch-follower").await;
+        let leader = cluster.leader_index().await;
+        let follower = (leader + 1) % 3;
+        let mut leader_conn = TcpStream::connect(cluster.client_addrs[leader])
+            .await
+            .unwrap();
+        let mut leader_frames = FrameReader::new();
+        let mut conn = TcpStream::connect(cluster.client_addrs[follower])
+            .await
+            .unwrap();
+        let mut frames = FrameReader::new();
+        conn.write_all(&encode_command(&[b"SET", b"acct", b"100"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            frames.next_frame(&mut conn).await,
+            Frame::simple_string("OK")
+        );
+
+        // WATCH from a client on a follower, then the key changes on the
+        // leader before EXEC. The expectations used to be dropped in
+        // transit, so the follower's transaction committed blind.
+        conn.write_all(&encode_command(&[b"WATCH", b"acct"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            frames.next_frame(&mut conn).await,
+            Frame::simple_string("OK")
+        );
+        leader_conn
+            .write_all(&encode_command(&[b"SET", b"acct", b"999"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            leader_frames.next_frame(&mut leader_conn).await,
+            Frame::simple_string("OK")
+        );
+        for parts in [
+            encode_command(&[b"MULTI"]),
+            encode_command(&[b"SET", b"acct", b"0"]),
+            encode_command(&[b"SET", b"audit", b"stolen"]),
+            encode_command(&[b"EXEC"]),
+        ] {
+            conn.write_all(&parts).await.unwrap();
+        }
+        assert_eq!(
+            frames.next_frame(&mut conn).await,
+            Frame::simple_string("OK")
+        );
+        assert_eq!(
+            frames.next_frame(&mut conn).await,
+            Frame::simple_string("QUEUED")
+        );
+        assert_eq!(
+            frames.next_frame(&mut conn).await,
+            Frame::simple_string("QUEUED")
+        );
+        assert_eq!(
+            frames.next_frame(&mut conn).await,
+            Frame::Null,
+            "EXEC from a follower must abort when the watched key changed"
+        );
+        conn.write_all(&encode_command(&[b"GET", b"acct"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            frames.next_frame(&mut conn).await,
+            Frame::bulk_string("999")
+        );
+        conn.write_all(&encode_command(&[b"EXISTS", b"audit"]))
+            .await
+            .unwrap();
+        assert_eq!(frames.next_frame(&mut conn).await, Frame::Integer(0));
+
+        // Nothing in between: the same flow from the follower commits.
+        conn.write_all(&encode_command(&[b"WATCH", b"acct"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            frames.next_frame(&mut conn).await,
+            Frame::simple_string("OK")
+        );
+        for parts in [
+            encode_command(&[b"MULTI"]),
+            encode_command(&[b"SET", b"audit", b"clean"]),
+            encode_command(&[b"EXEC"]),
+        ] {
+            conn.write_all(&parts).await.unwrap();
+        }
+        assert_eq!(
+            frames.next_frame(&mut conn).await,
+            Frame::simple_string("OK")
+        );
+        assert_eq!(
+            frames.next_frame(&mut conn).await,
+            Frame::simple_string("QUEUED")
+        );
+        assert_eq!(
+            frames.next_frame(&mut conn).await,
+            Frame::Array(vec![Frame::simple_string("OK")])
+        );
+        conn.write_all(&encode_command(&[b"GET", b"audit"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            frames.next_frame(&mut conn).await,
+            Frame::bulk_string("clean")
+        );
+
+        // A reserved peer-only name never leaves the client protocol.
+        let mut reserved = vec![0_u8];
+        reserved.extend_from_slice(b"WATCH-VERSIONS");
+        conn.write_all(&encode_command(&[&reserved, b"acct"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            frames.next_frame(&mut conn).await,
+            Frame::error("ERR unknown command")
+        );
+        cluster.shutdown().await;
     }
 }

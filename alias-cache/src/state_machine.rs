@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
@@ -167,8 +168,10 @@ const COMMANDS: &[(&[u8], usize, usize, bool)] = &[
     (b"HSCAN", 3, ANY_ARGS, false),
     (b"SSCAN", 3, ANY_ARGS, false),
     (b"ZSCAN", 3, ANY_ARGS, false),
-    (b"PEXPIRE", 3, 3, true),
-    (b"EXPIRE", 3, 3, true),
+    (b"PEXPIRE", 3, 5, true),
+    (b"EXPIRE", 3, 5, true),
+    (b"PEXPIREAT", 3, 5, true),
+    (b"EXPIREAT", 3, 5, true),
     (b"TTL", 2, 2, false),
     (b"PTTL", 2, 2, false),
     (b"PERSIST", 2, 2, true),
@@ -474,7 +477,7 @@ pub struct StateMachine {
     /// point operations, and the only whole-keyset iteration (SCAN) is
     /// officially unordered in Redis — its positional cursor makes no
     /// ordering promise. O(1) point access, like every hot path here.
-    values: std::collections::HashMap<Bytes, Entry>,
+    values: HashMap<Bytes, Entry>,
 
     /// Best-effort live payload size in bytes, maintained incrementally.
     /// Skipped by serde and recomputed after recovery; it excludes BTreeMap
@@ -496,16 +499,27 @@ pub struct StateMachine {
     /// A plain HashMap: every touch on the write path (prepare-time dedup
     /// get, apply-time dedup get, cache insert, eviction) is a point
     /// operation, matching the values map's O(1) model.
-    client_results: std::collections::HashMap<ClientRequestId, Frame>,
+    client_results: HashMap<ClientRequestId, Frame>,
     /// Insertion order backing FIFO eviction of `client_results`. IDs are
     /// near-monotonic (timestamp-prefixed), so deque order ≈ id order.
     /// Skipped by serde; rebuilt lazily from the restored keys after a
     /// snapshot recovery.
     #[serde(skip, default)]
     client_results_order: std::collections::VecDeque<ClientRequestId>,
-    /// Lowest request_id evicted from the dedup cache; older requests are
-    /// treated as cache misses and re-executed.
-    client_results_watermark: ClientRequestId,
+    /// Monotonic source of WATCH versions: one global counter, never a
+    /// per-key count, so a deleted and recreated key always looks changed
+    /// to a client that watched it. Occupies the slot of a retired dedup
+    /// field, which is what keeps existing snapshots loading.
+    version_clock: u128,
+    /// Latest wall-clock time a read path has seen. Expiry checks outside
+    /// apply take it on top of the logical clock, so a key whose TTL passed
+    /// disappears from reads at once instead of when the next replicated
+    /// entry happens to carry the new time.
+    #[serde(skip, default)]
+    observed_now: ObservedNow,
+    /// Set while `apply` runs: apply must see the replicated clock alone.
+    #[serde(skip, default)]
+    applying: bool,
     /// Hierarchical timing wheel tracking keys with a TTL. Not replicated:
     /// expire_at rides inside the replicated entries, so every replica
     /// rebuilds equivalent timers locally; the wheel only schedules the
@@ -669,9 +683,34 @@ impl Eq for StateMachine {}
 struct Entry {
     value: Value,
     expire_at: Option<u64>,
-    /// Per-key modification counter backing WATCH optimistic locking.
-    /// Lives inside Entry so write + version-bump is one HashMap operation.
+    /// Modification stamp backing WATCH optimistic locking. It comes from
+    /// the state's global `version_clock`, so it never repeats.
     version: u64,
+}
+
+/// Wall-clock observation for read paths. A clone starts empty: it only
+/// colors what one node's own reads show, never replicated state.
+#[derive(Debug, Default)]
+struct ObservedNow(AtomicU64);
+
+impl Clone for ObservedNow {
+    fn clone(&self) -> Self {
+        Self(AtomicU64::new(0))
+    }
+}
+
+impl PartialEq for ObservedNow {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ObservedNow {}
+
+impl Entry {
+    fn expired_at(&self, now: u64) -> bool {
+        self.expire_at.is_some_and(|expire_at| expire_at <= now)
+    }
 }
 
 impl StateMachine {
@@ -680,7 +719,9 @@ impl StateMachine {
     /// clock is restored afterwards and never falls behind it.
     pub fn apply(&mut self, operation: Operation) -> ApplyResult {
         std::mem::swap(&mut self.logical_time, &mut self.replicated_time);
+        self.applying = true;
         let result = self.apply_inner(operation);
+        self.applying = false;
         std::mem::swap(&mut self.logical_time, &mut self.replicated_time);
         self.logical_time = self.logical_time.max(self.replicated_time);
         result
@@ -2142,52 +2183,45 @@ impl StateMachine {
                 }
                 ApplyResult::Response(Frame::Integer(removed as i64))
             }
-            Operation::Expire { key, expire_at, .. } => {
-                let response = if self
-                    .values
-                    .get(&key)
-                    .is_some_and(|entry| !self.is_expired(entry))
-                {
-                    self.values
-                        .get_mut(&key)
-                        .expect("entry existence checked")
-                        .expire_at = Some(expire_at);
-                    1
-                } else {
-                    0
+            Operation::Expire { key, expire_at, .. }
+            | Operation::ExpireSeconds { key, expire_at, .. } => {
+                let version = self.version_clock.wrapping_add(1);
+                let mut changed = false;
+                let response = match self.live_entry_mut(&key) {
+                    Some(entry) => {
+                        // A changed deadline is a modification (WATCH sees
+                        // it) and re-arms the wheel that eventually
+                        // reclaims the key. EXPIRE used to do neither.
+                        if entry.expire_at != Some(expire_at) {
+                            entry.expire_at = Some(expire_at);
+                            entry.version = version as u64;
+                            changed = true;
+                        }
+                        1
+                    }
+                    None => 0,
                 };
-                ApplyResult::Response(Frame::Integer(response))
-            }
-            Operation::ExpireSeconds { key, expire_at, .. } => {
-                let response = if self
-                    .values
-                    .get(&key)
-                    .is_some_and(|entry| !self.is_expired(entry))
-                {
-                    self.values
-                        .get_mut(&key)
-                        .expect("entry existence checked")
-                        .expire_at = Some(expire_at);
-                    1
-                } else {
-                    0
-                };
+                if changed {
+                    self.version_clock = version;
+                    self.schedule_expiry(&key, Some(expire_at));
+                }
                 ApplyResult::Response(Frame::Integer(response))
             }
             Operation::Persist { key, .. } => {
-                let response = if self
-                    .values
-                    .get(&key)
-                    .is_some_and(|entry| !self.is_expired(entry) && entry.expire_at.is_some())
-                {
-                    self.values
-                        .get_mut(&key)
-                        .expect("entry existence checked")
-                        .expire_at = None;
-                    1
-                } else {
-                    0
+                let version = self.version_clock.wrapping_add(1);
+                let mut changed = false;
+                let response = match self.live_entry_mut(&key) {
+                    Some(entry) if entry.expire_at.is_some() => {
+                        entry.expire_at = None;
+                        entry.version = version as u64;
+                        changed = true;
+                        1
+                    }
+                    _ => 0,
                 };
+                if changed {
+                    self.version_clock = version;
+                }
                 ApplyResult::Response(Frame::Integer(response))
             }
             Operation::ExpireSweep { .. } => {
@@ -2205,8 +2239,7 @@ impl StateMachine {
                 // client observed. Validation happens inside the log, so the
                 // check and the writes commit atomically on every replica.
                 for (key, expected) in &watch_expectations {
-                    let live = self.values.get(key).map(|entry| entry.version);
-                    if live != *expected {
+                    if self.watch_token(key) != *expected {
                         return ApplyResult::Response(Frame::Null);
                     }
                 }
@@ -2603,10 +2636,16 @@ impl StateMachine {
             return self.execute_collection_scan(arguments, ScanTarget::SortedSet);
         }
         if command.eq_ignore_ascii_case(b"PEXPIRE") {
-            return self.execute_pexpire(arguments);
+            return self.execute_expire(arguments, "PEXPIRE", 1, false);
         }
         if command.eq_ignore_ascii_case(b"EXPIRE") {
-            return self.execute_expire(arguments);
+            return self.execute_expire(arguments, "EXPIRE", 1_000, false);
+        }
+        if command.eq_ignore_ascii_case(b"PEXPIREAT") {
+            return self.execute_expire(arguments, "PEXPIREAT", 1, true);
+        }
+        if command.eq_ignore_ascii_case(b"EXPIREAT") {
+            return self.execute_expire(arguments, "EXPIREAT", 1_000, true);
         }
         if command.eq_ignore_ascii_case(b"TTL") {
             return self.execute_ttl(arguments);
@@ -2701,11 +2740,17 @@ impl StateMachine {
     /// exist, which is itself a version clients can watch for.
     pub fn key_versions(&self, keys: &[Bytes]) -> Vec<(Bytes, Option<u64>)> {
         keys.iter()
-            .map(|key| {
-                let version = self.values.get(key).map(|entry| entry.version);
-                (key.clone(), version)
-            })
+            .map(|key| (key.clone(), self.watch_token(key)))
             .collect()
+    }
+
+    /// The WATCH version of a key. A logically expired key counts as
+    /// absent, exactly as a later sweep will make it.
+    fn watch_token(&self, key: &Bytes) -> Option<u64> {
+        self.values
+            .get(key)
+            .filter(|entry| !self.is_expired(entry))
+            .map(|entry| entry.version)
     }
 
     /// Cache a client response and evict the oldest entry once over
@@ -2743,7 +2788,8 @@ impl StateMachine {
         let new_expire_at = entry.expire_at;
         let old_expire_at = match self.values.entry(key.clone()) {
             std::collections::hash_map::Entry::Occupied(mut slot) => {
-                let new_version = slot.get().version.wrapping_add(1);
+                self.version_clock = self.version_clock.wrapping_add(1);
+                let new_version = self.version_clock as u64;
                 let new_size = entry_size(&key, &entry);
                 let old_expire_at = slot.get().expire_at;
                 entry.version = new_version;
@@ -2755,7 +2801,8 @@ impl StateMachine {
                 old_expire_at
             }
             std::collections::hash_map::Entry::Vacant(slot) => {
-                entry.version = 1;
+                self.version_clock = self.version_clock.wrapping_add(1);
+                entry.version = self.version_clock as u64;
                 self.memory_bytes = self
                     .memory_bytes
                     .saturating_add(entry_size(slot.key(), &entry));
@@ -2784,7 +2831,7 @@ impl StateMachine {
     /// through the wheel — no keyspace scan.
     pub fn expiration_due(&self) -> bool {
         self.expiry_wheel
-            .has_due(self.logical_time, |key, expire_at| {
+            .has_due(self.visible_now(), |key, expire_at| {
                 self.values
                     .get(key)
                     .is_some_and(|entry| entry.expire_at == Some(expire_at))
@@ -2851,12 +2898,13 @@ impl StateMachine {
         self.max_memory
     }
 
-    /// Recompute the memory counter from live data (used after recovery).
+    /// Recompute the memory counter from the stored entries (used after
+    /// recovery). Expired entries count too: they are still in memory, and
+    /// the sweep that removes them subtracts their size.
     pub fn recompute_memory(&mut self) {
         self.memory_bytes = self
             .values
             .iter()
-            .filter(|(_, entry)| !self.is_expired(entry))
             .map(|(key, entry)| entry_size(key, entry))
             .sum();
     }
@@ -2931,10 +2979,33 @@ impl StateMachine {
             .collect()
     }
 
+    /// The clock expiry checks read. Inside apply it is the replicated
+    /// clock alone; everywhere else the replicated clock or the latest
+    /// wall-clock observation, whichever is later.
+    fn visible_now(&self) -> u64 {
+        if self.applying {
+            return self.logical_time;
+        }
+        self.logical_time
+            .max(self.observed_now.0.load(Ordering::Relaxed))
+    }
+
+    /// Record the wall clock for read paths. Advisory and local: it only
+    /// decides what reads show, never what apply computes.
+    pub fn observe_now(&self, now: u64) {
+        self.observed_now.0.fetch_max(now, Ordering::Relaxed);
+    }
+
     fn is_expired(&self, entry: &Entry) -> bool {
-        entry
-            .expire_at
-            .is_some_and(|expire_at| self.logical_time >= expire_at)
+        entry.expired_at(self.visible_now())
+    }
+
+    /// The entry of a live key; a logically expired key counts as absent.
+    fn live_entry_mut(&mut self, key: &Bytes) -> Option<&mut Entry> {
+        let now = self.visible_now();
+        self.values
+            .get_mut(key)
+            .filter(|entry| !entry.expired_at(now))
     }
 
     fn execute_get(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
@@ -3083,7 +3154,8 @@ impl StateMachine {
 
     fn execute_exists(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
         expect_min_arity("EXISTS", &arguments, 2)?;
-        let count = unique_keys(&arguments[1..])
+        // Redis counts every argument, duplicates included.
+        let count = arguments[1..]
             .iter()
             .filter(|key| {
                 self.values
@@ -3961,59 +4033,115 @@ impl StateMachine {
         ))
     }
 
-    fn execute_pexpire(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
-        expect_arity("PEXPIRE", &arguments, 3)?;
-        let ttl = parse_signed_i64(&arguments[2], "PEXPIRE")?;
-        let Some(entry) = self.values.get(&arguments[1]) else {
-            return Ok((None, Frame::Integer(0)));
-        };
-        if self.is_expired(entry) {
-            return Ok((None, Frame::Integer(0)));
+    /// EXPIRE / PEXPIRE / EXPIREAT / PEXPIREAT: one executor over the
+    /// unit, whether the timeout is relative, and the NX/XX/GT/LT flags.
+    fn execute_expire(
+        &self,
+        arguments: Vec<Bytes>,
+        name: &'static str,
+        unit_ms: i64,
+        absolute: bool,
+    ) -> Result<(Option<Operation>, Frame)> {
+        let key = arguments[1].clone();
+        let value = parse_signed_i64(&arguments[2], name)?;
+        let mut only_without_ttl = false;
+        let mut only_with_ttl = false;
+        let mut only_greater = false;
+        let mut only_smaller = false;
+        for flag in &arguments[3..] {
+            if flag.eq_ignore_ascii_case(b"NX") {
+                if only_with_ttl {
+                    return Err(Error::protocol(
+                        "ERR NX and XX options at the same time are not compatible",
+                    ));
+                }
+                only_without_ttl = true;
+            } else if flag.eq_ignore_ascii_case(b"XX") {
+                if only_without_ttl {
+                    return Err(Error::protocol(
+                        "ERR NX and XX options at the same time are not compatible",
+                    ));
+                }
+                only_with_ttl = true;
+            } else if flag.eq_ignore_ascii_case(b"GT") {
+                if only_smaller {
+                    return Err(Error::protocol(
+                        "ERR GT and LT options at the same time are not compatible",
+                    ));
+                }
+                only_greater = true;
+            } else if flag.eq_ignore_ascii_case(b"LT") {
+                if only_greater {
+                    return Err(Error::protocol(
+                        "ERR GT and LT options at the same time are not compatible",
+                    ));
+                }
+                only_smaller = true;
+            } else {
+                return Err(Error::protocol(format!(
+                    "ERR wrong number of arguments for '{name}' command"
+                )));
+            }
         }
-        let expire_at = if ttl <= 0 {
-            self.logical_time
-        } else {
-            self.logical_time
-                .checked_add(ttl as u64)
-                .ok_or_else(|| Error::protocol("PEXPIRE expiration overflows"))?
+        if only_without_ttl && (only_greater || only_smaller) {
+            return Err(Error::protocol(
+                "ERR GT, LT, and/or NX options at the same time are not compatible",
+            ));
+        }
+        let now = self.visible_now();
+        // The key's current deadline; `None` inside means "no TTL".
+        let Some(current) = self
+            .values
+            .get(&key)
+            .filter(|entry| !entry.expired_at(now))
+            .map(|entry| entry.expire_at)
+        else {
+            return Ok((None, Frame::Integer(0)));
         };
-        Ok((
-            Some(Operation::Expire {
-                key: arguments[1].clone(),
+        // `None` is a deadline in the past: Redis deletes the key.
+        let deadline = if absolute {
+            u64::try_from(value).ok().filter(|deadline| *deadline > now)
+        } else {
+            match value.checked_mul(unit_ms) {
+                Some(0..) => now
+                    .checked_add(value as u64 * unit_ms as u64)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        Error::protocol(format!("ERR invalid expire time in '{name}' command"))
+                    })?,
+                Some(_) => None,
+                None => {
+                    return Err(Error::protocol(format!(
+                        "ERR invalid expire time in '{name}' command"
+                    )));
+                }
+            }
+        };
+        let skipped = Ok((None, Frame::Integer(0)));
+        if only_without_ttl && current.is_some() {
+            return skipped;
+        }
+        if only_with_ttl && current.is_none() {
+            return skipped;
+        }
+        if only_greater && deadline.is_none_or(|deadline| current.is_none_or(|ttl| deadline <= ttl))
+        {
+            return skipped;
+        }
+        if only_smaller
+            && deadline.is_some_and(|deadline| current.is_some_and(|ttl| ttl <= deadline))
+        {
+            return skipped;
+        }
+        let operation = match deadline {
+            Some(expire_at) => Operation::Expire {
+                key,
                 expire_at,
                 write_time: self.logical_time,
-            }),
-            Frame::Integer(1),
-        ))
-    }
-
-    fn execute_expire(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
-        expect_arity("EXPIRE", &arguments, 3)?;
-        let seconds = parse_signed_i64(&arguments[2], "EXPIRE")?;
-        let Some(entry) = self.values.get(&arguments[1]) else {
-            return Ok((None, Frame::Integer(0)));
+            },
+            None => Operation::Delete { keys: vec![key] },
         };
-        if self.is_expired(entry) {
-            return Ok((None, Frame::Integer(0)));
-        }
-        let expire_at = if seconds <= 0 {
-            self.logical_time
-        } else {
-            let milliseconds = (seconds as u64)
-                .checked_mul(1_000)
-                .ok_or_else(|| Error::protocol("EXPIRE expiration overflows"))?;
-            self.logical_time
-                .checked_add(milliseconds)
-                .ok_or_else(|| Error::protocol("EXPIRE expiration overflows"))?
-        };
-        Ok((
-            Some(Operation::ExpireSeconds {
-                key: arguments[1].clone(),
-                expire_at,
-                write_time: self.logical_time,
-            }),
-            Frame::Integer(1),
-        ))
+        Ok((Some(operation), Frame::Integer(1)))
     }
 
     fn execute_pttl(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
@@ -4024,13 +4152,11 @@ impl StateMachine {
         let Some(expire_at) = entry.expire_at else {
             return Ok((None, Frame::Integer(-1)));
         };
-        if self.logical_time >= expire_at {
+        let now = self.visible_now();
+        if expire_at <= now {
             return Ok((None, Frame::Integer(-2)));
         }
-        Ok((
-            None,
-            Frame::Integer(expire_at.saturating_sub(self.logical_time) as i64),
-        ))
+        Ok((None, Frame::Integer(expire_at.saturating_sub(now) as i64)))
     }
 
     fn execute_ttl(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
@@ -4041,10 +4167,11 @@ impl StateMachine {
         let Some(expire_at) = entry.expire_at else {
             return Ok((None, Frame::Integer(-1)));
         };
-        if self.logical_time >= expire_at {
+        let now = self.visible_now();
+        if expire_at <= now {
             return Ok((None, Frame::Integer(-2)));
         }
-        let milliseconds = expire_at.saturating_sub(self.logical_time);
+        let milliseconds = expire_at.saturating_sub(now);
         let seconds = milliseconds.saturating_add(500) / 1_000;
         Ok((None, Frame::Integer(seconds.min(i64::MAX as u64) as i64)))
     }
@@ -5228,10 +5355,13 @@ fn hash_reply(return_simple: bool, added: i64) -> ApplyResult {
     }
 }
 
+/// The distinct keys in argument order; `DEL` removes and counts each
+/// key once however often it is listed.
 fn unique_keys(keys: &[Bytes]) -> Vec<Bytes> {
+    let mut seen: HashSet<&[u8]> = HashSet::with_capacity(keys.len());
     let mut unique = Vec::with_capacity(keys.len());
     for key in keys {
-        if !unique.contains(key) {
+        if seen.insert(key) {
             unique.push(key.clone());
         }
     }
@@ -5610,17 +5740,18 @@ mod tests {
     }
 
     #[test]
-    fn delete_and_exists_deduplicate_keys() {
+    fn exists_counts_duplicates_and_del_removes_each_key_once() {
         let mut state = StateMachine::default();
         state
             .execute_request(command(&[b"SET", b"a", b"one"]))
             .unwrap();
+        // Redis reports one per argument, duplicates included.
         assert_eq!(
             state
-                .execute_request(command(&[b"EXISTS", b"a", b"a"]))
+                .execute_request(command(&[b"EXISTS", b"a", b"a", b"missing"]))
                 .unwrap()
                 .1,
-            Frame::Integer(1)
+            Frame::Integer(2)
         );
         assert_eq!(
             state
@@ -9449,5 +9580,284 @@ mod tests {
         let mut normalized = leader.clone();
         normalized.logical_time = follower.logical_time;
         assert_eq!(normalized, follower);
+    }
+
+    fn memory_of(key: &[u8]) -> u64 {
+        // Size the state charges for one plain string key of this name.
+        let mut probe = StateMachine::default();
+        let _ = probe.execute_request(command(&[b"SET", key, b"v"]));
+        probe.memory_usage()
+    }
+
+    #[test]
+    fn expire_arms_the_wheel_and_reclaims_the_key() {
+        let mut state = StateMachine::default();
+        for request in [
+            command(&[b"SET", b"k", b"v"]),
+            command(&[b"SET", b"plain", b"v"]),
+            command(&[b"EXPIRE", b"k", b"1"]),
+        ] {
+            let _ = state.execute_request(request).unwrap();
+        }
+        // The deadline moved from "never" to a second out, so the wheel
+        // must know about it or the key is never reclaimed.
+        state.advance_logical_time(1_500);
+        assert!(
+            state.expiration_due(),
+            "EXPIRE never armed the expiry wheel"
+        );
+        state.apply(Operation::ExpireSweep {
+            write_time: state.logical_time,
+        });
+        assert!(!state.expiration_due());
+        assert_eq!(state.memory_usage(), memory_of(b"plain"));
+        assert_eq!(
+            state
+                .execute_request(command(&[b"GET", b"plain"]))
+                .unwrap()
+                .1,
+            Frame::bulk_string("v")
+        );
+
+        // PERSIST takes the key back off the wheel.
+        let _ = state
+            .execute_request(command(&[b"SET", b"later", b"v", b"EX", b"100"]))
+            .unwrap();
+        let _ = state
+            .execute_request(command(&[b"PERSIST", b"later"]))
+            .unwrap();
+        state.advance_logical_time(1_000_000);
+        assert!(!state.expiration_due());
+    }
+
+    #[test]
+    fn expire_flags_match_redis() {
+        let mut state = StateMachine::default();
+        let run = |state: &mut StateMachine, parts: &[&[u8]]| {
+            state
+                .execute_request(command(parts))
+                .map(|(_, frame)| frame)
+        };
+        let _ = run(&mut state, &[b"SET", b"a", b"1"]).unwrap();
+        let _ = run(&mut state, &[b"SET", b"b", b"1"]).unwrap();
+        let _ = run(&mut state, &[b"SET", b"c", b"1"]).unwrap();
+        let _ = run(&mut state, &[b"EXPIRE", b"b", b"100"]).unwrap();
+        let _ = run(&mut state, &[b"EXPIRE", b"c", b"100"]).unwrap();
+
+        // NX only arms a key without a TTL, XX only one with a TTL.
+        assert_eq!(
+            run(&mut state, &[b"EXPIRE", b"a", b"50", b"NX"]).unwrap(),
+            Frame::Integer(1)
+        );
+        assert_eq!(
+            run(&mut state, &[b"EXPIRE", b"a", b"50", b"NX"]).unwrap(),
+            Frame::Integer(0)
+        );
+        assert_eq!(
+            run(&mut state, &[b"EXPIRE", b"b", b"50", b"XX"]).unwrap(),
+            Frame::Integer(1)
+        );
+        assert_eq!(
+            run(&mut state, &[b"EXPIRE", b"a", b"5", b"XX"]).unwrap(),
+            Frame::Integer(1)
+        );
+
+        // GT raises a deadline, LT lowers one.
+        assert_eq!(
+            run(&mut state, &[b"EXPIRE", b"c", b"50", b"GT"]).unwrap(),
+            Frame::Integer(0)
+        );
+        assert_eq!(
+            run(&mut state, &[b"EXPIRE", b"c", b"500", b"GT"]).unwrap(),
+            Frame::Integer(1)
+        );
+        assert_eq!(
+            run(&mut state, &[b"EXPIRE", b"c", b"500", b"LT"]).unwrap(),
+            Frame::Integer(0)
+        );
+        assert_eq!(
+            run(&mut state, &[b"EXPIRE", b"c", b"50", b"LT"]).unwrap(),
+            Frame::Integer(1)
+        );
+        assert_eq!(
+            run(&mut state, &[b"PTTL", b"c"]).unwrap(),
+            Frame::Integer(50_000)
+        );
+        for (parts, message) in [
+            (
+                vec![
+                    b"EXPIRE".to_vec(),
+                    b"a".to_vec(),
+                    b"5".to_vec(),
+                    b"NX".to_vec(),
+                    b"XX".to_vec(),
+                ],
+                "ERR NX and XX options at the same time are not compatible",
+            ),
+            (
+                vec![
+                    b"EXPIRE".to_vec(),
+                    b"a".to_vec(),
+                    b"5".to_vec(),
+                    b"GT".to_vec(),
+                    b"LT".to_vec(),
+                ],
+                "ERR GT and LT options at the same time are not compatible",
+            ),
+            (
+                vec![
+                    b"EXPIRE".to_vec(),
+                    b"a".to_vec(),
+                    b"5".to_vec(),
+                    b"GT".to_vec(),
+                    b"NX".to_vec(),
+                ],
+                "ERR GT, LT, and/or NX options at the same time are not compatible",
+            ),
+            (
+                vec![
+                    b"EXPIRE".to_vec(),
+                    b"a".to_vec(),
+                    b"5".to_vec(),
+                    b"WAT".to_vec(),
+                ],
+                "ERR wrong number of arguments for 'EXPIRE' command",
+            ),
+            (
+                vec![
+                    b"EXPIRE".to_vec(),
+                    b"a".to_vec(),
+                    b"9223372036854775807".to_vec(),
+                ],
+                "ERR invalid expire time in 'EXPIRE' command",
+            ),
+        ] {
+            let request =
+                Request::Command(parts.iter().map(|p| Bytes::copy_from_slice(p)).collect());
+            assert_eq!(
+                state
+                    .prepare_request_inner(request)
+                    .unwrap_err()
+                    .to_string(),
+                message
+            );
+        }
+
+        // A non-positive timeout, or an absolute one in the past, deletes.
+        let _ = run(&mut state, &[b"SET", b"gone", b"v"]).unwrap();
+        assert_eq!(
+            run(&mut state, &[b"EXPIRE", b"gone", b"0"]).unwrap(),
+            Frame::Integer(1)
+        );
+        assert_eq!(run(&mut state, &[b"GET", b"gone"]).unwrap(), Frame::Null);
+        let _ = run(&mut state, &[b"SET", b"old", b"v"]).unwrap();
+        // The state's clock sits at zero here, so 0 is already the past.
+        assert_eq!(
+            run(&mut state, &[b"EXPIREAT", b"old", b"0"]).unwrap(),
+            Frame::Integer(1)
+        );
+        assert_eq!(run(&mut state, &[b"GET", b"old"]).unwrap(), Frame::Null);
+        assert_eq!(
+            run(&mut state, &[b"EXPIREAT", b"missing", b"1"]).unwrap(),
+            Frame::Integer(0)
+        );
+    }
+
+    #[test]
+    fn watch_versions_never_repeat_and_expiry_counts_as_absent() {
+        let mut state = StateMachine::default();
+        let token = |state: &StateMachine, key: &[u8]| {
+            state.key_versions(&[Bytes::copy_from_slice(key)])[0].1
+        };
+        let _ = state
+            .execute_request(command(&[b"SET", b"k", b"a"]))
+            .unwrap();
+        let observed = token(&state, b"k");
+        // Delete and recreate: a per-key counter restarting at 1 would hand
+        // back the very version the client watched.
+        let _ = state.execute_request(command(&[b"DEL", b"k"])).unwrap();
+        assert_eq!(token(&state, b"k"), None);
+        let _ = state
+            .execute_request(command(&[b"SET", b"k", b"b"]))
+            .unwrap();
+        assert_ne!(token(&state, b"k"), observed);
+        let stale = vec![(Bytes::from_static(b"k"), observed)];
+        let (transaction, _) = state
+            .prepare_transaction_with_id(
+                &[command(&[b"SET", b"k", b"c"])],
+                state.logical_time,
+                None,
+                stale.clone(),
+            )
+            .unwrap();
+        assert_eq!(state.apply(transaction), ApplyResult::Response(Frame::Null));
+
+        // A TTL change is a modification too.
+        let live = token(&state, b"k");
+        let _ = state
+            .execute_request(command(&[b"EXPIRE", b"k", b"100"]))
+            .unwrap();
+        assert_ne!(token(&state, b"k"), live);
+
+        // An expired-but-unswept key is absent for WATCH, on both sides of
+        // the check: a stale "present" token aborts, "absent" commits.
+        let expired = token(&state, b"k");
+        state.advance_logical_time(1_000_000);
+        assert_eq!(token(&state, b"k"), None);
+        let mut commit = |expectations: Vec<(Bytes, Option<u64>)>| {
+            let (transaction, _) = state
+                .prepare_transaction_with_id(
+                    &[command(&[b"SET", b"fresh", b"v"])],
+                    state.logical_time,
+                    None,
+                    expectations,
+                )
+                .unwrap();
+            state.apply(transaction)
+        };
+        assert_eq!(
+            commit(vec![(Bytes::from_static(b"k"), expired)]),
+            ApplyResult::Response(Frame::Null)
+        );
+        assert_eq!(
+            commit(vec![(Bytes::from_static(b"k"), None)]),
+            ApplyResult::Response(Frame::Array(vec![Frame::simple_string("OK")]))
+        );
+    }
+
+    #[test]
+    fn reads_hide_expired_keys_on_the_wall_clock() {
+        let mut state = StateMachine::default();
+        state.apply(Operation::AdvanceTime { write_time: 1_000 });
+        let _ = state
+            .execute_request(command(&[b"SET", b"k", b"v", b"PX", b"100"]))
+            .unwrap();
+        // No replicated entry has carried a later time; the wall clock has
+        // moved on anyway.
+        state.observe_now(1_200);
+        assert_eq!(state.logical_time, 1_000);
+        assert_eq!(
+            state.execute_request(command(&[b"GET", b"k"])).unwrap().1,
+            Frame::Null,
+            "an expired key must vanish from reads at once"
+        );
+        assert_eq!(
+            state
+                .prepare_request_inner(command(&[b"PTTL", b"k"]))
+                .unwrap()
+                .1,
+            Frame::Integer(-2)
+        );
+        // Apply still judges by the replicated clock alone: at 1000 the
+        // key has a second left, so the append lands on it.
+        state.apply(Operation::Append {
+            key: Bytes::from_static(b"k"),
+            suffix: Bytes::from_static(b"x"),
+        });
+        let stored = state
+            .values
+            .get(Bytes::from_static(b"k").as_ref())
+            .map(|entry| entry.value.clone());
+        assert_eq!(stored, Some(Value::String(Bytes::from_static(b"vx"))));
     }
 }
