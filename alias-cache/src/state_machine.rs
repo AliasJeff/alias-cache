@@ -175,6 +175,9 @@ const COMMANDS: &[(&[u8], usize, usize, bool)] = &[
     (b"TTL", 2, 2, false),
     (b"PTTL", 2, 2, false),
     (b"PERSIST", 2, 2, true),
+    // Connection replies, queueable inside MULTI.
+    (b"PING", 1, 2, false),
+    (b"ECHO", 2, 2, false),
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -379,6 +382,14 @@ pub enum Operation {
         max_memory: Option<u64>,
         max_batch_memory: u64,
     },
+    /// One queued command of a MULTI/EXEC transaction. Like a batch item it
+    /// runs inside apply on every replica, against the state at this log
+    /// position: reads and state-dependent errors are seen at commit time.
+    /// Kept last: bincode encodes variants by index and older entries must
+    /// keep decoding.
+    Request {
+        request: Request,
+    },
 }
 
 impl Operation {
@@ -420,6 +431,7 @@ impl Operation {
             | Self::Delete { .. } => 0,
             Self::AdvanceTime { write_time } => *write_time,
             Self::Transaction { write_time, .. } => *write_time,
+            Self::Request { .. } => 0,
         }
     }
 
@@ -460,7 +472,8 @@ impl Operation {
             | Self::AdvanceTime { .. }
             | Self::ExpireSweep { .. }
             | Self::SetPop { .. }
-            | Self::Transaction { .. } => &[],
+            | Self::Transaction { .. }
+            | Self::Request { .. } => &[],
         }
     }
 }
@@ -538,6 +551,7 @@ fn incoming_bytes(operation: &Operation) -> u64 {
         Operation::ClientBatch { .. }
         | Operation::ExpireSweep { .. }
         | Operation::SetPop { .. } => 0,
+        Operation::Request { request } => request_memory_bytes(request),
         Operation::Transaction { operations, .. } => operations.iter().map(incoming_bytes).sum(),
         Operation::Set { key, value } | Operation::SetWithExpiration { key, value, .. } => {
             (key.len() + value.len()) as u64
@@ -745,6 +759,24 @@ impl StateMachine {
         self.replicated_time = self.logical_time;
     }
 
+    /// Run one queued transaction command at its log position. A command
+    /// that fails is one error element; the rest of the transaction still
+    /// runs, as in Redis.
+    fn apply_queued(&mut self, request: Request) -> ApplyResult {
+        match self.prepare_request_inner(request) {
+            Ok((Some(operation), _)) => {
+                if self.check_memory(&operation).is_err() {
+                    return ApplyResult::Response(Frame::error(
+                        "OOM command not allowed when used memory > 'maxmemory'",
+                    ));
+                }
+                self.apply_inner(operation)
+            }
+            Ok((None, response)) => ApplyResult::Response(response),
+            Err(error) => ApplyResult::Response(crate::protocol::error_frame(error)),
+        }
+    }
+
     fn apply_inner(&mut self, operation: Operation) -> ApplyResult {
         let write_time = match &operation {
             Operation::Client { operation, .. } => Some(operation.write_time()),
@@ -783,6 +815,7 @@ impl StateMachine {
             | Operation::Delete { .. } => None,
             Operation::AdvanceTime { write_time } => Some(*write_time),
             Operation::Transaction { write_time, .. } => Some(*write_time),
+            Operation::Request { .. } => None,
         };
         if let Some(write_time) = write_time {
             self.advance_logical_time(write_time);
@@ -2234,26 +2267,32 @@ impl StateMachine {
                 write_time,
                 watch_expectations,
             } => {
-                // WATCH optimistic locking: the queued sub-operations run
-                // only when every watched key still sits at the version the
-                // client observed. Validation happens inside the log, so the
-                // check and the writes commit atomically on every replica.
+                // WATCH optimistic locking: the queued commands run only
+                // when every watched key still sits at the version the
+                // client observed. Validation happens inside the log, so
+                // the check and the writes commit atomically on every
+                // replica.
                 for (key, expected) in &watch_expectations {
                     if self.watch_token(key) != *expected {
-                        return ApplyResult::Response(Frame::Null);
+                        return ApplyResult::Response(Frame::NullArray);
                     }
                 }
                 self.advance_logical_time(write_time);
                 let mut responses = Vec::with_capacity(operations.len());
                 for operation in operations {
-                    let result = self.apply_inner(operation);
-                    match result {
-                        ApplyResult::Response(response) => responses.push(response),
-                        ApplyResult::NoResponse => responses.push(Frame::Null),
-                    }
+                    let result = match operation {
+                        Operation::Request { request } => self.apply_queued(request),
+                        operation => self.apply_inner(operation),
+                    };
+                    responses.push(match result {
+                        ApplyResult::Response(response) => response,
+                        ApplyResult::NoResponse => Frame::Null,
+                    });
                 }
                 ApplyResult::Response(Frame::Array(responses))
             }
+            // A queued command outside a transaction runs the same way.
+            Operation::Request { request } => self.apply_queued(request),
         }
     }
 
@@ -2656,6 +2695,16 @@ impl StateMachine {
         if command.eq_ignore_ascii_case(b"PERSIST") {
             return self.execute_persist(arguments);
         }
+        if command.eq_ignore_ascii_case(b"PING") {
+            let reply = match arguments.len() {
+                1 => Frame::simple_string("PONG"),
+                _ => Frame::bulk_string(arguments[1].clone()),
+            };
+            return Ok((None, reply));
+        }
+        if command.eq_ignore_ascii_case(b"ECHO") {
+            return Ok((None, Frame::bulk_string(arguments[1].clone())));
+        }
         Err(Error::protocol(format!(
             "unknown command '{}'",
             String::from_utf8_lossy(command)
@@ -2670,6 +2719,9 @@ impl StateMachine {
         self.prepare_transaction_with_id(requests, write_time, None, Vec::new())
     }
 
+    /// Wrap queued commands as one transaction entry. Nothing executes
+    /// here: the commands run inside apply on every replica, so EXEC needs
+    /// no trial run and no copy of the state.
     pub fn prepare_transaction_with_id(
         &self,
         requests: &[Request],
@@ -2677,50 +2729,52 @@ impl StateMachine {
         request_id: Option<ClientRequestId>,
         watch_expectations: Vec<(Bytes, Option<u64>)>,
     ) -> Result<(Operation, Frame)> {
-        let mut state = self.clone();
-        state.advance_logical_time(write_time);
-        let mut operations = Vec::with_capacity(requests.len());
-        let mut responses = Vec::with_capacity(requests.len());
-        for request in requests {
-            let Request::Command(arguments) = request;
-            if arguments
-                .first()
-                .is_some_and(|command| command.eq_ignore_ascii_case(b"EXEC"))
-            {
-                return Err(Error::protocol("EXEC is not allowed inside a transaction"));
-            }
-            if arguments
-                .first()
-                .is_some_and(|command| command.eq_ignore_ascii_case(b"MULTI"))
-            {
-                return Err(Error::protocol("MULTI is not allowed inside a transaction"));
-            }
-            let request = Request::Command(arguments.clone());
-            let (operation, response) = state.prepare_request(request.clone())?;
-            let Some(operation) = operation else {
-                return Err(Error::protocol(
-                    "transaction command must be a replicated write",
-                ));
-            };
-            let applied = state.apply(operation.clone());
-            if applied != ApplyResult::Response(response.clone()) {
-                return Err(Error::server(
-                    "prepared transaction response differs from applied response",
-                ));
-            }
-            operations.push(operation);
-            responses.push(response);
-        }
+        let operations = requests
+            .iter()
+            .cloned()
+            .map(|request| Operation::Request { request })
+            .collect();
         let operation = Operation::Transaction {
             operations,
-            write_time: state.logical_time,
+            write_time: self.logical_time.max(write_time),
             watch_expectations,
         };
         let operation = request_id.map_or(operation.clone(), |request_id| Operation::Client {
             request_id,
             operation: Box::new(operation),
         });
-        Ok((operation, Frame::Array(responses)))
+        // The preview frame is never sent: the reply is produced by apply.
+        Ok((operation, Frame::Array(Vec::new())))
+    }
+
+    /// Queue-time check for MULTI. A command that can never run — unknown
+    /// name or wrong arity — is reported when it is queued and marks the
+    /// transaction for an EXECABORT, instead of surfacing at EXEC.
+    pub fn validate_queued_command(request: &Request) -> std::result::Result<(), String> {
+        let Request::Command(arguments) = request;
+        let Some(command) = arguments.first() else {
+            return Err("ERR unknown command ''".to_string());
+        };
+        if command.eq_ignore_ascii_case(b"UNWATCH") {
+            return if arguments.len() == 1 {
+                Ok(())
+            } else {
+                Err("ERR wrong number of arguments for 'unwatch' command".to_string())
+            };
+        }
+        let Some((name, min_args, max_args, _)) = command_spec(command) else {
+            return Err(format!(
+                "ERR unknown command '{}'",
+                String::from_utf8_lossy(command)
+            ));
+        };
+        if arguments.len() < *min_args || arguments.len() > *max_args {
+            return Err(format!(
+                "ERR wrong number of arguments for '{}' command",
+                String::from_utf8_lossy(name).to_ascii_lowercase()
+            ));
+        }
+        Ok(())
     }
 
     pub fn execute_request(&mut self, request: Request) -> Result<(Option<Operation>, Frame)> {
@@ -6146,7 +6200,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             state.apply(stale),
-            ApplyResult::Response(Frame::Null),
+            ApplyResult::Response(Frame::NullArray),
             "a stale watch must abort the transaction"
         );
         // The aborted transaction must not have touched the key.
@@ -6175,7 +6229,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             state.apply(pending),
-            ApplyResult::Response(Frame::Null),
+            ApplyResult::Response(Frame::NullArray),
             "creation of a watched-missing key must abort"
         );
     }
@@ -9230,37 +9284,87 @@ mod tests {
     }
 
     #[test]
-    fn transaction_prepares_ordered_ttl_writes_as_one_operation() {
+    fn transaction_queues_commands_and_runs_them_in_order_at_apply() {
         let state = StateMachine::default();
         let requests = vec![
             command(&[b"SET", b"key", b"value", b"PX", b"1000"]),
             command(&[b"PERSIST", b"key"]),
         ];
-        let (operation, response) = state.prepare_transaction(&requests, 1_000).unwrap();
-        assert_eq!(
-            response,
-            Frame::Array(vec![Frame::simple_string("OK"), Frame::Integer(1),])
-        );
+        let (operation, _) = state.prepare_transaction(&requests, 1_000).unwrap();
+        // Preparing wraps and orders the commands; nothing has run yet.
         assert!(matches!(
             operation,
             Operation::Transaction {
-                operations,
+                ref operations,
                 write_time: 1_000,
                 ..
             } if operations.len() == 2
+                && matches!(&operations[0], Operation::Request { request }
+                    if request == &requests[0])
+                && matches!(&operations[1], Operation::Request { request }
+                    if request == &requests[1])
         ));
         assert_eq!(state.logical_time(), 0);
+
+        // Every replica executes the queue at the entry's log position, so
+        // the second command sees the first one's effect.
+        let mut replica = StateMachine::default();
+        assert_eq!(
+            replica.apply(operation),
+            ApplyResult::Response(Frame::Array(vec![
+                Frame::simple_string("OK"),
+                Frame::Integer(1),
+            ]))
+        );
+        assert_eq!(replica.logical_time(), 1_000);
+        assert_eq!(
+            replica
+                .execute_request(command(&[b"PTTL", b"key"]))
+                .unwrap()
+                .1,
+            Frame::Integer(-1)
+        );
     }
 
     #[test]
-    fn transaction_rejects_reads_without_mutating_state() {
-        let state = StateMachine::default();
-        let before = state.clone();
-        let error = state
-            .prepare_transaction(&[command(&[b"GET", b"missing"])], 1_000)
-            .unwrap_err();
-        assert!(error.to_string().contains("replicated write"));
-        assert_eq!(state, before);
+    fn transaction_runs_reads_and_no_ops_and_collects_errors_per_element() {
+        let mut state = StateMachine::default();
+        let _ = state
+            .execute_request(command(&[b"RPUSH", b"queue", b"job"]))
+            .unwrap();
+        // A read, a pop that empties the list, a failing command and two
+        // more writes: the error is one element, the rest still run.
+        let requests = vec![
+            command(&[b"LLEN", b"queue"]),
+            command(&[b"LPOP", b"queue"]),
+            command(&[b"LPOP", b"queue"]),
+            command(&[b"INCR", b"counter"]),
+            command(&[b"HSET", b"counter", b"f", b"v"]),
+            command(&[b"RPUSH", b"done", b"1"]),
+            command(&[b"GET", b"counter"]),
+            command(&[b"PING"]),
+        ];
+        let (operation, _) = state.prepare_transaction(&requests, 1_000).unwrap();
+        assert_eq!(
+            state.apply(operation),
+            ApplyResult::Response(Frame::Array(vec![
+                Frame::Integer(1),
+                Frame::bulk_string("job"),
+                Frame::Null,
+                Frame::Integer(1),
+                Frame::error("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                Frame::Integer(1),
+                Frame::bulk_string("1"),
+                Frame::simple_string("PONG"),
+            ]))
+        );
+        assert_eq!(
+            state
+                .execute_request(command(&[b"EXISTS", b"queue"]))
+                .unwrap()
+                .1,
+            Frame::Integer(0)
+        );
     }
 
     #[test]
@@ -9790,7 +9894,10 @@ mod tests {
                 stale.clone(),
             )
             .unwrap();
-        assert_eq!(state.apply(transaction), ApplyResult::Response(Frame::Null));
+        assert_eq!(
+            state.apply(transaction),
+            ApplyResult::Response(Frame::NullArray)
+        );
 
         // A TTL change is a modification too.
         let live = token(&state, b"k");
@@ -9817,7 +9924,7 @@ mod tests {
         };
         assert_eq!(
             commit(vec![(Bytes::from_static(b"k"), expired)]),
-            ApplyResult::Response(Frame::Null)
+            ApplyResult::Response(Frame::NullArray)
         );
         assert_eq!(
             commit(vec![(Bytes::from_static(b"k"), None)]),

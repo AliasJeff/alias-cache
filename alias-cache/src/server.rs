@@ -323,7 +323,7 @@ async fn handle_raft_connection(
 ) -> Result<()> {
     let mut decoder = Decoder::new(limits);
     let mut input = [0_u8; 8 * 1024];
-    let mut transaction = None;
+    let mut transaction: Option<TransactionState> = None;
     let mut watched: BTreeMap<Bytes, Option<u64>> = BTreeMap::new();
     let mut resp_version = RespVersion::Resp2;
     let mut authenticated = password.is_none();
@@ -727,10 +727,18 @@ fn hello_command(
     ])
 }
 
+/// A connection's MULTI state: the queued commands, and whether one of
+/// them was rejected at queue time (EXEC then answers EXECABORT).
+#[derive(Default)]
+struct TransactionState {
+    queue: Vec<crate::protocol::Request>,
+    dirty: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_transaction_command(
     raft: &RaftHandle,
-    transaction: &mut Option<Vec<crate::protocol::Request>>,
+    transaction: &mut Option<TransactionState>,
     watched: &mut BTreeMap<Bytes, Option<u64>>,
     request: crate::protocol::Request,
     sentinel_context: &SentinelContext,
@@ -771,13 +779,19 @@ async fn handle_transaction_command(
     let crate::protocol::Request::Command(arguments) = &request;
     let command = arguments.first().map(|argument| argument.as_ref());
     if command.is_some_and(|command| command.eq_ignore_ascii_case(b"MULTI")) {
+        if arguments.len() != 1 {
+            return Frame::error("ERR wrong number of arguments for 'multi' command");
+        }
         if transaction.is_some() {
             return Frame::error("ERR MULTI calls can not be nested");
         }
-        *transaction = Some(Vec::new());
+        *transaction = Some(TransactionState::default());
         return Frame::simple_string("OK");
     }
     if command.is_some_and(|command| command.eq_ignore_ascii_case(b"DISCARD")) {
+        if arguments.len() != 1 {
+            return Frame::error("ERR wrong number of arguments for 'discard' command");
+        }
         if transaction.take().is_none() {
             return Frame::error("ERR DISCARD without MULTI");
         }
@@ -785,11 +799,62 @@ async fn handle_transaction_command(
         return Frame::simple_string("OK");
     }
     if command.is_some_and(|command| command.eq_ignore_ascii_case(b"EXEC")) {
-        let Some(requests) = transaction.take() else {
+        if arguments.len() != 1 {
+            return Frame::error("ERR wrong number of arguments for 'exec' command");
+        }
+        let Some(transaction) = transaction.take() else {
             return Frame::error("ERR EXEC without MULTI");
         };
-        let expectations = std::mem::take(watched).into_iter().collect();
+        let mut expectations = std::mem::take(watched);
+        if transaction.dirty {
+            return Frame::error("EXECABORT Transaction discarded because previous errors.");
+        }
+        // UNWATCH queued inside MULTI drops every WATCH before the CAS
+        // check, exactly as it does at top level.
+        let unwatches = transaction
+            .queue
+            .iter()
+            .any(|request| request.command_name() == b"UNWATCH");
+        if unwatches {
+            expectations.clear();
+        }
+        let requests: Vec<crate::protocol::Request> = transaction
+            .queue
+            .into_iter()
+            .filter(|request| request.command_name() != b"UNWATCH")
+            .collect();
+        if requests.is_empty() {
+            return Frame::Array(Vec::new());
+        }
+        let expectations = expectations.into_iter().collect();
         return execute_transaction_with_tls(raft, requests, expectations, tls_connector).await;
+    }
+    if let Some(transaction) = transaction.as_mut() {
+        // Queue time: a command that can never run is reported here and
+        // dooms the transaction, instead of failing the whole EXEC later.
+        if command.is_some_and(|command| command.eq_ignore_ascii_case(b"WATCH")) {
+            return Frame::error("ERR WATCH inside MULTI is not allowed");
+        }
+        if command.is_some_and(|command| {
+            command.eq_ignore_ascii_case(b"EVAL")
+                || command.eq_ignore_ascii_case(b"EVALSHA")
+                || command.eq_ignore_ascii_case(b"SCRIPT")
+        }) {
+            // Scripts run on the leader before the entry is proposed; they
+            // cannot run inside apply like a queued command.
+            transaction.dirty = true;
+            return Frame::error("ERR script commands are not supported inside MULTI");
+        }
+        if let Err(message) = crate::state_machine::StateMachine::validate_queued_command(&request)
+        {
+            transaction.dirty = true;
+            return Frame::error(message);
+        }
+        if transaction.queue.len() >= 1_024 {
+            return Frame::error("ERR transaction command limit exceeded");
+        }
+        transaction.queue.push(request);
+        return Frame::simple_string("QUEUED");
     }
     if command.is_some_and(|command| command.eq_ignore_ascii_case(b"UNWATCH")) {
         if arguments.len() != 1 {
@@ -835,20 +900,6 @@ async fn handle_transaction_command(
             }
             Err(error) => crate::protocol::error_frame(error),
         };
-    }
-    if let Some(requests) = transaction {
-        if command.is_some_and(|command| {
-            command.eq_ignore_ascii_case(b"DISCARD")
-                || command.eq_ignore_ascii_case(b"MULTI")
-                || command.eq_ignore_ascii_case(b"EXEC")
-        }) {
-            return Frame::error("ERR transaction control command is invalid here");
-        }
-        if requests.len() >= 1_024 {
-            return Frame::error("ERR transaction command limit exceeded");
-        }
-        requests.push(request);
-        return Frame::simple_string("QUEUED");
     }
     execute_client_command_with_tls(raft, request, tls_connector).await
 }
@@ -2931,5 +2982,208 @@ mod tests {
             Frame::error("ERR unknown command")
         );
         cluster.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn transactions_run_reads_collect_errors_and_abort_on_queue_time_errors() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let config = Config {
+            client_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            raft_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            data_dir: unique_server_dir("multi-semantics"),
+            ..Config::default()
+        };
+        let listener = TcpListener::bind(config.client_addr).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let data_dir = config.data_dir.clone();
+        let shutdown = Arc::new(shutdown_rx);
+        let raft = Arc::new(
+            open_single_node(
+                config.node_id,
+                &config.data_dir,
+                config.raft_addr.to_string(),
+                None,
+                10_000,
+            )
+            .await
+            .unwrap(),
+        );
+        let limits = config.protocol_limits();
+        let sentinel_context = SentinelContext::from_config(&config);
+        let stats = crate::info::StatsContext::new("target/stats-test", 0, None);
+        // Two clients at once: the second one races the first one's
+        // transaction.
+        let task = tokio::spawn(async move {
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                handlers.push(tokio::spawn(handle_raft_connection(
+                    stream,
+                    shutdown.clone(),
+                    raft.clone(),
+                    limits,
+                    sentinel_context.clone(),
+                    None,
+                    None,
+                    stats.clone(),
+                    BatchCommitterHandle::direct(),
+                )));
+            }
+            for handler in handlers {
+                let _ = handler.await;
+            }
+        });
+        let mut frames = FrameReader::new();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        async fn round(client: &mut TcpStream, frames: &mut FrameReader, parts: &[&[u8]]) -> Frame {
+            client.write_all(&encode_command(parts)).await.unwrap();
+            frames.next_frame(client).await
+        }
+        let queued = Frame::simple_string("QUEUED");
+        let ok = || Frame::simple_string("OK");
+
+        // A read and a no-op pop inside MULTI: both used to fail the whole
+        // EXEC with "transaction command must be a replicated write".
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"RPUSH", b"q", b"x"]).await,
+            Frame::Integer(1)
+        );
+        assert_eq!(round(&mut client, &mut frames, &[b"MULTI"]).await, ok());
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"LPOP", b"q"]).await,
+            queued
+        );
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"LPOP", b"q"]).await,
+            queued
+        );
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"SET", b"done", b"1"]).await,
+            queued
+        );
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"GET", b"done"]).await,
+            queued
+        );
+        assert_eq!(round(&mut client, &mut frames, &[b"PING"]).await, queued);
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"EXEC"]).await,
+            Frame::Array(vec![
+                Frame::bulk_string("x"),
+                Frame::Null,
+                ok(),
+                Frame::bulk_string("1"),
+                Frame::simple_string("PONG"),
+            ])
+        );
+
+        // A command that can never run is reported when queued and dooms
+        // the transaction: EXEC answers EXECABORT and runs nothing.
+        assert_eq!(round(&mut client, &mut frames, &[b"MULTI"]).await, ok());
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"SET", b"a"]).await,
+            Frame::error("ERR wrong number of arguments for 'set' command")
+        );
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"SET", b"b", b"2"]).await,
+            queued
+        );
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"EXEC"]).await,
+            Frame::error("EXECABORT Transaction discarded because previous errors.")
+        );
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"EXISTS", b"a", b"b"]).await,
+            Frame::Integer(0)
+        );
+        assert_eq!(round(&mut client, &mut frames, &[b"MULTI"]).await, ok());
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"NOPE"]).await,
+            Frame::error("ERR unknown command 'NOPE'")
+        );
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"EXEC"]).await,
+            Frame::error("EXECABORT Transaction discarded because previous errors.")
+        );
+
+        // A runtime failure is one error element; the rest still commit.
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"SET", b"k", b"abc"]).await,
+            ok()
+        );
+        assert_eq!(round(&mut client, &mut frames, &[b"MULTI"]).await, ok());
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"SET", b"j", b"1"]).await,
+            queued
+        );
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"INCR", b"k"]).await,
+            queued
+        );
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"EXEC"]).await,
+            Frame::Array(vec![
+                ok(),
+                Frame::error("ERR value is not an integer or out of range"),
+            ])
+        );
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"GET", b"j"]).await,
+            Frame::bulk_string("1")
+        );
+
+        // UNWATCH is queued; it drops the WATCH before the CAS check, so a
+        // change to the key no longer aborts.
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"WATCH", b"k"]).await,
+            ok()
+        );
+        assert_eq!(round(&mut client, &mut frames, &[b"MULTI"]).await, ok());
+        assert_eq!(round(&mut client, &mut frames, &[b"UNWATCH"]).await, queued);
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"SET", b"k", b"mine"]).await,
+            queued
+        );
+        let mut other = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(
+            round(&mut other, &mut frames, &[b"SET", b"k", b"theirs"]).await,
+            ok()
+        );
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"EXEC"]).await,
+            Frame::Array(vec![ok()])
+        );
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"GET", b"k"]).await,
+            Frame::bulk_string("mine")
+        );
+
+        // Scripts cannot be queued, control commands take no arguments,
+        // and an empty queue answers with an empty array.
+        assert_eq!(round(&mut client, &mut frames, &[b"MULTI"]).await, ok());
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"EVAL", b"return 1", b"0"]).await,
+            Frame::error("ERR script commands are not supported inside MULTI")
+        );
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"EXEC"]).await,
+            Frame::error("EXECABORT Transaction discarded because previous errors.")
+        );
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"MULTI", b"x"]).await,
+            Frame::error("ERR wrong number of arguments for 'multi' command")
+        );
+        assert_eq!(round(&mut client, &mut frames, &[b"MULTI"]).await, ok());
+        // An empty queue answers `*0`. The shared test decoder skips empty
+        // arrays (they are a no-op on the command side), so read the raw
+        // bytes for this one.
+        client.write_all(&encode_command(&[b"EXEC"])).await.unwrap();
+        let mut raw = [0_u8; 4];
+        client.read_exact(&mut raw).await.unwrap();
+        assert_eq!(&raw, b"*0\r\n");
+
+        shutdown_tx.send(true).unwrap();
+        let _ = task.await;
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 }

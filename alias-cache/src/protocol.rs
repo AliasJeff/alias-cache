@@ -28,6 +28,10 @@ pub enum Frame {
         attributes: Vec<(Frame, Frame)>,
         value: Box<Frame>,
     },
+    /// A null array (`*-1` on RESP2): an aborted EXEC, where a null bulk
+    /// string would be the wrong type. Kept last: frames ride in raft
+    /// replies and snapshots as bincode variant indices.
+    NullArray,
 }
 
 impl PartialEq for Frame {
@@ -39,7 +43,7 @@ impl PartialEq for Frame {
             | (Self::BigNumber(left), Self::BigNumber(right))
             | (Self::BulkError(left), Self::BulkError(right)) => left == right,
             (Self::Integer(left), Self::Integer(right)) => left == right,
-            (Self::Null, Self::Null) => true,
+            (Self::Null, Self::Null) | (Self::NullArray, Self::NullArray) => true,
             (Self::Boolean(left), Self::Boolean(right)) => left == right,
             (Self::Double(left), Self::Double(right)) => left.to_bits() == right.to_bits(),
             (Self::Array(left), Self::Array(right))
@@ -129,6 +133,14 @@ impl Frame {
                     output.extend_from_slice(b"_\r\n");
                 } else {
                     output.extend_from_slice(b"$-1\r\n");
+                }
+                Ok(())
+            }
+            Self::NullArray => {
+                if version == RespVersion::Resp3 {
+                    output.extend_from_slice(b"_\r\n");
+                } else {
+                    output.extend_from_slice(b"*-1\r\n");
                 }
                 Ok(())
             }
@@ -763,6 +775,7 @@ impl fmt::Display for Frame {
             Self::Integer(value) => write!(formatter, ":{value}"),
             Self::BulkString(value) => write!(formatter, "${} bytes", value.len()),
             Self::Null => formatter.write_str("$-1"),
+            Self::NullArray => formatter.write_str("*-1"),
             Self::Boolean(value) => write!(formatter, "#{value}"),
             Self::Double(value) => write!(formatter, ",{value}"),
             Self::Map(values) => write!(formatter, "%{} pairs", values.len()),
