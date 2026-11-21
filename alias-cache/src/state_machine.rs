@@ -485,6 +485,13 @@ pub struct StateMachine {
     #[serde(skip, default)]
     max_memory: Option<u64>,
     logical_time: u64,
+    /// Clock carried by replicated entries only. While applying, this is the
+    /// clock every expiry check and timestamp sees: it is a pure function of
+    /// the log, so leader and followers compute identical results even though
+    /// the leader's own `logical_time` runs ahead between prepare and apply.
+    /// Not serialized: a recovered state starts with both clocks equal.
+    #[serde(skip, default)]
+    replicated_time: u64,
     /// Idempotency cache: request_id → response for client retries.
     /// A plain HashMap: every touch on the write path (prepare-time dedup
     /// get, apply-time dedup get, cache insert, eviction) is a point
@@ -668,7 +675,36 @@ struct Entry {
 }
 
 impl StateMachine {
+    /// Apply one replicated entry. For the duration of the call the visible
+    /// clock is the replicated one (see `replicated_time`); the node's own
+    /// clock is restored afterwards and never falls behind it.
     pub fn apply(&mut self, operation: Operation) -> ApplyResult {
+        std::mem::swap(&mut self.logical_time, &mut self.replicated_time);
+        let result = self.apply_inner(operation);
+        std::mem::swap(&mut self.logical_time, &mut self.replicated_time);
+        self.logical_time = self.logical_time.max(self.replicated_time);
+        result
+    }
+
+    /// The state as a snapshot stores it: with the replicated clock, so the
+    /// bytes depend on the log alone and not on which node built it.
+    pub fn for_snapshot(mut self) -> Self {
+        self.logical_time = self.replicated_time;
+        self
+    }
+
+    /// The clock replicated entries have carried so far.
+    pub fn replicated_clock(&self) -> u64 {
+        self.replicated_time
+    }
+
+    /// Call once after a state is loaded from a snapshot: both clocks start
+    /// from the stored value.
+    pub fn finish_recovery(&mut self) {
+        self.replicated_time = self.logical_time;
+    }
+
+    fn apply_inner(&mut self, operation: Operation) -> ApplyResult {
         let write_time = match &operation {
             Operation::Client { operation, .. } => Some(operation.write_time()),
             Operation::ClientBatch { write_time, .. } => Some(*write_time),
@@ -718,7 +754,7 @@ impl StateMachine {
                 if let Some(response) = self.client_results.get(&request_id) {
                     return ApplyResult::Response(response.clone());
                 }
-                let result = self.apply(*operation);
+                let result = self.apply_inner(*operation);
                 if let ApplyResult::Response(response) = &result {
                     self.cache_client_response(request_id, response.clone());
                 }
@@ -748,7 +784,7 @@ impl StateMachine {
                         }) {
                             Frame::error("OOM command not allowed when used memory > 'maxmemory'")
                         } else {
-                            match self.apply(operation) {
+                            match self.apply_inner(operation) {
                                 ApplyResult::Response(response) => response,
                                 ApplyResult::NoResponse => Frame::Null,
                             }
@@ -2177,7 +2213,7 @@ impl StateMachine {
                 self.advance_logical_time(write_time);
                 let mut responses = Vec::with_capacity(operations.len());
                 for operation in operations {
-                    let result = self.apply(operation);
+                    let result = self.apply_inner(operation);
                     match result {
                         ApplyResult::Response(response) => responses.push(response),
                         ApplyResult::NoResponse => responses.push(Frame::Null),
@@ -2869,7 +2905,17 @@ impl StateMachine {
         self.logical_time
     }
 
+    /// Move the replicated clock to at least `logical_time`: what applying
+    /// an entry stamped with it does. The node's own clock moves with it.
     pub fn advance_logical_time(&mut self, logical_time: u64) {
+        self.logical_time = self.logical_time.max(logical_time);
+        self.replicated_time = self.replicated_time.max(logical_time);
+    }
+
+    /// Move only this node's own clock. The leader stamps new entries with
+    /// it between entries; apply must never see it, so it stays out of
+    /// `replicated_time`.
+    pub fn advance_local_clock(&mut self, logical_time: u64) {
         self.logical_time = self.logical_time.max(logical_time);
     }
 
@@ -9331,5 +9377,77 @@ mod tests {
                 .1,
             Frame::bulk_string("6-0")
         );
+    }
+
+    #[test]
+    fn apply_sees_only_the_replicated_clock() {
+        let mut leader = StateMachine::default();
+        let mut follower = StateMachine::default();
+        for state in [&mut leader, &mut follower] {
+            state.apply(Operation::AdvanceTime { write_time: 1_000 });
+            let _ = state.execute_request(command(&[b"SADD", b"s", b"a", b"b", b"c", b"d"]));
+        }
+        // The leader kept preparing after this entry was proposed, so its
+        // own clock has moved on while the replicated clock has not.
+        leader.advance_local_clock(1_500);
+        let batch = |request_id, request| Operation::ClientBatch {
+            request_id,
+            request,
+            write_time: 1_000,
+            max_memory: None,
+            max_batch_memory: u64::MAX,
+        };
+        // Every result below is derived from the clock: a relative TTL, the
+        // SPOP seed, an XADD auto-ID and a relative EXPIRE.
+        for (request_id, request) in [
+            (1, command(&[b"SET", b"k", b"v", b"EX", b"10"])),
+            (2, command(&[b"SPOP", b"s", b"2"])),
+            (3, command(&[b"XADD", b"stream", b"*", b"f", b"v"])),
+            (4, command(&[b"EXPIRE", b"s", b"5"])),
+        ] {
+            assert_eq!(
+                leader.apply(batch(request_id, request.clone())),
+                follower.apply(batch(request_id, request)),
+                "replicas computed different results"
+            );
+        }
+        assert_eq!(follower.logical_time, 1_000);
+        // Same stored data, TTLs and versions on both.
+        let mut normalized = leader.clone();
+        normalized.logical_time = follower.logical_time;
+        assert_eq!(normalized, follower);
+        // The leader's own clock survives the apply.
+        assert_eq!(leader.logical_time, 1_500);
+        assert_eq!(leader.replicated_time, 1_000);
+    }
+
+    #[test]
+    fn apply_time_expiry_checks_use_the_replicated_clock() {
+        let mut leader = StateMachine::default();
+        let mut follower = StateMachine::default();
+        for state in [&mut leader, &mut follower] {
+            state.apply(Operation::AdvanceTime { write_time: 1_000 });
+            let _ = state.execute_request(command(&[b"SET", b"k", b"v", b"EX", b"1"]));
+        }
+        // The leader alone believes the key has expired. An operation with
+        // no clock of its own must not resurrect the key on one replica and
+        // append to it on another.
+        leader.advance_local_clock(2_500);
+        let append = || Operation::Append {
+            key: Bytes::from_static(b"k"),
+            suffix: Bytes::from_static(b"-more"),
+        };
+        assert_eq!(leader.apply(append()), follower.apply(append()));
+        assert_eq!(
+            leader
+                .prepare_request_inner(command(&[b"GET", b"k"]))
+                .unwrap()
+                .1,
+            Frame::Null,
+            "the leader's own clock still hides the expired key from reads"
+        );
+        let mut normalized = leader.clone();
+        normalized.logical_time = follower.logical_time;
+        assert_eq!(normalized, follower);
     }
 }

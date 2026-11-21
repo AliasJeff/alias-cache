@@ -346,6 +346,15 @@ fn decode_raft_snapshot(data: &[u8]) -> io::Result<(StateMachine, Vec<Operation>
     Ok((payload.state, payload.pending_operations))
 }
 
+/// Undo a failed full build: the operations it had folded away go back in
+/// front of the next delta, behind anything applied while it ran.
+fn release_failed_build(inner: &mut MemState, folded: Vec<Operation>) {
+    inner.snapshot_state = SnapshotState::End;
+    let mut still_pending = folded;
+    still_pending.append(&mut inner.snapshot_queue);
+    inner.pending_deltas.append(&mut still_pending);
+}
+
 fn delta_file_path(snapshot_path: &Path) -> PathBuf {
     snapshot_path.with_extension("deltas")
 }
@@ -617,6 +626,7 @@ fn decode_snapshot_blob(data: &[u8]) -> io::Result<(StateMachine, Vec<Operation>
     }
     state.recompute_memory();
     state.rebuild_expiry_wheel();
+    state.finish_recovery();
     Ok((state, Vec::new()))
 }
 
@@ -930,6 +940,16 @@ impl MemStateMachine {
         self.inner.read().await.state.clone()
     }
 
+    /// Clock carried by replicated entries so far.
+    pub async fn replicated_clock(&self) -> u64 {
+        self.inner.read().await.state.replicated_clock()
+    }
+
+    /// The configured memory limit, read without cloning the state.
+    pub async fn max_memory_limit(&self) -> Option<u64> {
+        self.inner.read().await.state.max_memory_limit()
+    }
+
     /// Validate and wrap a client batch against the live state machine
     /// without cloning it: prepare is pure validation and operation
     /// generation, so it can run under the state lock directly.
@@ -966,7 +986,9 @@ impl MemStateMachine {
     ) -> Result<(Option<Operation>, Frame), String> {
         if is_replicated_write(request.command_name()) {
             let mut guard = self.inner.write().await;
-            guard.state.advance_logical_time(write_time);
+            // The leader's own clock: it stamps the entry, and apply on
+            // every replica (this one included) sees only that stamp.
+            guard.state.advance_local_clock(write_time);
             guard
                 .state
                 .prepare_request_with_id(request, request_id)
@@ -1028,14 +1050,12 @@ pub async fn execute_client_request(
     execute_client_request_with_id(raft, new_client_request_id(), request).await
 }
 
-pub async fn execute_client_request_with_id(
+/// Linearizable-read barrier: the leader lease when it holds, otherwise a
+/// quorum-confirmed ReadIndex round. `Ok(Err(..))` means the read must go
+/// to the leader named in the outcome.
+async fn linearizable_barrier(
     raft: &RaftHandle,
-    request_id: ClientRequestId,
-    request: Request,
-) -> Result<ClientRequestOutcome, String> {
-    // Reads establish the leader-lease barrier BEFORE touching the state
-    // machine: a valid lease proves this node still leads without a log
-    // append or a quorum round.
+) -> Result<Result<(), ClientRequestOutcome>, String> {
     // The lease spans election_timeout_max and is renewed by follower
     // heartbeat acknowledgements, so a partitioned leader stops answering
     // reads within that window.
@@ -1045,48 +1065,95 @@ pub async fn execute_client_request_with_id(
     // lease), fall back to the quorum-confirmed ReadIndex barrier: live
     // leaders keep serving reads, and a partitioned leader fails the
     // probes — still never serving stale data.
-    if !is_replicated_write(request.command_name()) {
-        let barrier = raft
-            .ensure_linearizable(openraft::ReadPolicy::LeaseRead)
-            .await;
-        let barrier = match barrier {
-            Ok(done) => Ok(done),
-            Err(error) => {
-                let lease_lapsed_no_leader = error
-                    .forward_to_leader()
-                    .is_some_and(|forward| forward.leader_node.is_none());
-                if lease_lapsed_no_leader {
-                    raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex)
-                        .await
-                } else {
-                    Err(error)
-                }
+    let barrier = raft
+        .ensure_linearizable(openraft::ReadPolicy::LeaseRead)
+        .await;
+    let barrier = match barrier {
+        Ok(done) => Ok(done),
+        Err(error) => {
+            let lease_lapsed_no_leader = error
+                .forward_to_leader()
+                .is_some_and(|forward| forward.leader_node.is_none());
+            if lease_lapsed_no_leader {
+                raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex)
+                    .await
+            } else {
+                Err(error)
             }
-        };
-        if let Err(error) = barrier {
-            if let Some(forward) = error.forward_to_leader() {
-                if let Some(node) = &forward.leader_node {
-                    return Ok(ClientRequestOutcome::Redirect(node.addr.clone()));
-                }
-                return Err("raft leader is not known".to_string());
-            }
-            return Err(format!("raft read barrier failed: {error}"));
         }
+    };
+    if let Err(error) = barrier {
+        if let Some(forward) = error.forward_to_leader() {
+            if let Some(node) = &forward.leader_node {
+                return Ok(Err(ClientRequestOutcome::Redirect(node.addr.clone())));
+            }
+            return Err("raft leader is not known".to_string());
+        }
+        return Err(format!("raft read barrier failed: {error}"));
+    }
+    Ok(Ok(()))
+}
+
+pub async fn execute_client_request_with_id(
+    raft: &RaftHandle,
+    request_id: ClientRequestId,
+    request: Request,
+) -> Result<ClientRequestOutcome, String> {
+    let replicated_write = is_replicated_write(request.command_name());
+    // Reads establish the leader-lease barrier BEFORE touching the state
+    // machine: a valid lease proves this node still leads without a log
+    // append or a quorum round.
+    if !replicated_write && let Err(redirect) = linearizable_barrier(raft).await? {
+        return Ok(redirect);
     }
     let write_time = current_time_millis();
-    let (operation, response) = raft
+    // The probe validates against live state; the original request is the
+    // one that travels in the log entry.
+    let probe = request.clone();
+    let (operation, response, max_memory) = raft
         .with_state_machine(move |state_machine| {
             Box::pin(async move {
-                state_machine
-                    .prepare_request_live(request, write_time, Some(request_id))
-                    .await
+                let max_memory = state_machine.max_memory_limit().await;
+                let (operation, response) = state_machine
+                    .prepare_request_live(probe, write_time, Some(request_id))
+                    .await?;
+                Ok::<_, String>((operation, response, max_memory))
             })
         })
         .await
         .map_err(|error| format!("raft state machine: {error}"))??;
-    let Some(operation) = operation else {
-        // A read; the lease barrier above already linearized it.
+    let Some(_operation) = operation else {
+        // A read, or a write that changes nothing. The reply comes from
+        // local state either way, so it needs the same barrier a read gets:
+        // a deposed leader must not answer a no-op SREM from stale state.
+        if replicated_write {
+            if let Err(redirect) = linearizable_barrier(raft).await? {
+                return Ok(redirect);
+            }
+            let (_, response) = raft
+                .with_state_machine(move |state_machine| {
+                    Box::pin(async move {
+                        state_machine
+                            .prepare_request_live(request, write_time, Some(request_id))
+                            .await
+                    })
+                })
+                .await
+                .map_err(|error| format!("raft state machine: {error}"))??;
+            return Ok(ClientRequestOutcome::Applied(response));
+        }
         return Ok(ClientRequestOutcome::Applied(response));
+    };
+    // The raw request travels with the leader's clock. Apply prepares it
+    // again on every replica under that clock, so a timestamp-derived
+    // result (XADD auto-ID, SPOP seed, relative TTL) cannot depend on
+    // which node applies it or when.
+    let operation = Operation::ClientBatch {
+        request_id,
+        request,
+        write_time,
+        max_memory,
+        max_batch_memory: u64::MAX,
     };
     let result = raft.client_write(RaftRequest::Apply(operation)).await;
     match result {
@@ -1775,9 +1842,8 @@ impl RaftStateMachine<TypeConfig> for MemStateMachine {
                 EntryPayload::Normal(RaftRequest::Apply(operation)) => Some(operation.clone()),
                 EntryPayload::Blank | EntryPayload::Membership(_) => None,
             };
-            if let EntryPayload::Normal(RaftRequest::Apply(operation)) = &entry.payload {
-                inner.state.advance_logical_time(operation.write_time());
-            }
+            // The entry's clock is applied inside `StateMachine::apply`,
+            // where only the replicated clock is visible.
             inner.last_applied = Some(entry.log_id);
             let response = match entry.payload {
                 EntryPayload::Blank => RaftResponse::Noop,
@@ -1838,6 +1904,7 @@ impl RaftStateMachine<TypeConfig> for MemStateMachine {
         // expiry wheel (also serde-skipped).
         state.recompute_memory();
         state.rebuild_expiry_wheel();
+        state.finish_recovery();
         // Normalize whatever arrived (envelope or legacy payload) into a
         // clean full base so later envelope builds embed plain payload bytes.
         data = encode_raft_snapshot(&state, Vec::new())?;
@@ -1980,10 +2047,10 @@ impl MemStateMachine {
                 ));
             }
             inner.snapshot_state = SnapshotState::Start;
-            // The clone already contains everything applied so far, including
-            // the pending delta operations.
-            inner.pending_deltas.clear();
-            inner.state.clone()
+            // The clone already contains everything applied so far. The
+            // pending delta operations are only retired once the new base
+            // is durable; a failed build puts them back.
+            inner.state.clone().for_snapshot()
         };
 
         let result = self.build_snapshot_from_base(base_state).await;
@@ -2011,7 +2078,7 @@ impl MemStateMachine {
             .snapshot_path
             .clone()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "raft snapshot path unset"))?;
-        let (operations, last_log_id, membership, prior_coverage) = {
+        let (mut operations, last_log_id, membership, prior_coverage) = {
             let mut inner = self.inner.write().await;
             let operations = std::mem::take(&mut inner.pending_deltas);
             (
@@ -2021,13 +2088,25 @@ impl MemStateMachine {
                 inner.snapshot.clone(),
             )
         };
-        let segment = DeltaSegment {
-            version: RAFT_DELTA_FILE_VERSION,
-            last_log_id,
-            membership: membership.clone(),
-            operations,
+        let record_bytes = match append_delta_record(
+            &delta_file_path(&snapshot_path),
+            &DeltaSegment {
+                version: RAFT_DELTA_FILE_VERSION,
+                last_log_id,
+                membership: membership.clone(),
+                operations: operations.clone(),
+            },
+        ) {
+            Ok(record_bytes) => record_bytes,
+            Err(error) => {
+                // Nothing reached the disk: the operations still belong to
+                // the next delta, in front of anything applied since.
+                let mut inner = self.inner.write().await;
+                operations.extend(std::mem::take(&mut inner.pending_deltas));
+                inner.pending_deltas = operations;
+                return Err(error);
+            }
         };
-        let record_bytes = append_delta_record(&delta_file_path(&snapshot_path), &segment)?;
         let mut coverage = prior_coverage.unwrap_or_default();
         coverage.last_log_id = last_log_id;
         coverage.membership = membership;
@@ -2067,8 +2146,38 @@ impl MemStateMachine {
                 inner.membership.clone(),
             )
         };
-        let data = encode_raft_snapshot(&base_state, pending_operations)?;
+        // Coverage and the operation queues only move once everything
+        // below succeeds: the delta file on top of the old base must stay
+        // the complete record of these operations until then.
+        let data = match encode_raft_snapshot(&base_state, pending_operations.clone()) {
+            Ok(data) => data,
+            Err(error) => {
+                let mut inner = self.inner.write().await;
+                release_failed_build(&mut inner, pending_operations);
+                return Err(error);
+            }
+        };
         let mut inner = self.inner.write().await;
+        if let Some(path) = &self.snapshot_path {
+            if let Err(error) = persist_raft_snapshot(
+                path,
+                &StoredSnapshot {
+                    data: data.clone(),
+                    last_log_id,
+                    membership: membership.clone(),
+                },
+            ) {
+                release_failed_build(&mut inner, pending_operations);
+                return Err(error);
+            }
+            // The new base covers every delta record.
+            remove_delta_file(path);
+            inner.snapshot_data = None;
+        } else {
+            inner.snapshot_data = Some(data.clone());
+        }
+        inner.pending_deltas.clear();
+        inner.snapshot_state = SnapshotState::End;
         inner.snapshot = Some(SnapshotCoverage {
             last_log_id,
             membership: membership.clone(),
@@ -2076,22 +2185,7 @@ impl MemStateMachine {
             delta_count: 0,
         });
         inner.last_full_build = Some(std::time::Instant::now());
-        inner.snapshot_state = SnapshotState::End;
-        if let Some(path) = &self.snapshot_path {
-            persist_raft_snapshot(
-                path,
-                &StoredSnapshot {
-                    data: data.clone(),
-                    last_log_id,
-                    membership: membership.clone(),
-                },
-            )?;
-            // The new base covers every delta record.
-            remove_delta_file(path);
-            inner.snapshot_data = None;
-        } else {
-            inner.snapshot_data = Some(data.clone());
-        }
+        drop(inner);
         Ok(openraft::Snapshot {
             meta: openraft::SnapshotMeta {
                 last_log_id,
@@ -8628,5 +8722,106 @@ mod tests {
             first.iter().collect::<std::collections::HashSet<_>>().len(),
         );
         assert_eq!(left, right, "ids from one node must stay unique");
+    }
+
+    #[tokio::test]
+    async fn single_path_entries_carry_the_leader_clock() {
+        let root = std::env::temp_dir().join(format!("alias-single-clock-{}", unique_test_id()));
+        let raft = open_single_node(31, &root, "127.0.0.1:1", None, 10_000)
+            .await
+            .unwrap();
+        let run = |name: &'static [u8], arguments: &[&'static [u8]]| {
+            let mut request = vec![Bytes::from_static(name)];
+            request.extend(
+                arguments
+                    .iter()
+                    .map(|argument| Bytes::from_static(argument)),
+            );
+            execute_client_request(&raft, Request::Command(request))
+        };
+        assert_eq!(
+            run(b"RPUSH", &[b"probe", b"member"]).await.unwrap(),
+            ClientRequestOutcome::Applied(Frame::Integer(1))
+        );
+        let started = current_time_millis();
+        // LPOP is an order-critical write: it takes the single-request path.
+        assert_eq!(
+            run(b"LPOP", &[b"probe"]).await.unwrap(),
+            ClientRequestOutcome::Applied(Frame::bulk_string("member"))
+        );
+        let clock = raft
+            .with_state_machine(|state_machine| {
+                Box::pin(async move { state_machine.replicated_clock().await })
+            })
+            .await
+            .unwrap();
+        assert!(
+            clock >= started,
+            "the single-path entry reached apply without its clock: {clock}"
+        );
+        // A write that changes nothing is answered under the read barrier
+        // and spends no log entry.
+        assert_eq!(
+            run(b"LPOP", &[b"probe"]).await.unwrap(),
+            ClientRequestOutcome::Applied(Frame::Null)
+        );
+        raft.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn failed_base_persist_keeps_coverage_and_queued_operations() {
+        let root = std::env::temp_dir().join(format!("alias-snap-fail-{}", unique_test_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("snapshot.bin");
+        // A directory squatting on the temporary path makes every write of
+        // the new base fail.
+        std::fs::create_dir(path.with_extension("tmp")).unwrap();
+        let mut state_machine = MemStateMachine {
+            inner: Arc::new(RwLock::new(MemState::default())),
+            snapshot_path: Some(path.clone()),
+        };
+        let first = openraft::LogId::new(<TypeConfig as RaftTypeConfig>::LeaderId::new(1, 1), 1);
+        {
+            let mut inner = state_machine.inner.write().await;
+            inner.state.apply(Operation::Set {
+                key: Bytes::from_static(b"key"),
+                value: Bytes::from_static(b"value"),
+            });
+            // Model one operation applied since the last durable delta.
+            inner.pending_deltas.push(Operation::Set {
+                key: Bytes::from_static(b"key"),
+                value: Bytes::from_static(b"value"),
+            });
+            inner.last_applied = Some(first);
+        }
+        assert!(state_machine.build_snapshot().await.is_err());
+        {
+            let inner = state_machine.inner.read().await;
+            assert!(
+                inner.snapshot.is_none(),
+                "coverage must not advance before the base is durable"
+            );
+            assert_eq!(inner.pending_deltas.len(), 1);
+            assert!(inner.snapshot_queue.is_empty());
+        }
+
+        std::fs::remove_dir(path.with_extension("tmp")).unwrap();
+        let snapshot = state_machine.build_snapshot().await.unwrap();
+        assert_eq!(snapshot.meta.last_log_id, Some(first));
+        {
+            let inner = state_machine.inner.read().await;
+            assert!(inner.pending_deltas.is_empty());
+            assert_eq!(inner.snapshot.as_ref().unwrap().last_log_id, Some(first));
+        }
+        // A fresh process reads the same coverage from disk.
+        let mut reopened = MemStateMachine::persistent(&path).unwrap();
+        let current = reopened
+            .get_current_snapshot()
+            .await
+            .unwrap()
+            .expect("coverage should be durable");
+        assert_eq!(current.meta.last_log_id, Some(first));
+        let _ = std::fs::remove_dir_all(root);
     }
 }
