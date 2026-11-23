@@ -127,7 +127,7 @@ const COMMANDS: &[(&[u8], usize, usize, bool)] = &[
     (b"SETBIT", 4, 4, true),
     (b"GETBIT", 3, 3, false),
     (b"BITCOUNT", 2, 5, false),
-    (b"BITPOS", 3, 5, false),
+    (b"BITPOS", 3, 6, false),
     (b"BITOP", 4, ANY_ARGS, true),
     (b"BF.RESERVE", 4, 4, true),
     (b"BF.ADD", 3, 3, true),
@@ -717,6 +717,40 @@ enum BitLogic {
     Or,
     Xor,
     Not,
+    /// The first source minus the union of the rest.
+    Diff,
+    /// The union of the rest minus the first source.
+    Diff1,
+    /// The first source and the union of the rest.
+    AndOr,
+    /// Bits set in exactly one source.
+    One,
+}
+
+impl BitLogic {
+    /// The operation a BITOP argument names, whatever its case.
+    fn parse(name: &[u8]) -> Option<Self> {
+        [
+            (b"AND".as_slice(), Self::And),
+            (b"OR", Self::Or),
+            (b"XOR", Self::Xor),
+            (b"NOT", Self::Not),
+            (b"DIFF", Self::Diff),
+            (b"DIFF1", Self::Diff1),
+            (b"ANDOR", Self::AndOr),
+            (b"ONE", Self::One),
+        ]
+        .into_iter()
+        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+        .map(|(_, logic)| logic)
+    }
+}
+
+/// Whether a BITCOUNT/BITPOS range counts bytes or bits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BitUnit {
+    Byte,
+    Bit,
 }
 
 /// Approximate payload size of one live entry, excluding tree overhead.
@@ -1933,26 +1967,21 @@ impl StateMachine {
                 ApplyResult::Response(Frame::Integer(total))
             }
             Operation::BitmapSet { key, offset, bit } => {
-                // In place: make_mut mutates the existing Bytes with no
-                // copy whenever this entry uniquely owns it; only growth
-                // reallocates. The emptiness scan runs solely when a set
-                // bit was cleared (the only transition that can empty a
-                // bitmap).
+                // In place: the flip reuses the existing Bytes whenever this
+                // entry uniquely owns it; only growth reallocates. A bitmap
+                // that turns all zero stays a key, as in Redis.
                 let byte_index = (offset / 8) as usize;
                 let bit_mask = 0x80 >> (offset % 8);
                 let existing = self
                     .values
                     .get(&key)
                     .filter(|entry| !self.is_expired(entry));
-                let is_string =
-                    existing.is_some_and(|entry| matches!(entry.value, Value::String(_)));
-                if existing.is_some() && !is_string {
+                if existing.is_some_and(|entry| !matches!(entry.value, Value::String(_))) {
                     return ApplyResult::Response(wrong_type_frame());
                 }
                 match existing {
                     None => {
                         let mut bytes = vec![0_u8; byte_index + 1];
-                        let previous = false;
                         if bit {
                             bytes[byte_index] |= bit_mask;
                         }
@@ -1964,12 +1993,11 @@ impl StateMachine {
                                 version: 0,
                             },
                         );
-                        ApplyResult::Response(Frame::Integer(previous as i64))
+                        ApplyResult::Response(Frame::Integer(0))
                     }
                     Some(_) => {
                         let mut grew = 0_i64;
                         let previous;
-                        let mut maybe_empty = false;
                         {
                             let entry = self.values.get_mut(&key).expect("verified live above");
                             let Value::String(bytes) = &mut entry.value else {
@@ -1982,10 +2010,10 @@ impl StateMachine {
                                 grown.resize(byte_index + 1, 0);
                                 *bytes = Bytes::from(grown);
                             }
-                            // Bit flip in place: try_into_mut avoids the
-                            // copy whenever this entry uniquely owns the
-                            // Bytes; a shared one (a snapshot clone holds a
-                            // reference) copies, which stays correct.
+                            // try_into_mut avoids the copy whenever this
+                            // entry uniquely owns the Bytes; a shared one (a
+                            // snapshot clone holds a reference) copies,
+                            // which stays correct.
                             let owned = std::mem::take(bytes);
                             let mut buffer = match owned.try_into_mut() {
                                 Ok(buffer) => buffer,
@@ -1997,23 +2025,11 @@ impl StateMachine {
                                 slice[byte_index] |= bit_mask;
                             } else {
                                 slice[byte_index] &= !bit_mask;
-                                maybe_empty = previous;
                             }
                             *bytes = buffer.freeze();
-                            // The old path always re-inserted when the
-                            // bitmap survived.
                             entry.version = entry.version.wrapping_add(1);
                         }
                         self.memory_bytes = self.memory_bytes.saturating_add_signed(grew);
-                        if maybe_empty
-                            && matches!(self.values.get(&key), Some(entry) if {
-                                matches!(&entry.value, Value::String(bytes) if bytes.iter().all(|b| *b == 0))
-                            })
-                        {
-                            // Empty bitmap: drop the key, entry-accounted —
-                            // the old raw values.remove leaked the counter.
-                            let _ = self.remove_entry(&key);
-                        }
                         ApplyResult::Response(Frame::Integer(previous as i64))
                     }
                 }
@@ -2023,106 +2039,48 @@ impl StateMachine {
                 dest,
                 sources,
             } => {
-                let op = match operation.as_ref() {
-                    b"AND" | b"and" => BitLogic::And,
-                    b"OR" | b"or" => BitLogic::Or,
-                    b"XOR" | b"xor" => BitLogic::Xor,
-                    b"NOT" | b"not" if sources.len() == 1 => BitLogic::Not,
-                    _ => {
-                        return ApplyResult::Response(Frame::error(
-                            "ERR BITOP requires AND, OR, XOR or NOT with one source key",
-                        ));
-                    }
+                let Some(logic) = BitLogic::parse(&operation) else {
+                    return ApplyResult::Response(syntax_error_frame());
                 };
-                // Sources shorter than the longest are zero-padded, matching
-                // Redis; a NOT source is used verbatim.
-                let load = |state: &Self, key: &Bytes| -> Option<Vec<u8>> {
-                    state
-                        .values
-                        .get(key)
-                        .filter(|entry| !state.is_expired(entry))
-                        .map(|entry| match &entry.value {
-                            Value::String(bytes) => bytes.to_vec(),
-                            _ => Vec::new(),
-                        })
-                };
-                if op == BitLogic::Not {
-                    let Some(source) = sources.first() else {
-                        return ApplyResult::Response(Frame::error(
-                            "ERR BITOP NOT accepts exactly one source key",
-                        ));
-                    };
-                    let Some(bytes) = load(self, source) else {
-                        let _ = self.remove_entry(&dest);
-                        return ApplyResult::Response(Frame::Integer(0));
-                    };
-                    let inverted: Vec<u8> = bytes.iter().map(|byte| !byte).collect();
-                    let was_empty = inverted.iter().all(|byte| *byte == 0);
-                    if was_empty {
-                        let _ = self.remove_entry(&dest.clone());
-                    } else {
-                        let entry = Entry {
-                            value: Value::String(Bytes::from(inverted)),
-                            expire_at: None,
-                            version: 0,
-                        };
-                        self.insert_entry(dest.clone(), entry);
-                    }
-                    return ApplyResult::Response(Frame::Integer(
-                        self.values
-                            .get(&dest)
-                            .map(|entry| match &entry.value {
-                                Value::String(bytes) => bytes.len() as i64,
-                                _ => 0,
-                            })
-                            .unwrap_or(0),
+                if logic == BitLogic::Not && sources.len() != 1 {
+                    return ApplyResult::Response(Frame::error(
+                        "ERR BITOP NOT must be called with a single source key.",
                     ));
                 }
-                let mut loaded: Vec<Vec<u8>> = Vec::with_capacity(sources.len());
-                for source in &sources {
-                    match load(self, source) {
-                        Some(bytes) => loaded.push(bytes),
-                        // A missing source contributes zeros; a wrong-type
-                        // source must fail the whole operation.
-                        None => {
-                            if self.values.contains_key(source) {
-                                return ApplyResult::Response(wrong_type_frame());
-                            }
-                            loaded.push(Vec::new());
+                if !self.holds_bytes_or_nothing(&dest) {
+                    return ApplyResult::Response(wrong_type_frame());
+                }
+                // Sources shorter than the longest are zero-padded, as in
+                // Redis; a missing source is all zeros.
+                let (width, result) = {
+                    let mut loaded: Vec<&[u8]> = Vec::with_capacity(sources.len());
+                    for source in &sources {
+                        match self.values.get(source) {
+                            Some(entry) if !self.is_expired(entry) => match &entry.value {
+                                Value::String(bytes) => loaded.push(bytes),
+                                _ => return ApplyResult::Response(wrong_type_frame()),
+                            },
+                            _ => loaded.push(&[]),
                         }
                     }
-                }
-                let width = loaded.iter().map(|bytes| bytes.len()).max().unwrap_or(0);
-                let mut result = vec![0_u8; width];
-                for (byte_index, slot) in result.iter_mut().enumerate() {
-                    let mut byte = match op {
-                        BitLogic::And => 0xff,
-                        _ => 0,
-                    };
-                    for bytes in &loaded {
-                        let value = bytes.get(byte_index).copied().unwrap_or(0);
-                        byte = match op {
-                            BitLogic::And => byte & value,
-                            BitLogic::Or => byte | value,
-                            BitLogic::Xor => byte ^ value,
-                            BitLogic::Not => unreachable!(),
-                        };
-                    }
-                    *slot = byte;
-                }
-                let dest_len = result.len() as i64;
-                let was_empty = result.iter().all(|byte| *byte == 0);
-                if was_empty {
+                    let width = loaded.iter().map(|bytes| bytes.len()).max().unwrap_or(0);
+                    (width, compute_bitop(logic, &loaded, width))
+                };
+                if width == 0 {
+                    // Every source is missing: nothing to store, and
+                    // Redis drops the destination.
                     let _ = self.remove_entry(&dest);
-                } else {
-                    let entry = Entry {
+                    return ApplyResult::Response(Frame::Integer(0));
+                }
+                self.insert_entry(
+                    dest,
+                    Entry {
                         value: Value::String(Bytes::from(result)),
                         expire_at: None,
                         version: 0,
-                    };
-                    self.insert_entry(dest, entry);
-                }
-                ApplyResult::Response(Frame::Integer(dest_len))
+                    },
+                );
+                ApplyResult::Response(Frame::Integer(width as i64))
             }
             Operation::BloomReserve {
                 key,
@@ -3073,7 +3031,19 @@ impl StateMachine {
         let Some(max_memory) = max_memory else {
             return Ok(());
         };
-        let incoming = incoming_bytes(operation);
+        let incoming = match operation {
+            // A bit past the end grows the string; anything else flips in
+            // place.
+            Operation::BitmapSet { key, offset, .. } => {
+                let current = self
+                    .string_bytes(key)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |bytes| bytes.len() as u64);
+                (offset / 8 + 1).saturating_sub(current)
+            }
+            operation => incoming_bytes(operation),
+        };
         if self.memory_bytes.saturating_add(incoming) > max_memory {
             return Err(Error::protocol(
                 "OOM command not allowed when used memory > 'maxmemory'",
@@ -3579,32 +3549,34 @@ impl StateMachine {
         ))
     }
 
-    fn bitmap_bytes(&self, key: &Bytes) -> Result<Option<Vec<u8>>> {
+    /// The bytes of a string key: `None` when it is missing or expired,
+    /// `Err` for a key holding any other type.
+    fn string_bytes(&self, key: &Bytes) -> Result<Option<&[u8]>> {
         match self.values.get(key) {
             Some(entry) if !self.is_expired(entry) => match &entry.value {
-                Value::String(bytes) => Ok(Some(bytes.to_vec())),
-                Value::BloomFilter { .. } => Err(Error::protocol(WRONG_TYPE)),
+                Value::String(bytes) => Ok(Some(bytes)),
                 _ => Err(Error::protocol(WRONG_TYPE)),
             },
             _ => Ok(None),
         }
     }
 
+    /// Whether a key is missing (or expired) or holds a string: what a
+    /// bitmap command may write to.
+    fn holds_bytes_or_nothing(&self, key: &Bytes) -> bool {
+        match self.values.get(key) {
+            Some(entry) => {
+                entry.expired_at(self.visible_now()) || matches!(entry.value, Value::String(_))
+            }
+            None => true,
+        }
+    }
+
     fn execute_set_bit(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
-        expect_arity("SETBIT", &arguments, 4)?;
         let key = arguments[1].clone();
         let offset = parse_bit_offset(&arguments[2])?;
-        check_bit_offset(offset)?;
-        let bit = match arguments[3].as_ref() {
-            b"0" => false,
-            b"1" => true,
-            _ => return Err(Error::protocol("ERR bit is not an integer or out of range")),
-        };
-        let previous = self
-            .bitmap_bytes(&key)?
-            .and_then(|bytes| bytes.get((offset / 8) as usize).copied())
-            .map(|byte| byte & (0x80 >> (offset % 8)) != 0)
-            .unwrap_or(false);
+        let bit = parse_bit_value(&arguments[3])?;
+        let previous = bit_at(self.string_bytes(&key)?, offset);
         Ok((
             Some(Operation::BitmapSet { key, offset, bit }),
             Frame::Integer(previous as i64),
@@ -3612,83 +3584,79 @@ impl StateMachine {
     }
 
     fn execute_get_bit(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
-        expect_arity("GETBIT", &arguments, 3)?;
-        let key = arguments[1].clone();
         let offset = parse_bit_offset(&arguments[2])?;
-        check_bit_offset(offset)?;
-        let bit = self
-            .bitmap_bytes(&key)?
-            .and_then(|bytes| bytes.get((offset / 8) as usize).copied())
-            .map(|byte| byte & (0x80 >> (offset % 8)) != 0)
-            .unwrap_or(false);
+        let bit = bit_at(self.string_bytes(&arguments[1])?, offset);
         Ok((None, Frame::Integer(bit as i64)))
     }
 
+    /// BITCOUNT key [start end [BYTE|BIT]]
     fn execute_bit_count(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
-        expect_min_arity("BITCOUNT", &arguments, 2)?;
-        if arguments.len() > 5 {
-            return Err(Error::protocol(
-                "BITCOUNT supports only the optional start and end indexes",
-            ));
-        }
-        let bytes = self.bitmap_bytes(&arguments[1])?.unwrap_or_default();
-        let count = if arguments.len() >= 4 && bytes.is_empty() {
-            0
-        } else if arguments.len() >= 4 {
-            let start = parse_signed_i64(&arguments[2], "BITCOUNT")?;
-            let end = parse_signed_i64(&arguments[3], "BITCOUNT")?;
-            let (start, end) = resolve_byte_range(start, end, bytes.len())?;
-            bytes[start..=end]
-                .iter()
-                .map(|byte| byte.count_ones() as i64)
-                .sum()
-        } else {
-            bytes.iter().map(|byte| byte.count_ones() as i64).sum()
+        let unit = parse_bit_unit(arguments.get(4))?;
+        let range = parse_bit_range(&arguments[2..4.min(arguments.len())])?;
+        let Some(bytes) = self.string_bytes(&arguments[1])? else {
+            return Ok((None, Frame::Integer(0)));
+        };
+        let count = match range {
+            None => bytes.iter().map(|byte| byte.count_ones()).sum::<u32>() as i64,
+            // A reversed negative range counts nothing, even after its
+            // ends are clipped.
+            Some((start, end)) if start < 0 && end < 0 && start > end => 0,
+            Some((start, end)) => match unit {
+                BitUnit::Byte => normalize_range(bytes.len(), Some(start), Some(end)).map_or(
+                    0,
+                    |(first, last)| {
+                        bytes[first..=last]
+                            .iter()
+                            .map(|byte| byte.count_ones())
+                            .sum::<u32>() as i64
+                    },
+                ),
+                BitUnit::Bit => normalize_range(bytes.len() * 8, Some(start), Some(end))
+                    .map_or(0, |(first, last)| count_bits(bytes, first, last)),
+            },
         };
         Ok((None, Frame::Integer(count)))
     }
 
+    /// BITPOS key bit [start [end [BYTE|BIT]]]
     fn execute_bit_pos(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
-        expect_min_arity("BITPOS", &arguments, 3)?;
-        if arguments.len() > 5 {
-            return Err(Error::protocol(
-                "BITPOS supports only the optional start and end indexes",
-            ));
+        let unit = parse_bit_unit(arguments.get(5))?;
+        let bit = parse_canonical_i64(&arguments[2], NOT_AN_INTEGER)?;
+        if bit != 0 && bit != 1 {
+            return Err(Error::protocol("ERR The bit argument must be 1 or 0."));
         }
-        let bit = match arguments[2].as_ref() {
-            b"0" => false,
-            b"1" => true,
-            _ => return Err(Error::protocol("ERR bit is not an integer or out of range")),
+        let start = arguments
+            .get(3)
+            .map(|value| parse_canonical_i64(value, NOT_AN_INTEGER))
+            .transpose()?;
+        let end = arguments
+            .get(4)
+            .map(|value| parse_canonical_i64(value, NOT_AN_INTEGER))
+            .transpose()?;
+        let Some(bytes) = self.string_bytes(&arguments[1])? else {
+            // A missing key is an endless run of zeros.
+            return Ok((None, Frame::Integer(if bit == 0 { 0 } else { -1 })));
         };
-        let bytes = self.bitmap_bytes(&arguments[1])?.unwrap_or_default();
-        let range = if arguments.len() >= 5 {
-            let start = parse_signed_i64(&arguments[3], "BITPOS")?;
-            let end = parse_signed_i64(&arguments[4], "BITPOS")?;
-            let (start, end) = resolve_byte_range(start, end, bytes.len())?;
-            Some((start, end))
-        } else {
-            None
+        let unit_len = match unit {
+            BitUnit::Byte => bytes.len(),
+            BitUnit::Bit => bytes.len() * 8,
         };
-        let mut position: i64 = -1;
-        'outer: for (byte_index, byte) in bytes.iter().enumerate() {
-            if let Some((start, end)) = &range
-                && (byte_index < *start || byte_index > *end)
-            {
-                continue;
-            }
-            for bit_index in 0..8_u32 {
-                if ((byte & (0x80 >> bit_index)) != 0) == bit {
-                    position = (byte_index as i64) * 8 + bit_index as i64;
-                    break 'outer;
-                }
-            }
-            // Redis BITPOS 0 quirk: searching for 0 in an all-ones buffer
-            // returns the first out-of-range bit position.
-            if !bit && byte_index + 1 == bytes.len() {
-                position = (bytes.len() * 8) as i64;
-            }
-        }
-        Ok((None, Frame::Integer(position)))
+        let Some((first, last)) = normalize_range(unit_len, start, end) else {
+            return Ok((None, Frame::Integer(-1)));
+        };
+        let (first_bit, last_bit) = match unit {
+            BitUnit::Byte => (first * 8, last * 8 + 7),
+            BitUnit::Bit => (first, last),
+        };
+        let position = match find_first_bit(bytes, bit == 1, first_bit, last_bit) {
+            Some(position) => position,
+            // Nothing left in the range. With no end given, Redis treats
+            // the right side of the string as zeros, so a 0 is "found"
+            // right past it.
+            None if bit == 0 && end.is_none() => bytes.len() * 8,
+            None => return Ok((None, Frame::Integer(-1))),
+        };
+        Ok((None, Frame::Integer(position as i64)))
     }
 
     /// An XADD ID: `*` for auto, `ms-*` for a given millisecond, or
@@ -3983,62 +3951,34 @@ impl StateMachine {
         Ok((None, response))
     }
 
-    /// Prepare BITOP: validate the operation and sources at prepare time so a
-    /// malformed request never enters the log; apply repeats the computation.
+    /// Prepare BITOP: the operation name and every key's type are checked
+    /// before replication so a bad request never enters the log; apply
+    /// checks again and computes the result.
     fn prepare_bitmap_op(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
-        expect_min_arity("BITOP", &arguments, 4)?;
-        let operation = arguments[1].clone();
-        match operation.as_ref() {
-            b"AND" | b"OR" | b"XOR" => {
-                if arguments.len() < 5 {
-                    return Err(Error::protocol(
-                        "ERR BITOP AND, OR or XOR requires at least two source keys",
-                    ));
-                }
-            }
-            b"NOT" => {
-                if arguments.len() != 4 {
-                    return Err(Error::protocol(
-                        "ERR BITOP NOT accepts exactly one source key",
-                    ));
-                }
-            }
-            _ => {
-                return Err(Error::protocol("ERR BITOP requires AND, OR, XOR or NOT"));
-            }
-        }
-        let dest = arguments[2].clone();
-        for source in &arguments[3..] {
-            if *source == dest {
-                return Err(Error::protocol(
-                    "ERR BITOP source and destination must differ",
-                ));
-            }
-            self.bitmap_bytes(source)?;
-        }
-        let sources = arguments[3..].to_vec();
-        // The apply-side width is the longest source for AND/OR/XOR and the
-        // single source for NOT; a missing source contributes zero bytes.
-        // Mirroring it keeps prepared and applied responses identical.
-        let dest_len: i64 = match operation.as_ref() {
-            b"NOT" => self
-                .bitmap_bytes(&arguments[3])?
-                .map(|bytes| bytes.len() as i64)
-                .unwrap_or(0),
-            _ => arguments[3..]
-                .iter()
-                .filter_map(|source| self.bitmap_bytes(source).ok())
-                .filter_map(|bytes| bytes.map(|bytes| bytes.len() as i64))
-                .max()
-                .unwrap_or(0),
+        let Some(logic) = BitLogic::parse(&arguments[1]) else {
+            return Err(syntax_error());
         };
+        if logic == BitLogic::Not && arguments.len() != 4 {
+            return Err(Error::protocol(
+                "ERR BITOP NOT must be called with a single source key.",
+            ));
+        }
+        // Only the type of the destination matters here; it may also be
+        // one of the sources.
+        self.string_bytes(&arguments[2])?;
+        let mut width = 0;
+        for source in &arguments[3..] {
+            if let Some(bytes) = self.string_bytes(source)? {
+                width = width.max(bytes.len());
+            }
+        }
         Ok((
             Some(Operation::BitmapOp {
-                operation,
-                dest,
-                sources,
+                operation: arguments[1].clone(),
+                dest: arguments[2].clone(),
+                sources: arguments[3..].to_vec(),
             }),
-            Frame::Integer(dest_len),
+            Frame::Integer(width as i64),
         ))
     }
 
@@ -5589,15 +5529,6 @@ fn auto_stream_id(
 /// Largest bit offset Redis accepts: 2^32 - 1, a 512 MB bitmap.
 const MAX_BIT_OFFSET: u64 = u32::MAX as u64;
 
-fn check_bit_offset(offset: u64) -> Result<()> {
-    if offset > MAX_BIT_OFFSET {
-        return Err(Error::protocol(
-            "ERR bit offset is not an integer or out of range",
-        ));
-    }
-    Ok(())
-}
-
 fn parse_repetition_count(value: &Bytes) -> Result<i64> {
     let count = parse_signed_i64(value, "count")?;
     if count < -MAX_REPETITIONS {
@@ -5608,30 +5539,181 @@ fn parse_repetition_count(value: &Bytes) -> Result<i64> {
     Ok(count)
 }
 
+/// A bit offset: digits only, at most the largest one Redis accepts.
 fn parse_bit_offset(value: &Bytes) -> Result<u64> {
-    let text = std::str::from_utf8(value)
-        .map_err(|_| Error::protocol("ERR bit offset is not an integer or out of range"))?;
-    text.parse::<u64>()
-        .map_err(|_| Error::protocol("ERR bit offset is not an integer or out of range"))
+    const MESSAGE: &str = "ERR bit offset is not an integer or out of range";
+    let text = std::str::from_utf8(value).map_err(|_| Error::protocol(MESSAGE))?;
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(Error::protocol(MESSAGE));
+    }
+    let offset = text.parse::<u64>().map_err(|_| Error::protocol(MESSAGE))?;
+    if offset > MAX_BIT_OFFSET {
+        return Err(Error::protocol(MESSAGE));
+    }
+    Ok(offset)
 }
 
-/// Resolve Redis byte-range semantics: negative indexes count from the end,
-/// and the inclusive end may not precede start.
-fn resolve_byte_range(start: i64, end: i64, len: usize) -> Result<(usize, usize)> {
-    let length = len as i64;
-    let resolve = |index: i64| {
-        if index < 0 {
-            (length + index).max(0)
-        } else {
-            index.min(length.saturating_sub(1))
-        }
-    };
-    let start = resolve(start);
-    let end = resolve(end);
-    if start > end || start >= length {
-        return Err(Error::protocol("ERR invalid range"));
+/// A closed index range with GETRANGE rules: negative indexes count
+/// from the end, out-of-range ends are clipped, and `None` is left when
+/// nothing of `len` units falls inside.
+fn normalize_range(len: usize, start: Option<i64>, end: Option<i64>) -> Option<(usize, usize)> {
+    if len == 0 {
+        return None;
     }
-    Ok((start as usize, end as usize))
+    let len = i128::from(len as i64);
+    let mut start = i128::from(start.unwrap_or(0));
+    // With no end the range runs to the last unit.
+    let mut end = end.map_or(len - 1, i128::from);
+    if start < 0 {
+        start += len;
+    }
+    if end < 0 {
+        end += len;
+    }
+    if start < 0 {
+        start = 0;
+    }
+    if end < 0 {
+        end = 0;
+    }
+    if start >= len || start > end {
+        return None;
+    }
+    Some((start as usize, end.min(len - 1) as usize))
+}
+
+/// The first bit equal to `wanted` in the closed bit range, most
+/// significant bit first inside each byte.
+fn find_first_bit(bytes: &[u8], wanted: bool, start_bit: usize, end_bit: usize) -> Option<usize> {
+    let mut position = start_bit;
+    while position <= end_bit {
+        let byte = bytes[position / 8];
+        let offset = position % 8;
+        if offset == 0 && end_bit - position >= 7 {
+            // A whole byte is inside the range: one count leading zeros
+            // lands on the match.
+            let candidate = if wanted { byte } else { !byte };
+            if candidate != 0 {
+                return Some(position + candidate.leading_zeros() as usize);
+            }
+            position += 8;
+        } else if (((byte >> (7 - offset)) & 1) != 0) == wanted {
+            return Some(position);
+        } else {
+            position += 1;
+        }
+    }
+    None
+}
+
+/// Set bits in the closed bit range; whole bytes are counted at once and
+/// only the edges go bit by bit.
+fn count_bits(bytes: &[u8], start_bit: usize, end_bit: usize) -> i64 {
+    let mut count = 0_u32;
+    let mut position = start_bit;
+    while position <= end_bit {
+        let byte_index = position / 8;
+        let offset = position % 8;
+        if offset == 0 && end_bit - position >= 7 {
+            count += bytes[byte_index].count_ones();
+            position += 8;
+        } else {
+            count += u32::from((bytes[byte_index] >> (7 - offset)) & 1);
+            position += 1;
+        }
+    }
+    count as i64
+}
+
+/// One BITOP over sources that are zero-padded to `width`.
+fn compute_bitop(logic: BitLogic, sources: &[&[u8]], width: usize) -> Vec<u8> {
+    let byte_at = |source: &[u8], index: usize| source.get(index).copied().unwrap_or(0);
+    let mut result = vec![0_u8; width];
+    for (index, slot) in result.iter_mut().enumerate() {
+        // The remaining sources as one value.
+        let union = || {
+            sources
+                .iter()
+                .skip(1)
+                .fold(0_u8, |byte, source| byte | byte_at(source, index))
+        };
+        *slot = match logic {
+            BitLogic::Not => sources
+                .first()
+                .map_or(u8::MAX, |source| !byte_at(source, index)),
+            BitLogic::And => sources
+                .iter()
+                .fold(u8::MAX, |byte, source| byte & byte_at(source, index)),
+            BitLogic::Or => sources
+                .iter()
+                .fold(0, |byte, source| byte | byte_at(source, index)),
+            BitLogic::Xor => sources
+                .iter()
+                .fold(0, |byte, source| byte ^ byte_at(source, index)),
+            BitLogic::Diff | BitLogic::Diff1 | BitLogic::AndOr => {
+                let first = sources.first().map_or(0, |source| byte_at(source, index));
+                let rest = union();
+                match logic {
+                    BitLogic::Diff => first & !rest,
+                    BitLogic::Diff1 => rest & !first,
+                    _ => first & rest,
+                }
+            }
+            BitLogic::One => {
+                let mut once = 0_u8;
+                let mut multiple = 0_u8;
+                for source in sources {
+                    let value = byte_at(source, index);
+                    multiple |= once & value;
+                    once ^= value;
+                }
+                once & !multiple
+            }
+        };
+    }
+    result
+}
+
+/// Bit `offset` of a string that may be missing: zero past its end.
+fn bit_at(bytes: Option<&[u8]>, offset: u64) -> bool {
+    bytes
+        .and_then(|bytes| bytes.get((offset / 8) as usize).copied())
+        .is_some_and(|byte| byte & (0x80 >> (offset % 8)) != 0)
+}
+
+/// The `0` or `1` SETBIT takes.
+fn parse_bit_value(value: &Bytes) -> Result<bool> {
+    match value.as_ref() {
+        b"0" => Ok(false),
+        b"1" => Ok(true),
+        _ => Err(Error::protocol("ERR bit is not an integer or out of range")),
+    }
+}
+
+/// The `start end` pair BITCOUNT takes: both or neither.
+fn parse_bit_range(arguments: &[Bytes]) -> Result<Option<(i64, i64)>> {
+    match arguments {
+        [] => Ok(None),
+        [start, end] => Ok(Some((
+            parse_canonical_i64(start, NOT_AN_INTEGER)?,
+            parse_canonical_i64(end, NOT_AN_INTEGER)?,
+        ))),
+        _ => Err(syntax_error()),
+    }
+}
+
+/// The optional trailing `BYTE`/`BIT` unit; bytes by default.
+fn parse_bit_unit(value: Option<&Bytes>) -> Result<BitUnit> {
+    match value {
+        None => Ok(BitUnit::Byte),
+        Some(value) if value.eq_ignore_ascii_case(b"BYTE") => Ok(BitUnit::Byte),
+        Some(value) if value.eq_ignore_ascii_case(b"BIT") => Ok(BitUnit::Bit),
+        Some(_) => Err(syntax_error()),
+    }
+}
+
+fn syntax_error_frame() -> Frame {
+    Frame::error("ERR syntax error")
 }
 
 fn parse_score(value: &Bytes) -> Result<i64> {
@@ -7820,136 +7902,331 @@ mod tests {
     }
 
     #[test]
-    fn bitop_computes_cross_key_results_and_cleans_empty_dest() {
+    fn bitop_follows_redis_on_sources_zero_results_and_shared_keys() {
         let mut state = StateMachine::default();
-        // a = 0b1100_0000, b = 0b1010_0000 over one byte each.
-        state
-            .execute_request(command(&[b"SETBIT", b"a", b"0", b"1"]))
-            .unwrap();
-        state
-            .execute_request(command(&[b"SETBIT", b"a", b"1", b"1"]))
-            .unwrap();
-        state
-            .execute_request(command(&[b"SETBIT", b"b", b"0", b"1"]))
-            .unwrap();
-        state
-            .execute_request(command(&[b"SETBIT", b"b", b"2", b"1"]))
-            .unwrap();
-
-        // a has bits {0, 1}, b has bits {0, 2}: AND={0}, OR={0,1,2},
-        // XOR={1,2}.
+        // a has bits {0, 1}, b has bits {0, 2}.
+        for (key, bits) in [(b"a".as_slice(), [0_u64, 1]), (b"b", [0, 2])] {
+            for bit in bits {
+                reply(
+                    &mut state,
+                    &[b"SETBIT", key, bit.to_string().as_bytes(), b"1"],
+                );
+            }
+        }
+        // AND={0}, OR={0,1,2}, XOR={1,2}.
         for (op, expected_bits) in [
-            (&b"AND"[..], vec![0_u64]),
-            (&b"OR"[..], vec![0, 1, 2]),
-            (&b"XOR"[..], vec![1, 2]),
+            ("AND", vec![0_u64]),
+            ("OR", vec![0, 1, 2]),
+            ("XOR", vec![1, 2]),
         ] {
-            let prepared = state
-                .execute_request(command(&[b"BITOP", op, b"dest", b"a", b"b"]))
-                .unwrap()
-                .1;
             assert_eq!(
-                prepared,
+                reply(&mut state, &[b"BITOP", op.as_bytes(), b"dest", b"a", b"b"]),
                 Frame::Integer(1),
-                "{} dest must be one byte, got {:?}",
-                String::from_utf8_lossy(op),
-                prepared
+                "{op}"
             );
-            for bit in 0..8_u32 {
-                let expected = expected_bits.contains(&(bit as u64));
-                let actual = state
-                    .execute_request(command(&[b"GETBIT", b"dest", bit.to_string().as_bytes()]))
-                    .unwrap()
-                    .1;
+            for bit in 0..8_u64 {
+                let expected = i64::from(expected_bits.contains(&bit));
                 assert_eq!(
-                    actual,
-                    Frame::Integer(expected as i64),
-                    "{} bit {}",
-                    String::from_utf8_lossy(op),
-                    bit
+                    reply(
+                        &mut state,
+                        &[b"GETBIT", b"dest", bit.to_string().as_bytes()]
+                    ),
+                    Frame::Integer(expected),
+                    "{op} bit {bit}"
                 );
             }
         }
 
-        // NOT on a missing source yields an empty dest and 0.
+        // One source is enough, the name is case-insensitive, and the
+        // destination may be one of the sources.
         assert_eq!(
-            state
-                .execute_request(command(&[b"BITOP", b"NOT", b"notdest", b"missing"]))
-                .unwrap()
-                .1,
+            reply(&mut state, &[b"BITOP", b"and", b"copy", b"a"]),
+            Frame::Integer(1)
+        );
+        // a = a XOR b = {1, 2}, then a = NOT a = {0, 3, 4, 5, 6, 7}.
+        assert_eq!(
+            reply(&mut state, &[b"BITOP", b"Xor", b"a", b"a", b"b"]),
+            Frame::Integer(1)
+        );
+        assert_eq!(
+            reply(&mut state, &[b"GETBIT", b"a", b"0"]),
             Frame::Integer(0)
         );
-        assert!(
-            state
-                .execute_request(command(&[b"GET", b"notdest"]))
-                .unwrap()
-                .1
-                == Frame::Null
-        );
-
-        // NOT over an existing key inverts it and BITOP AND clears an
-        // all-zero dest.
-        state
-            .execute_request(command(&[b"BITOP", b"NOT", b"notdest", b"a"]))
-            .unwrap();
         assert_eq!(
-            state
-                .execute_request(command(&[b"GETBIT", b"notdest", b"0"]))
-                .unwrap()
-                .1,
-            Frame::Integer(0),
-            "bit 0 of a (set) must be clear in NOT a"
+            reply(&mut state, &[b"GETBIT", b"a", b"1"]),
+            Frame::Integer(1)
+        );
+        assert_eq!(
+            reply(&mut state, &[b"BITOP", b"NOT", b"a", b"a"]),
+            Frame::Integer(1)
+        );
+        assert_eq!(
+            reply(&mut state, &[b"GETBIT", b"a", b"1"]),
+            Frame::Integer(0)
+        );
+        assert_eq!(
+            reply(&mut state, &[b"GETBIT", b"a", b"0"]),
+            Frame::Integer(1)
         );
 
-        // Errors: unknown op, NOT with two sources, same src and dest.
-        assert!(
-            state
-                .execute_request(command(&[b"BITOP", b"NAND", b"d", b"a"]))
-                .is_err()
+        // An all-zero result is still a result: the key stays.
+        assert_eq!(
+            reply(&mut state, &[b"BITOP", b"AND", b"zero", b"b", b"missing"]),
+            Frame::Integer(1)
         );
-        assert!(
-            state
-                .execute_request(command(&[b"BITOP", b"NOT", b"d", b"a", b"b"]))
-                .is_err()
+        assert_eq!(reply(&mut state, &[b"STRLEN", b"zero"]), Frame::Integer(1));
+        assert_eq!(
+            reply(&mut state, &[b"BITCOUNT", b"zero"]),
+            Frame::Integer(0)
         );
-        assert!(
-            state
-                .execute_request(command(&[b"BITOP", b"OR", b"a", b"a"]))
-                .is_err()
+        // Only when every source is missing is the destination dropped.
+        reply(&mut state, &[b"SET", b"gone", b"value"]);
+        assert_eq!(
+            reply(&mut state, &[b"BITOP", b"OR", b"gone", b"missing"]),
+            Frame::Integer(0)
         );
+        assert_eq!(reply(&mut state, &[b"EXISTS", b"gone"]), Frame::Integer(0));
+        assert_eq!(
+            reply(&mut state, &[b"BITOP", b"NOT", b"gone", b"missing"]),
+            Frame::Integer(0)
+        );
+        assert_eq!(reply(&mut state, &[b"EXISTS", b"gone"]), Frame::Integer(0));
 
-        // Replay determinism for the AND result.
+        // The set-style operations of Redis 8: the first source against
+        // the union of the rest.
+        let reseeds: &[(&[u8], &[u64])] = &[(b"a", &[0, 1]), (b"c", &[2])];
+        for (key, bits) in reseeds {
+            reply(&mut state, &[b"DEL", key]);
+            for bit in *bits {
+                reply(
+                    &mut state,
+                    &[b"SETBIT", key, bit.to_string().as_bytes(), b"1"],
+                );
+            }
+        }
+        for (op, sources, expected_bits) in [
+            ("DIFF", vec![b"a".as_slice(), b"b", b"c"], vec![1_u64]),
+            ("DIFF1", vec![b"a", b"b", b"c"], vec![2]),
+            ("ANDOR", vec![b"a", b"b"], vec![0]),
+            ("ONE", vec![b"a", b"b", b"c"], vec![1]),
+            ("DIFF", vec![b"a"], vec![0, 1]),
+            ("DIFF1", vec![b"a"], vec![]),
+            ("ANDOR", vec![b"a"], vec![]),
+            ("ONE", vec![b"a", b"copy"], vec![]),
+        ] {
+            let mut parts = vec![b"BITOP".as_slice(), op.as_bytes(), b"out"];
+            parts.extend(sources);
+            assert_eq!(reply(&mut state, &parts), Frame::Integer(1), "{op}");
+            for bit in 0..8_u64 {
+                let expected = i64::from(expected_bits.contains(&bit));
+                assert_eq!(
+                    reply(&mut state, &[b"GETBIT", b"out", bit.to_string().as_bytes()]),
+                    Frame::Integer(expected),
+                    "{op} bit {bit}"
+                );
+            }
+        }
+
+        // A source or destination of another type fails the whole
+        // operation and leaves everything as it was.
+        reply(&mut state, &[b"HSET", b"hash", b"f", b"v"]);
+        let mixed_types: &[&[&[u8]]] = &[
+            &[b"BITOP", b"AND", b"d", b"hash"],
+            &[b"BITOP", b"NOT", b"d", b"hash"],
+            &[b"BITOP", b"AND", b"hash", b"a"],
+            &[b"BITOP", b"NOT", b"hash", b"a"],
+        ];
+        for parts in mixed_types {
+            assert_eq!(error_text(&mut state, parts), WRONG_TYPE, "{parts:?}");
+        }
+        assert_eq!(
+            reply(&mut state, &[b"HGET", b"hash", b"f"]),
+            Frame::bulk_string("v")
+        );
+        assert_eq!(reply(&mut state, &[b"EXISTS", b"d"]), Frame::Integer(0));
+
+        // Rejections, with Redis's own text.
+        let invalid: &[(&[&[u8]], &str)] = &[
+            (&[b"BITOP", b"NAND", b"d", b"a"], "ERR syntax error"),
+            (
+                &[b"BITOP", b"NOT", b"d", b"a", b"b"],
+                "ERR BITOP NOT must be called with a single source key.",
+            ),
+            (
+                &[b"BITOP", b"NOT", b"d"],
+                "ERR wrong number of arguments for 'bitop' command",
+            ),
+        ];
+        for (parts, expected) in invalid {
+            assert_eq!(error_text(&mut state, parts), *expected, "{parts:?}");
+        }
+
+        // Replay determinism.
         let (operation, _) = state
             .prepare_request(command(&[b"BITOP", b"AND", b"replay", b"a", b"b"]))
             .unwrap();
         let mut replay = StateMachine::default();
-        replay
-            .execute_request(command(&[b"SETBIT", b"a", b"0", b"1"]))
-            .unwrap();
-        replay
-            .execute_request(command(&[b"SETBIT", b"a", b"1", b"1"]))
-            .unwrap();
-        replay
-            .execute_request(command(&[b"SETBIT", b"b", b"0", b"1"]))
-            .unwrap();
-        replay
-            .execute_request(command(&[b"SETBIT", b"b", b"2", b"1"]))
-            .unwrap();
+        for (key, bits) in [(b"a".as_slice(), [0_u64, 1]), (b"b", [0, 2])] {
+            for bit in bits {
+                reply(
+                    &mut replay,
+                    &[b"SETBIT", key, bit.to_string().as_bytes(), b"1"],
+                );
+            }
+        }
         replay.apply(operation.expect("BITOP must replicate"));
-        // AND of a={0,1} and b={0,2} keeps only bit 0.
         assert_eq!(
-            replay
-                .execute_request(command(&[b"GETBIT", b"replay", b"0"]))
-                .unwrap()
-                .1,
+            reply(&mut replay, &[b"GETBIT", b"replay", b"0"]),
             Frame::Integer(1)
         );
         assert_eq!(
-            replay
-                .execute_request(command(&[b"GETBIT", b"replay", b"1"]))
-                .unwrap()
-                .1,
+            reply(&mut replay, &[b"GETBIT", b"replay", b"1"]),
             Frame::Integer(0)
         );
+    }
+
+    #[test]
+    fn bitcount_and_bitpos_follow_redis_range_rules() {
+        let mut state = StateMachine::default();
+        // b = 1111 0001 1010 0100: bits {0, 1, 2, 3, 7, 8, 10, 13}; ones
+        // is all ones.
+        for bit in [0_u64, 1, 2, 3, 7, 8, 10, 13] {
+            reply(
+                &mut state,
+                &[b"SETBIT", b"b", bit.to_string().as_bytes(), b"1"],
+            );
+        }
+        for bit in 0..16_u64 {
+            reply(
+                &mut state,
+                &[b"SETBIT", b"ones", bit.to_string().as_bytes(), b"1"],
+            );
+        }
+        let int = Frame::Integer;
+        let cases: &[(&[&[u8]], Frame)] = &[
+            (&[b"BITCOUNT", b"b"], int(8)),
+            (&[b"BITCOUNT", b"b", b"0", b"-1"], int(8)),
+            (&[b"BITCOUNT", b"b", b"0", b"0"], int(5)),
+            (&[b"BITCOUNT", b"b", b"1", b"1"], int(3)),
+            (&[b"BITCOUNT", b"b", b"2", b"1"], int(0)),
+            (&[b"BITCOUNT", b"b", b"5", b"10"], int(0)),
+            (&[b"BITCOUNT", b"b", b"-2", b"-2"], int(5)),
+            (&[b"BITCOUNT", b"b", b"-1", b"-2"], int(0)),
+            (&[b"BITCOUNT", b"missing", b"0", b"-1"], int(0)),
+            (&[b"BITCOUNT", b"b", b"0", b"-1", b"BYTE"], int(8)),
+            (&[b"BITCOUNT", b"b", b"0", b"7", b"BIT"], int(5)),
+            (&[b"BITCOUNT", b"b", b"0", b"8", b"BIT"], int(6)),
+            (&[b"BITCOUNT", b"b", b"-8", b"-1", b"BIT"], int(3)),
+            (&[b"BITPOS", b"b", b"1"], int(0)),
+            (&[b"BITPOS", b"b", b"0"], int(4)),
+            (&[b"BITPOS", b"b", b"1", b"1"], int(8)),
+            (&[b"BITPOS", b"b", b"0", b"1"], int(9)),
+            (&[b"BITPOS", b"b", b"0", b"1", b"1"], int(9)),
+            (&[b"BITPOS", b"b", b"1", b"1", b"1"], int(8)),
+            (&[b"BITPOS", b"b", b"1", b"100", b"200"], int(-1)),
+            (&[b"BITPOS", b"b", b"1", b"1", b"0"], int(-1)),
+            (&[b"BITPOS", b"b", b"1", b"5"], int(-1)),
+            (&[b"BITPOS", b"b", b"1", b"-100", b"-50"], int(0)),
+            (&[b"BITPOS", b"b", b"1", b"0", b"8", b"BIT"], int(0)),
+            (&[b"BITPOS", b"b", b"1", b"1", b"7", b"BIT"], int(1)),
+            (&[b"BITPOS", b"b", b"0", b"1", b"3", b"BIT"], int(-1)),
+            (&[b"BITPOS", b"b", b"1", b"4", b"13", b"BIT"], int(7)),
+            (&[b"BITPOS", b"ones", b"0"], int(16)),
+            (&[b"BITPOS", b"ones", b"0", b"1"], int(16)),
+            (&[b"BITPOS", b"ones", b"0", b"0", b"-1"], int(-1)),
+            (&[b"BITPOS", b"ones", b"0", b"0", b"1"], int(-1)),
+            (&[b"BITPOS", b"ones", b"0", b"0", b"0"], int(-1)),
+            (&[b"BITPOS", b"ones", b"0", b"16"], int(-1)),
+            (&[b"BITPOS", b"ones", b"1", b"1", b"1"], int(8)),
+            (&[b"BITPOS", b"ones", b"1", b"8", b"15", b"BIT"], int(8)),
+            (&[b"BITPOS", b"missing", b"0"], int(0)),
+            (&[b"BITPOS", b"missing", b"1"], int(-1)),
+            (&[b"BITPOS", b"missing", b"0", b"5", b"10"], int(0)),
+        ];
+        for (parts, expected) in cases {
+            match state.execute_request(command(parts)) {
+                Ok((_, actual)) => assert_eq!(actual, *expected, "{parts:?}"),
+                Err(error) => panic!("{parts:?}: {error}"),
+            }
+        }
+        let invalid: &[(&[&[u8]], &str)] = &[
+            (&[b"BITCOUNT", b"b", b"0"], "ERR syntax error"),
+            (&[b"BITCOUNT", b"b", b"0", b"0", b"0"], "ERR syntax error"),
+            (
+                &[b"BITCOUNT", b"b", b"0", b"0", b"BYTES"],
+                "ERR syntax error",
+            ),
+            (
+                &[b"BITCOUNT", b"b", b"x", b"0"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[b"BITCOUNT", b"b", b"0", b"x"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[b"BITCOUNT"],
+                "ERR wrong number of arguments for 'bitcount' command",
+            ),
+            (
+                &[b"BITPOS", b"b", b"2"],
+                "ERR The bit argument must be 1 or 0.",
+            ),
+            (
+                &[b"BITPOS", b"b", b"x"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[b"BITPOS", b"b", b"1", b"0", b"0", b"BITS"],
+                "ERR syntax error",
+            ),
+            (
+                &[b"BITPOS", b"b"],
+                "ERR wrong number of arguments for 'bitpos' command",
+            ),
+            (
+                &[b"GETBIT", b"b", b"+1"],
+                "ERR bit offset is not an integer or out of range",
+            ),
+            (
+                &[b"GETBIT", b"b", b"4294967296"],
+                "ERR bit offset is not an integer or out of range",
+            ),
+            (
+                &[b"SETBIT", b"b", b"0", b"2"],
+                "ERR bit is not an integer or out of range",
+            ),
+        ];
+        for (parts, expected) in invalid {
+            assert_eq!(error_text(&mut state, parts), *expected, "{parts:?}");
+        }
+
+        // Bitmap commands read and write plain strings, and nothing else.
+        reply(&mut state, &[b"HSET", b"hash", b"f", b"v"]);
+        let not_strings: &[&[&[u8]]] = &[
+            &[b"BITCOUNT", b"hash"],
+            &[b"BITPOS", b"hash", b"0"],
+            &[b"GETBIT", b"hash", b"0"],
+            &[b"SETBIT", b"hash", b"0", b"1"],
+        ];
+        for parts in not_strings {
+            assert_eq!(error_text(&mut state, parts), WRONG_TYPE, "{parts:?}");
+        }
+        // ...while a plain string is a perfectly good bitmap.
+        reply(&mut state, &[b"SET", b"plain", b"1"]);
+        assert_eq!(
+            reply(&mut state, &[b"BITCOUNT", b"plain"]),
+            Frame::Integer(3)
+        );
+
+        // A bitmap that turns all zero stays a key, as in Redis.
+        reply(&mut state, &[b"SETBIT", b"k", b"0", b"1"]);
+        assert_eq!(
+            reply(&mut state, &[b"SETBIT", b"k", b"0", b"0"]),
+            Frame::Integer(1)
+        );
+        assert_eq!(reply(&mut state, &[b"EXISTS", b"k"]), Frame::Integer(1));
+        assert_eq!(reply(&mut state, &[b"STRLEN", b"k"]), Frame::Integer(1));
     }
 
     #[test]
@@ -9268,15 +9545,24 @@ mod tests {
             state.execute_request(command(parts)).unwrap();
             check(&mut state);
         }
-        // SETBIT cleared everything: the key must be gone with the counter
-        // exactly back (this is the old raw-remove leak).
+        // SETBIT cleared every bit: the key is still there, 13 zero
+        // bytes long, and only its growth was ever charged.
         assert_eq!(
             state
                 .execute_request(command(&[b"EXISTS", b"bm"]))
                 .unwrap()
                 .1,
-            Frame::Integer(0)
+            Frame::Integer(1)
         );
+        assert_eq!(
+            state
+                .execute_request(command(&[b"STRLEN", b"bm"]))
+                .unwrap()
+                .1,
+            Frame::Integer(13)
+        );
+        check(&mut state);
+        state.execute_request(command(&[b"DEL", b"bm"])).unwrap();
         check(&mut state);
         // ZREM everything: zset drained
         state
