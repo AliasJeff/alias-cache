@@ -948,9 +948,137 @@ async fn execute_transaction_with_tls(
 /// leaders keep serving, partitioned leaders fail closed. Follower runs are
 /// forwarded to the leader per read, matching the single-read path.
 /// Returns one reply frame per read, in request order.
+///
+/// `XREAD BLOCK` is the one read that may have to wait: it answers a null
+/// array at once when nothing is past its cursor, and that is the signal to
+/// park the connection until an append wakes it or the timeout runs out.
 async fn execute_read_run_with_tls(
     raft: &RaftHandle,
     reads: Vec<crate::protocol::Request>,
+    tls_connector: Option<TlsConnector>,
+) -> Result<Vec<Frame>> {
+    let mut frames = execute_read_run_once(raft, &reads, tls_connector.clone()).await?;
+    for (request, frame) in reads.into_iter().zip(&mut frames) {
+        if !matches!(frame, Frame::NullArray) {
+            continue;
+        }
+        let Some((block_ms, keys)) = crate::state_machine::StateMachine::xread_block(&request)
+        else {
+            continue;
+        };
+        *frame =
+            wait_for_stream_entries(raft, request, &keys, block_ms, tls_connector.clone()).await;
+    }
+    Ok(frames)
+}
+
+/// Replace every `$` cursor of an XREAD with the ID of that stream's
+/// newest entry. `$` means "only what is added from here on": pinned once,
+/// before the first read, the re-reads keep looking past it instead of
+/// past whatever is newest at the time.
+async fn pin_xread_tails(
+    raft: &RaftHandle,
+    mut arguments: Vec<bytes::Bytes>,
+    tls_connector: Option<TlsConnector>,
+) -> Vec<bytes::Bytes> {
+    let Some(streams_at) = arguments
+        .iter()
+        .position(|argument| argument.eq_ignore_ascii_case(b"STREAMS"))
+    else {
+        return arguments;
+    };
+    let stream_count = (arguments.len() - streams_at - 1) / 2;
+    for stream in 0..stream_count {
+        let cursor_at = streams_at + 1 + stream_count + stream;
+        if arguments[cursor_at].as_ref() != b"$" {
+            continue;
+        }
+        let newest = execute_client_command_with_tls(
+            raft,
+            crate::protocol::Request::Command(vec![
+                bytes::Bytes::from_static(b"XREVRANGE"),
+                arguments[streams_at + 1 + stream].clone(),
+                bytes::Bytes::from_static(b"+"),
+                bytes::Bytes::from_static(b"-"),
+                bytes::Bytes::from_static(b"COUNT"),
+                bytes::Bytes::from_static(b"1"),
+            ]),
+            tls_connector.clone(),
+        )
+        .await;
+        arguments[cursor_at] = match newest {
+            Frame::Array(entries) => match entries.first() {
+                Some(Frame::Array(pair)) => match &pair[0] {
+                    Frame::BulkString(id) => id.clone(),
+                    _ => continue,
+                },
+                // Empty (or drained) stream: everything added later counts.
+                _ => bytes::Bytes::from_static(b"0-0"),
+            },
+            // Unreadable for the XREAD itself to report.
+            _ => continue,
+        };
+    }
+    arguments
+}
+
+/// `XREAD BLOCK ms`: read again on every append to one of `keys` until
+/// there is an answer or `ms` runs out (a null array then; forever when
+/// `ms` is 0). Every re-read is a linearizable read of its own. The
+/// counters are marked seen before each read, so an append landing
+/// between the read and the wait still wakes it.
+async fn wait_for_stream_entries(
+    raft: &RaftHandle,
+    request: crate::protocol::Request,
+    keys: &[bytes::Bytes],
+    block_ms: u64,
+    tls_connector: Option<TlsConnector>,
+) -> Frame {
+    let request = match request {
+        crate::protocol::Request::Command(arguments) => crate::protocol::Request::Command(
+            pin_xread_tails(raft, arguments, tls_connector.clone()).await,
+        ),
+    };
+    let deadline =
+        tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(block_ms));
+    let mut receivers: Vec<watch::Receiver<u64>> =
+        keys.iter().map(crate::raft::watch_stream).collect();
+    let response = loop {
+        for receiver in &mut receivers {
+            while receiver.has_changed().unwrap_or(false) {
+                let _ = receiver.changed().await;
+            }
+        }
+        match execute_client_command_with_tls(raft, request.clone(), tls_connector.clone()).await {
+            Frame::NullArray => {}
+            response => break response,
+        }
+        let woken = futures_util::future::select_all(
+            receivers
+                .iter_mut()
+                .map(|receiver| Box::pin(receiver.changed())),
+        );
+        match deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, woken).await {
+                Ok(_) => {}
+                Err(_) => break Frame::NullArray,
+            },
+            None => {
+                let _ = woken.await;
+            }
+        }
+    };
+    // Only once every receiver is gone can the stream's counter be dropped.
+    drop(receivers);
+    for key in keys {
+        crate::raft::unwatch_stream(key);
+    }
+    response
+}
+
+async fn execute_read_run_once(
+    raft: &RaftHandle,
+    reads: &[crate::protocol::Request],
     tls_connector: Option<TlsConnector>,
 ) -> Result<Vec<Frame>> {
     let option = openraft::network::RPCOption::new(std::time::Duration::from_secs(1));
@@ -981,7 +1109,7 @@ async fn execute_read_run_with_tls(
                         send_client_request_with_id(
                             &node.addr,
                             request_id,
-                            request,
+                            request.clone(),
                             &option,
                             tls_connector.clone(),
                         )
@@ -1005,11 +1133,12 @@ async fn execute_read_run_with_tls(
     let mut frames = Vec::with_capacity(reads.len());
     for request in reads {
         let request_id = new_client_request_id();
+        let probe = request.clone();
         let response = raft
             .with_state_machine(move |state_machine| {
                 Box::pin(async move {
                     let (_, response) = state_machine
-                        .prepare_request_live(request, write_time, Some(request_id))
+                        .prepare_request_live(probe, write_time, Some(request_id))
                         .await
                         .map_err(crate::protocol::error_frame)?;
                     Ok::<_, Frame>(response)
@@ -1549,6 +1678,121 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(frames.next_frame(&mut conn).await, Frame::Integer(1));
+
+        cluster.shutdown().await;
+    }
+
+    /// Read from `stream` until `buffer` ends with `tail`, giving up after
+    /// `limit` so a reply that never comes fails the test instead of
+    /// hanging it.
+    async fn read_until(
+        stream: &mut TcpStream,
+        buffer: &mut Vec<u8>,
+        tail: &[u8],
+        limit: Duration,
+    ) {
+        let read = timeout(limit, async {
+            loop {
+                if buffer.ends_with(tail) {
+                    break;
+                }
+                let mut chunk = [0_u8; 4096];
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert!(read > 0, "connection closed with {buffer:?}");
+                buffer.extend_from_slice(&chunk[..read]);
+            }
+        })
+        .await;
+        assert!(
+            read.is_ok(),
+            "no reply ending in {tail:?} within {limit:?}: {buffer:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn blocking_xread_waits_for_an_append_and_times_out() {
+        let cluster = spawn_three_node_cluster("xread-block").await;
+        let leader = cluster.leader_index().await;
+        let mut reader = TcpStream::connect(cluster.client_addrs[leader])
+            .await
+            .unwrap();
+        let mut writer = TcpStream::connect(cluster.client_addrs[leader])
+            .await
+            .unwrap();
+        let mut frames = FrameReader::new();
+
+        // Nothing is past `$`: BLOCK must not answer before an append.
+        reader
+            .write_all(&encode_command(&[
+                b"XREAD", b"BLOCK", b"5000", b"STREAMS", b"s", b"$",
+            ]))
+            .await
+            .unwrap();
+        let mut early = [0_u8; 64];
+        let answered_early = timeout(Duration::from_millis(300), reader.read(&mut early)).await;
+        assert!(
+            answered_early.is_err(),
+            "XREAD BLOCK answered with nothing to read"
+        );
+
+        // An append from another connection wakes the reader, which then
+        // gets the new entry in the XREAD shape: [key, [[id, [f, v]]]].
+        writer
+            .write_all(&encode_command(&[b"XADD", b"s", b"*", b"f", b"v"]))
+            .await
+            .unwrap();
+        let Frame::BulkString(id) = frames.next_frame(&mut writer).await else {
+            panic!("XADD must reply with an ID");
+        };
+        let mut reply = Vec::new();
+        read_until(
+            &mut reader,
+            &mut reply,
+            b"*2\r\n$1\r\nf\r\n$1\r\nv\r\n",
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            reply.starts_with(b"*2\r\n$1\r\ns\r\n*1\r\n"),
+            "reply is not one entry of stream s: {reply:?}"
+        );
+        assert!(
+            reply.windows(id.len()).any(|window| window == id),
+            "reply lacks the appended entry {id:?}: {reply:?}"
+        );
+
+        // Nothing new again: this time BLOCK runs out and answers a null
+        // array (a bare `*-1`, not a nil bulk string).
+        reader
+            .write_all(&encode_command(&[
+                b"XREAD", b"BLOCK", b"100", b"STREAMS", b"s", b"$",
+            ]))
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        read_until(&mut reader, &mut reply, b"\r\n", Duration::from_secs(5)).await;
+        assert_eq!(reply, b"*-1\r\n");
+
+        // A wrong-type key is an error, not a wait.
+        reader
+            .write_all(&encode_command(&[b"SET", b"str", b"v"]))
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        read_until(&mut reader, &mut reply, b"\r\n", Duration::from_secs(5)).await;
+        assert_eq!(reply, b"+OK\r\n");
+        reader
+            .write_all(&encode_command(&[
+                b"XREAD", b"BLOCK", b"5000", b"STREAMS", b"str", b"$",
+            ]))
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        read_until(&mut reader, &mut reply, b"\r\n", Duration::from_secs(5)).await;
+        assert!(
+            reply.starts_with(b"-WRONGTYPE"),
+            "XREAD on a string must fail at once: {reply:?}"
+        );
 
         cluster.shutdown().await;
     }

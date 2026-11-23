@@ -22,7 +22,7 @@ use openraft::{
     EntryPayload, OptionalSend, RaftLogReader, RaftNetworkFactory, RaftNetworkV2, RaftTypeConfig,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
@@ -118,6 +118,55 @@ pub fn new_client_request_id() -> ClientRequestId {
             NEXT_CLIENT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
                 & ((1_u64 << REQUEST_ID_COUNTER_BITS) - 1),
         )
+}
+
+/// Streams a blocked XREAD is waiting on, one generation counter per key.
+/// Apply bumps the counter after an append and the waiting connection reads
+/// again when it moves. Empty unless somebody is blocked.
+static STREAM_WATCHERS: std::sync::Mutex<Option<HashMap<Bytes, watch::Sender<u64>>>> =
+    std::sync::Mutex::new(None);
+
+fn lock_stream_watchers()
+-> std::sync::MutexGuard<'static, Option<HashMap<Bytes, watch::Sender<u64>>>> {
+    STREAM_WATCHERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Start watching a stream for appends. The receiver marks the counter
+/// seen before the read that decides to wait, so an append landing
+/// between that read and the wait is not lost.
+pub(crate) fn watch_stream(key: &Bytes) -> watch::Receiver<u64> {
+    lock_stream_watchers()
+        .get_or_insert_with(HashMap::new)
+        .entry(key.clone())
+        .or_insert_with(|| watch::channel(0).0)
+        .subscribe()
+}
+
+/// Wake every XREAD blocked on the stream. Runs on the raft core thread
+/// right after apply: one lock and a hash lookup, nothing that can block.
+fn wake_stream_waiters(key: &Bytes) {
+    let mut watchers = lock_stream_watchers();
+    let Some(sender) = watchers.as_mut().and_then(|watchers| watchers.get(key)) else {
+        return;
+    };
+    if sender.receiver_count() > 0 {
+        sender.send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+}
+
+/// Forget the counter of a stream once nobody waits on it, so the registry
+/// never outgrows the set of streams with a blocked reader.
+pub(crate) fn unwatch_stream(key: &Bytes) {
+    let mut watchers = lock_stream_watchers();
+    let idle = watchers
+        .as_ref()
+        .and_then(|watchers| watchers.get(key))
+        .is_some_and(|sender| sender.is_closed());
+    if idle && let Some(watchers) = watchers.as_mut() {
+        watchers.remove(key);
+    }
 }
 
 openraft::declare_raft_types!(
@@ -1886,6 +1935,8 @@ impl RaftStateMachine<TypeConfig> for MemStateMachine {
             + Unpin
             + OptionalSend,
     {
+        // Streams the entry being applied appended to (see `take_stream_appends`).
+        let mut stream_appends = Vec::new();
         while let Some((entry, responder)) = tokio_stream::StreamExt::try_next(&mut entries).await?
         {
             let mut inner = self.inner.write().await;
@@ -1896,6 +1947,7 @@ impl RaftStateMachine<TypeConfig> for MemStateMachine {
             // The entry's clock is applied inside `StateMachine::apply`,
             // where only the replicated clock is visible.
             inner.last_applied = Some(entry.log_id);
+            stream_appends.clear();
             let response = match entry.payload {
                 EntryPayload::Blank => RaftResponse::Noop,
                 EntryPayload::Normal(RaftRequest::Apply(operation)) => {
@@ -1903,6 +1955,7 @@ impl RaftStateMachine<TypeConfig> for MemStateMachine {
                         crate::state_machine::ApplyResult::Response(response) => response,
                         crate::state_machine::ApplyResult::NoResponse => Frame::Null,
                     };
+                    stream_appends.extend(inner.state.take_stream_appends());
                     RaftResponse::Applied(response)
                 }
                 EntryPayload::Membership(membership) => {
@@ -1922,6 +1975,10 @@ impl RaftStateMachine<TypeConfig> for MemStateMachine {
                 inner.pending_deltas.push(operation);
             }
             drop(inner);
+            // Outside the state lock: the waiters only reschedule a read.
+            for key in &stream_appends {
+                wake_stream_waiters(key);
+            }
             if let Some(responder) = responder {
                 responder.send(response);
             }

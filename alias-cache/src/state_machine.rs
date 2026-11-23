@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
+use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::{Bytes, BytesMut};
@@ -16,6 +17,23 @@ const CLIENT_RESULT_CACHE_CAPACITY: usize = 4_096;
 const WRONG_TYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
 
 const OVERFLOW: &str = "ERR increment or decrement would overflow";
+
+/// The fields of one stream entry, in the order XADD gave them.
+type StreamFields = Vec<(Bytes, Bytes)>;
+/// Entries of one stream, by ID.
+type StreamEntries = BTreeMap<(u64, u64), StreamFields>;
+/// One entry of a range walk: its ID and its fields.
+type StreamEntryRef<'a> = (&'a (u64, u64), &'a StreamFields);
+
+/// Where an XREAD starts in a stream.
+#[derive(Clone, Copy)]
+enum XReadCursor {
+    After((u64, u64)),
+    /// `$`: only what is added after the read.
+    Tail,
+    /// `+`: the newest entry alone.
+    Latest,
+}
 
 /// Commands whose execution only reads replicated state.
 ///
@@ -117,9 +135,11 @@ const COMMANDS: &[(&[u8], usize, usize, bool)] = &[
     (b"BF.INFO", 2, 3, false),
     (b"XADD", 5, ANY_ARGS, true),
     (b"XLEN", 2, 2, false),
-    (b"XRANGE", 4, 6, false),
+    (b"XRANGE", 4, ANY_ARGS, false),
+    (b"XREVRANGE", 4, ANY_ARGS, false),
+    (b"XREAD", 4, ANY_ARGS, false),
     (b"XDEL", 3, ANY_ARGS, true),
-    (b"XTRIM", 4, 4, true),
+    (b"XTRIM", 4, 7, true),
     (b"HSET", 4, ANY_ARGS, true),
     (b"HMSET", 4, ANY_ARGS, true),
     (b"HSETNX", 4, 4, true),
@@ -184,7 +204,9 @@ const COMMANDS: &[(&[u8], usize, usize, bool)] = &[
 pub enum Value {
     String(Bytes),
     Stream {
-        entries: BTreeMap<(u64, u64), BTreeMap<Bytes, Bytes>>,
+        /// Fields are an ordered list, not a map: duplicate field names
+        /// are kept, in the order XADD gave them.
+        entries: StreamEntries,
         last_id: (u64, u64),
     },
     BloomFilter {
@@ -390,6 +412,40 @@ pub enum Operation {
     Request {
         request: Request,
     },
+    /// XADD with everything that applies with it. `id` is `None` for `*`,
+    /// `Some((ms, None))` for `ms-*`, `Some((ms, Some(seq)))` otherwise.
+    /// `StreamAdd` stays for entries written before XADD had options.
+    StreamAppend {
+        key: Bytes,
+        id: Option<(u64, Option<u64>)>,
+        fields: Vec<(Bytes, Bytes)>,
+        /// Reply nil and touch nothing when the key does not exist.
+        no_create: bool,
+        /// Trim applied right after the append.
+        trim: Option<StreamTrim>,
+    },
+    /// XTRIM with either strategy.
+    StreamTrimTo {
+        key: Bytes,
+        trim: StreamTrim,
+    },
+}
+
+/// How a trim decides which entries go.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TrimStrategy {
+    /// Keep at most this many newest entries.
+    MaxLen(u64),
+    /// Drop every entry older than this ID.
+    MinId((u64, u64)),
+}
+
+/// A trim, and for the `~` form how many of the oldest entries it may look
+/// at. Exact trimming looks at all of them.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StreamTrim {
+    pub strategy: TrimStrategy,
+    pub budget: Option<u64>,
 }
 
 impl Operation {
@@ -428,6 +484,8 @@ impl Operation {
             | Self::StreamAdd { .. }
             | Self::StreamDelete { .. }
             | Self::StreamTrim { .. }
+            | Self::StreamAppend { .. }
+            | Self::StreamTrimTo { .. }
             | Self::Delete { .. } => 0,
             Self::AdvanceTime { write_time } => *write_time,
             Self::Transaction { write_time, .. } => *write_time,
@@ -466,6 +524,8 @@ impl Operation {
             | Self::StreamAdd { .. }
             | Self::StreamDelete { .. }
             | Self::StreamTrim { .. }
+            | Self::StreamAppend { .. }
+            | Self::StreamTrimTo { .. }
             | Self::Expire { .. }
             | Self::ExpireSeconds { .. }
             | Self::Persist { .. }
@@ -540,6 +600,10 @@ pub struct StateMachine {
     /// because expiry is enforced lazily on access.
     #[serde(skip, default)]
     expiry_wheel: crate::timer_wheel::TimerWheel,
+    /// Streams the operation being applied appended to. Drained by the raft
+    /// layer after each apply to wake blocked XREADs.
+    #[serde(skip, default)]
+    stream_appends: Vec<Bytes>,
 }
 
 /// New bytes a write operation would charge against max_memory.
@@ -590,6 +654,9 @@ fn incoming_bytes(operation: &Operation) -> u64 {
         }
         Operation::SortedSetIncrement { key, member, .. } => (key.len() + member.len()) as u64,
         Operation::Append { key, suffix } => (key.len() + suffix.len()) as u64,
+        Operation::StreamAppend { key, fields, .. } => {
+            stream_entry_bytes(fields) + key.len() as u64
+        }
         _ => 0,
     }
 }
@@ -659,12 +726,7 @@ fn entry_size(key: &Bytes, entry: &Entry) -> u64 {
         Value::BloomFilter { bits, .. } => bits.len() as u64 + 8,
         Value::Stream { entries, .. } => entries
             .values()
-            .map(|fields| {
-                16 + fields
-                    .iter()
-                    .map(|(field, value)| (field.len() + value.len()) as u64)
-                    .sum::<u64>()
-            })
+            .map(|fields| stream_entry_bytes(fields))
             .sum(),
         Value::Hash(map) => map
             .iter()
@@ -734,11 +796,39 @@ impl StateMachine {
     pub fn apply(&mut self, operation: Operation) -> ApplyResult {
         std::mem::swap(&mut self.logical_time, &mut self.replicated_time);
         self.applying = true;
+        self.stream_appends.clear();
         let result = self.apply_inner(operation);
         self.applying = false;
         std::mem::swap(&mut self.logical_time, &mut self.replicated_time);
         self.logical_time = self.logical_time.max(self.replicated_time);
         result
+    }
+
+    /// Streams the operation just applied appended to; empty for every
+    /// other operation.
+    pub fn take_stream_appends(&mut self) -> Vec<Bytes> {
+        std::mem::take(&mut self.stream_appends)
+    }
+
+    /// The BLOCK timeout and stream keys of an XREAD, for the connection
+    /// layer that waits on them. `None` without BLOCK. The request has
+    /// already passed the XREAD parser, so this only reads it back.
+    pub fn xread_block(request: &Request) -> Option<(u64, Vec<Bytes>)> {
+        let Request::Command(arguments) = request;
+        let mut block = None;
+        let mut index = 1;
+        while index + 1 < arguments.len() && !arguments[index].eq_ignore_ascii_case(b"STREAMS") {
+            if arguments[index].eq_ignore_ascii_case(b"BLOCK") {
+                block = std::str::from_utf8(&arguments[index + 1])
+                    .ok()
+                    .and_then(|text| text.parse::<u64>().ok());
+            }
+            index += 2;
+        }
+        let block = block?;
+        let rest = arguments.get(index + 1..)?;
+        let stream_count = rest.len() / 2;
+        Some((block, rest.get(..stream_count)?.to_vec()))
     }
 
     /// The state as a snapshot stores it: with the replicated clock, so the
@@ -757,6 +847,90 @@ impl StateMachine {
     /// from the stored value.
     pub fn finish_recovery(&mut self) {
         self.replicated_time = self.logical_time;
+    }
+
+    /// Borrow a live stream. `Ok(None)` is a missing or expired key,
+    /// `Err(reply)` a key holding another type.
+    fn stream_entry_mut(&mut self, key: &Bytes) -> std::result::Result<Option<&mut Entry>, Frame> {
+        match self.live_entry_mut(key) {
+            None => Ok(None),
+            Some(entry) if matches!(entry.value, Value::Stream { .. }) => Ok(Some(entry)),
+            Some(_) => Err(wrong_type_frame()),
+        }
+    }
+
+    /// Append one entry to a stream, creating the key unless `no_create`.
+    /// `Ok(reply)` is the new ID as a bulk string, or nil for a
+    /// `no_create` append to a missing stream.
+    fn append_stream(
+        &mut self,
+        key: &Bytes,
+        id: Option<(u64, Option<u64>)>,
+        fields: Vec<(Bytes, Bytes)>,
+        no_create: bool,
+    ) -> std::result::Result<Frame, Frame> {
+        let clock_ms = self.logical_time;
+        let existing = self.stream_entry_mut(key)?;
+        let last_id = existing
+            .as_ref()
+            .map_or((0, 0), |entry| stream_parts(entry).1);
+        let (ms, seq) = resolve_stream_id(id, last_id, clock_ms).map_err(Frame::error)?;
+        let entry_bytes = stream_entry_bytes(&fields);
+        match existing {
+            None if no_create => return Ok(Frame::Null),
+            None => {
+                self.insert_entry(
+                    key.clone(),
+                    Entry {
+                        value: Value::Stream {
+                            entries: StreamEntries::from([((ms, seq), fields)]),
+                            last_id: (ms, seq),
+                        },
+                        expire_at: None,
+                        version: 0,
+                    },
+                );
+            }
+            Some(entry) => {
+                let (entries, last_id) = stream_parts_mut(entry);
+                entries.insert((ms, seq), fields);
+                *last_id = (ms, seq);
+                entry.version = entry.version.wrapping_add(1);
+                self.memory_bytes = self.memory_bytes.saturating_add(entry_bytes);
+            }
+        }
+        // Whomever is blocked in XREAD on this stream gets woken once
+        // this entry is applied.
+        self.stream_appends.push(key.clone());
+        Ok(Frame::bulk_string(format!("{ms}-{seq}")))
+    }
+
+    fn apply_stream_trim(&mut self, key: &Bytes, trim: &StreamTrim) -> ApplyResult {
+        let existing = match self.stream_entry_mut(key) {
+            Ok(existing) => existing,
+            Err(response) => return ApplyResult::Response(response),
+        };
+        let Some(entry) = existing else {
+            return ApplyResult::Response(Frame::Integer(0));
+        };
+        let (entries, _) = stream_parts_mut(entry);
+        let mut removed = 0_i64;
+        let mut removed_bytes = 0_u64;
+        while trim_removes_oldest(entries, trim, removed as u64) {
+            // Checked by trim_removes_oldest a moment ago.
+            let (_, fields) = entries.pop_first().expect("oldest entry exists");
+            removed += 1;
+            removed_bytes += stream_entry_bytes(&fields);
+        }
+        if removed > 0 {
+            entry.version = entry.version.wrapping_add(1);
+            self.memory_bytes = self.memory_bytes.saturating_sub(removed_bytes);
+        }
+        ApplyResult::Response(Frame::Integer(removed))
+    }
+
+    fn trim_stream(&mut self, key: &Bytes, trim: &StreamTrim) {
+        let _ = self.apply_stream_trim(key, trim);
     }
 
     /// Run one queued transaction command at its log position. A command
@@ -812,6 +986,8 @@ impl StateMachine {
             | Operation::StreamAdd { .. }
             | Operation::StreamDelete { .. }
             | Operation::StreamTrim { .. }
+            | Operation::StreamAppend { .. }
+            | Operation::StreamTrimTo { .. }
             | Operation::Delete { .. } => None,
             Operation::AdvanceTime { write_time } => Some(*write_time),
             Operation::Transaction { write_time, .. } => Some(*write_time),
@@ -2051,158 +2227,63 @@ impl StateMachine {
                 ApplyResult::Response(Frame::Integer(1))
             }
             Operation::StreamAdd { key, id, fields } => {
-                // In place: XADD appends one entry, it must not clone the
-                // whole stream per append.
-                let existing = self
-                    .values
-                    .get(&key)
-                    .filter(|entry| !self.is_expired(entry));
-                let last_id = match existing {
-                    None => (0_u64, 0_u64),
-                    Some(entry) => match &entry.value {
-                        Value::Stream { last_id, .. } => *last_id,
-                        _ => return ApplyResult::Response(wrong_type_frame()),
-                    },
+                // Entries written before XADD had options: an explicit ID
+                // or an auto ID from the replicated clock.
+                let id = id.map(|(ms, seq)| (ms, Some(seq)));
+                ApplyResult::Response(match self.append_stream(&key, id, fields, false) {
+                    Ok(response) | Err(response) => response,
+                })
+            }
+            Operation::StreamAppend {
+                key,
+                id,
+                fields,
+                no_create,
+                trim,
+            } => {
+                let response = match self.append_stream(&key, id, fields, no_create) {
+                    Ok(response) => response,
+                    Err(response) => return ApplyResult::Response(response),
                 };
-                let (ms, seq) = match id {
-                    Some(explicit) => {
-                        if explicit <= last_id {
-                            return ApplyResult::Response(Frame::error(
-                                "ERR The ID specified in XADD is equal or smaller than the target stream top item",
-                            ));
-                        }
-                        explicit
-                    }
-                    None => match auto_stream_id(self.logical_time, last_id) {
-                        Ok(id) => id,
-                        Err(error) => {
-                            return ApplyResult::Response(crate::protocol::error_frame(error));
-                        }
-                    },
-                };
-                let entry_bytes = 16
-                    + fields
-                        .iter()
-                        .map(|(field, value)| (field.len() + value.len()) as u64)
-                        .sum::<u64>();
-                match existing {
-                    None => {
-                        let mut entries = BTreeMap::new();
-                        entries.insert((ms, seq), fields.into_iter().collect());
-                        self.insert_entry(
-                            key,
-                            Entry {
-                                value: Value::Stream {
-                                    entries,
-                                    last_id: (ms, seq),
-                                },
-                                expire_at: None,
-                                version: 0,
-                            },
-                        );
-                    }
-                    Some(_) => {
-                        let entry = self.values.get_mut(&key).expect("verified live above");
-                        let Value::Stream { entries, last_id } = &mut entry.value else {
-                            unreachable!("type verified above");
-                        };
-                        entries.insert((ms, seq), fields.into_iter().collect());
-                        *last_id = (ms, seq);
-                        entry.version = entry.version.wrapping_add(1);
-                        self.memory_bytes = self.memory_bytes.saturating_add(entry_bytes);
-                    }
+                if let Some(trim) = trim {
+                    self.trim_stream(&key, &trim);
                 }
-                ApplyResult::Response(Frame::bulk_string(format!("{ms}-{seq}")))
+                ApplyResult::Response(response)
             }
             Operation::StreamDelete { key, ids } => {
-                let Some(existing) = self
-                    .values
-                    .get(&key)
-                    .filter(|entry| !self.is_expired(entry))
-                    .cloned()
-                else {
+                let existing = match self.stream_entry_mut(&key) {
+                    Ok(existing) => existing,
+                    Err(response) => return ApplyResult::Response(response),
+                };
+                let Some(entry) = existing else {
                     return ApplyResult::Response(Frame::Integer(0));
                 };
-                let Value::Stream { .. } = existing.value else {
-                    return ApplyResult::Response(wrong_type_frame());
-                };
+                let (entries, _) = stream_parts_mut(entry);
                 let mut removed = 0_i64;
                 let mut removed_bytes = 0_u64;
-                let drained = {
-                    let entry = self.values.get_mut(&key).expect("verified live above");
-                    let Value::Stream { entries, .. } = &mut entry.value else {
-                        unreachable!("type verified above");
-                    };
-                    for stream_id in ids {
-                        if let Some(fields) = entries.remove(&stream_id) {
-                            removed += 1;
-                            removed_bytes += 16
-                                + fields
-                                    .iter()
-                                    .map(|(field, value)| (field.len() + value.len()) as u64)
-                                    .sum::<u64>();
-                        }
+                for stream_id in ids {
+                    if let Some(fields) = entries.remove(&stream_id) {
+                        removed += 1;
+                        removed_bytes += stream_entry_bytes(&fields);
                     }
-                    if removed > 0 {
-                        // The old path rebuilt the entry with version 0;
-                        // bumping instead keeps WATCH versions monotonic.
-                        entry.version = entry.version.wrapping_add(1);
-                    }
-                    entries.is_empty()
-                };
+                }
                 if removed > 0 {
+                    entry.version = entry.version.wrapping_add(1);
                     self.memory_bytes = self.memory_bytes.saturating_sub(removed_bytes);
                 }
-                if drained {
-                    let _ = self.remove_entry(&key);
-                }
+                // An emptied stream stays a stream key. Its last ID has to
+                // outlive its entries, or the next XADD would hand out an
+                // ID a consumer may already have seen.
                 ApplyResult::Response(Frame::Integer(removed))
             }
             Operation::StreamTrim { key, max_len } => {
-                let Some(existing) = self
-                    .values
-                    .get(&key)
-                    .filter(|entry| !self.is_expired(entry))
-                    .cloned()
-                else {
-                    return ApplyResult::Response(Frame::Integer(0));
+                let trim = StreamTrim {
+                    strategy: TrimStrategy::MaxLen(max_len),
+                    budget: None,
                 };
-                let Value::Stream { .. } = existing.value else {
-                    return ApplyResult::Response(wrong_type_frame());
-                };
-                let mut removed = 0_i64;
-                let mut removed_bytes = 0_u64;
-                let drained = {
-                    let entry = self.values.get_mut(&key).expect("verified live above");
-                    let Value::Stream { entries, .. } = &mut entry.value else {
-                        unreachable!("type verified above");
-                    };
-                    while entries.len() as u64 > max_len {
-                        let Some((_, fields)) = entries.pop_first() else {
-                            break;
-                        };
-                        removed += 1;
-                        removed_bytes += 16
-                            + fields
-                                .iter()
-                                .map(|(field, value)| (field.len() + value.len()) as u64)
-                                .sum::<u64>();
-                    }
-                    if removed > 0 {
-                        // See StreamDelete: bump instead of the old
-                        // version reset.
-                        entry.version = entry.version.wrapping_add(1);
-                    }
-                    entries.is_empty()
-                };
-                if removed > 0 {
-                    self.memory_bytes = self.memory_bytes.saturating_sub(removed_bytes);
-                }
-                if drained {
-                    let _ = self.remove_entry(&key);
-                }
-                ApplyResult::Response(Frame::Integer(removed))
+                self.apply_stream_trim(&key, &trim)
             }
+            Operation::StreamTrimTo { key, trim } => self.apply_stream_trim(&key, &trim),
             Operation::Delete { keys } => {
                 let mut removed = 0;
                 for key in keys {
@@ -2516,13 +2597,19 @@ impl StateMachine {
             return self.execute_bloom_info(arguments);
         }
         if command.eq_ignore_ascii_case(b"XADD") {
-            return self.execute_xadd(arguments, self.logical_time);
+            return self.execute_xadd(arguments);
         }
         if command.eq_ignore_ascii_case(b"XLEN") {
             return self.execute_xlen(arguments);
         }
         if command.eq_ignore_ascii_case(b"XRANGE") {
-            return self.execute_xrange(arguments);
+            return self.execute_stream_range(arguments, false);
+        }
+        if command.eq_ignore_ascii_case(b"XREVRANGE") {
+            return self.execute_stream_range(arguments, true);
+        }
+        if command.eq_ignore_ascii_case(b"XREAD") {
+            return self.execute_xread(arguments);
         }
         if command.eq_ignore_ascii_case(b"XDEL") {
             return self.execute_xdel(arguments);
@@ -3604,218 +3691,296 @@ impl StateMachine {
         Ok((None, Frame::Integer(position)))
     }
 
-    /// Parse a stream ID argument: `ms-seq`, bare `ms` (seq 0), `*` for auto.
-    fn parse_stream_id(value: &Bytes) -> Result<Option<(u64, u64)>> {
+    /// An XADD ID: `*` for auto, `ms-*` for a given millisecond, or
+    /// `ms-seq` (a bare `ms` is `ms-0`).
+    fn parse_add_id(value: &Bytes) -> Result<Option<(u64, Option<u64>)>> {
         if value.as_ref() == b"*" {
             return Ok(None);
         }
-        let text = std::str::from_utf8(value).map_err(|_| {
-            Error::protocol("ERR Invalid stream ID specified as stream command argument")
-        })?;
-        let (ms_text, seq_text) = text
-            .split_once('-')
-            .map_or((text, None), |(ms, seq)| (ms, Some(seq)));
-        let ms: u64 = ms_text.parse().map_err(|_| {
-            Error::protocol("ERR Invalid stream ID specified as stream command argument")
-        })?;
-        let seq: u64 = match seq_text {
-            Some(seq) => seq.parse().map_err(|_| {
-                Error::protocol("ERR Invalid stream ID specified as stream command argument")
-            })?,
-            None => 0,
-        };
-        Ok(Some((ms, seq)))
+        if let Some(ms) = value.strip_suffix(b"-*") {
+            let ms = std::str::from_utf8(ms).map_err(|_| Error::protocol(INVALID_STREAM_ID))?;
+            return Ok(Some((stream_id_number(ms)?, None)));
+        }
+        let (ms, seq) = parse_stream_id(value)?;
+        Ok(Some((ms, Some(seq))))
     }
 
-    /// XTRIM threshold parse shared with the preview's arithmetic.
-    /// Render an ID as `ms-seq`.
-    fn stream_id_text(id: (u64, u64)) -> Bytes {
-        Bytes::from(format!("{}-{}", id.0, id.1))
-    }
-
-    fn execute_xadd(
-        &self,
-        arguments: Vec<Bytes>,
-        _write_time: u64,
-    ) -> Result<(Option<Operation>, Frame)> {
-        expect_min_arity("XADD", &arguments, 5)?;
-        let key = arguments[1].clone();
-        let mut fields = Vec::new();
-        for pair in arguments[3..].chunks_exact(2) {
-            fields.push((pair[0].clone(), pair[1].clone()));
-        }
-        if !arguments[3..].len().is_multiple_of(2) {
-            return Err(Error::protocol(
-                "ERR wrong number of arguments for 'xadd' command",
-            ));
-        }
-        let nomkstream = arguments[3..]
-            .windows(1)
-            .any(|window| window[0].eq_ignore_ascii_case(b"NOMKSTREAM"));
-        let _ = nomkstream; // Not honored in the first version; documented.
-        let id = Self::parse_stream_id(&arguments[2])?;
-
-        // Validate against the current stream: explicit IDs must be greater
-        // than the last ID, or XADD fails before entering the log.
-        if let (Some(explicit), Some(entry)) = (
-            id,
-            self.values
-                .get(&key)
-                .filter(|entry| !self.is_expired(entry)),
-        ) && let Value::Stream { last_id, .. } = &entry.value
-            && explicit <= *last_id
-        {
-            return Err(Error::protocol(
-                "ERR The ID specified in XADD is equal or smaller than the target stream top item",
-            ));
-        }
-        // The response (the concrete ID) is computed by apply, so the reply
-        // here mirrors it via the logical clock when auto.
-        let reply = match id {
-            Some(explicit) => Frame::bulk_string(Self::stream_id_text(explicit)),
-            None => {
-                // Mirror apply exactly: the auto ID is
-                // (max(logical_ms, last_ms), last_seq + 1) within the same
-                // millisecond. The old preview hardcoded seq 1, so the
-                // second auto append in one logical tick diverged.
-                let (ms, seq) = auto_stream_id(self.logical_time, self.stream_last_id(&key))?;
-                Frame::bulk_string(format!("{ms}-{seq}"))
+    fn execute_xadd(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
+        // XADD key [NOMKSTREAM] [MAXLEN|MINID [~|=] n [LIMIT count]]
+        //       <*|ms-*|id> field value [field value ...]
+        let mut index = 2;
+        let mut no_create = false;
+        let mut strategy = None;
+        let mut approximate = false;
+        let mut limit = None;
+        while let Some(option) = arguments.get(index) {
+            if option.eq_ignore_ascii_case(b"NOMKSTREAM") {
+                no_create = true;
+                index += 1;
+            } else if option.eq_ignore_ascii_case(b"MAXLEN")
+                || option.eq_ignore_ascii_case(b"MINID")
+            {
+                if strategy.is_some() {
+                    return Err(Error::protocol(
+                        "ERR syntax error, MAXLEN and MINID cannot be specified at the same time",
+                    ));
+                }
+                let (parsed, marker, next) = parse_trim_strategy(&arguments, index)?;
+                strategy = Some(parsed);
+                approximate = marker;
+                index = next;
+            } else if option.eq_ignore_ascii_case(b"LIMIT") {
+                limit = Some(parse_trim_limit(
+                    arguments.get(index + 1).ok_or_else(syntax_error)?,
+                )?);
+                index += 2;
+            } else {
+                break;
             }
+        }
+        let rest = &arguments[index..];
+        if rest.len() < 3 || rest.len() % 2 == 0 {
+            return Err(Error::protocol("ERR wrong number of arguments for XADD"));
+        }
+        if limit.is_some() && !approximate {
+            return Err(Error::protocol(
+                "ERR syntax error, LIMIT cannot be used without the special ~ option",
+            ));
+        }
+        let trim = strategy.map(|strategy| StreamTrim {
+            strategy,
+            budget: trim_budget(approximate, limit),
+        });
+        let key = arguments[1].clone();
+        let id = Self::parse_add_id(&arguments[index])?;
+        let fields: Vec<(Bytes, Bytes)> = rest[1..]
+            .chunks_exact(2)
+            .map(|pair| (pair[0].clone(), pair[1].clone()))
+            .collect();
+        // The reply previews apply: the same ID rule, nil for NOMKSTREAM
+        // on a missing key.
+        let last_id = match self.stream_entry(&key)? {
+            None if no_create => {
+                return Ok((
+                    Some(Operation::StreamAppend {
+                        key,
+                        id,
+                        fields,
+                        no_create,
+                        trim,
+                    }),
+                    Frame::Null,
+                ));
+            }
+            existing => existing.map_or((0, 0), |entry| stream_parts(entry).1),
         };
-        Ok((Some(Operation::StreamAdd { key, id, fields }), reply))
+        let (ms, seq) =
+            resolve_stream_id(id, last_id, self.logical_time).map_err(Error::protocol)?;
+        Ok((
+            Some(Operation::StreamAppend {
+                key,
+                id,
+                fields,
+                no_create,
+                trim,
+            }),
+            Frame::bulk_string(format!("{ms}-{seq}")),
+        ))
     }
 
-    fn stream_last_id(&self, key: &Bytes) -> (u64, u64) {
-        match self.values.get(key) {
-            Some(entry) if !self.is_expired(entry) => match &entry.value {
-                Value::Stream { last_id, .. } => *last_id,
-                _ => (0, 0),
-            },
-            _ => (0, 0),
+    /// The live entry of a stream key: `None` when the key is missing or
+    /// expired, `Err` for a key holding another type.
+    fn stream_entry(&self, key: &Bytes) -> Result<Option<&Entry>> {
+        match self.values.get(key).filter(|entry| !self.is_expired(entry)) {
+            None => Ok(None),
+            Some(entry) if matches!(entry.value, Value::Stream { .. }) => Ok(Some(entry)),
+            Some(_) => Err(Error::protocol(WRONG_TYPE)),
         }
     }
 
     fn execute_xlen(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
-        expect_arity("XLEN", &arguments, 2)?;
-        let count = match self.values.get(&arguments[1]) {
-            Some(entry) if !self.is_expired(entry) => match &entry.value {
-                Value::Stream { entries, .. } => entries.len() as i64,
-                _ => 0,
-            },
-            _ => 0,
-        };
+        let count = self
+            .stream_entry(&arguments[1])?
+            .map_or(0, |entry| stream_parts(entry).0.len() as i64);
         Ok((None, Frame::Integer(count)))
     }
 
-    /// Resolve XRANGE endpoints: `-`/`+` sentinels, bare ms, or `ms-seq`.
-    fn parse_range_endpoint(value: &Bytes, end: bool) -> Result<(u64, u64)> {
-        if value.as_ref() == b"-" {
-            return Ok((0, 0));
-        }
-        if value.as_ref() == b"+" {
-            return Ok((u64::MAX, u64::MAX));
-        }
-        let text = std::str::from_utf8(value).map_err(|_| {
-            Error::protocol("ERR Invalid stream ID specified as stream command argument")
-        })?;
-        let (ms_text, seq_text) = text
-            .split_once('-')
-            .map_or((text, None), |(ms, seq)| (ms, Some(seq)));
-        let ms: u64 = ms_text.parse().map_err(|_| {
-            Error::protocol("ERR Invalid stream ID specified as stream command argument")
-        })?;
-        let seq: u64 = match seq_text {
-            Some(seq) => seq.parse().map_err(|_| {
-                Error::protocol("ERR Invalid stream ID specified as stream command argument")
-            })?,
-            None if !end => 0,
-            None => u64::MAX,
-        };
-        Ok((ms, seq))
-    }
-
-    fn execute_xrange(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
-        expect_min_arity("XRANGE", &arguments, 4)?;
-        if arguments.len() > 6 {
-            return Err(Error::protocol(
-                "XRANGE supports only the optional COUNT argument",
-            ));
-        }
-        let start = Self::parse_range_endpoint(&arguments[2], false)?;
-        let end = Self::parse_range_endpoint(&arguments[3], true)?;
-        let count = if arguments.len() == 6 && arguments[4].eq_ignore_ascii_case(b"COUNT") {
-            Some(parse_bit_offset(&arguments[5])?)
+    /// XRANGE key start end [COUNT n] and XREVRANGE key end start [COUNT n].
+    fn execute_stream_range(
+        &self,
+        arguments: Vec<Bytes>,
+        reverse: bool,
+    ) -> Result<(Option<Operation>, Frame)> {
+        let first = parse_range_bound(&arguments[2], reverse)?;
+        let second = parse_range_bound(&arguments[3], !reverse)?;
+        let (start, end) = if reverse {
+            (second, first)
         } else {
-            None
+            (first, second)
         };
-        let entries = match self.values.get(&arguments[1]) {
-            Some(entry) if !self.is_expired(entry) => match &entry.value {
-                Value::Stream { entries, .. } => entries,
-                _ => return Err(Error::protocol(WRONG_TYPE)),
-            },
-            _ => return Ok((None, Frame::Array(vec![]))),
+        let count = match &arguments[4..] {
+            [] => None,
+            [option, value] if option.eq_ignore_ascii_case(b"COUNT") => {
+                Some(parse_canonical_i64(value, NOT_AN_INTEGER)?)
+            }
+            _ => return Err(syntax_error()),
         };
-        let mut frames = Vec::new();
-        for (returned, (stream_id, fields)) in entries.range(start..=end).enumerate() {
-            if count.is_some_and(|count| returned >= count as usize) {
-                break;
-            }
-            let mut field_frames = Vec::with_capacity(fields.len() * 2);
-            for (field, value) in fields {
-                field_frames.push(Frame::bulk_string(field.clone()));
-                field_frames.push(Frame::bulk_string(value.clone()));
-            }
-            // Each entry is [id, [field, value, ...]], the Redis XRANGE shape.
-            frames.push(Frame::Array(vec![
-                Frame::bulk_string(Self::stream_id_text(*stream_id)),
-                Frame::Array(field_frames),
-            ]));
+        // COUNT 0 or less selects nothing at all.
+        if count.is_some_and(|count| count <= 0) {
+            return Ok((None, Frame::NullArray));
         }
+        let Some((low, high)) = normalize_stream_range(start, end) else {
+            return Ok((None, Frame::Array(Vec::new())));
+        };
+        let Some(entry) = self.stream_entry(&arguments[1])? else {
+            return Ok((None, Frame::Array(Vec::new())));
+        };
+        let found = stream_parts(entry).0.range(low..=high);
+        let limit = count.map_or(usize::MAX, |count| count as usize);
+        let frames = take_stream_entries(found, reverse, limit)
+            .into_iter()
+            .map(|(id, fields)| stream_entry_frame(*id, fields))
+            .collect();
         Ok((None, Frame::Array(frames)))
     }
 
     fn execute_xdel(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
-        expect_min_arity("XDEL", &arguments, 3)?;
         let key = arguments[1].clone();
         let mut ids = Vec::with_capacity(arguments.len() - 2);
         for value in &arguments[2..] {
-            ids.push(Self::parse_stream_id(value)?.ok_or_else(|| {
-                Error::protocol("ERR Invalid stream ID specified as stream command argument")
-            })?);
+            ids.push(parse_stream_id(value)?);
         }
+        // The reply previews apply's count.
+        let removed = match self.stream_entry(&key)? {
+            None => 0,
+            Some(entry) => {
+                let (entries, _) = stream_parts(entry);
+                ids.iter().filter(|id| entries.contains_key(id)).count() as i64
+            }
+        };
         Ok((
             Some(Operation::StreamDelete { key, ids }),
-            Frame::Integer(0),
+            Frame::Integer(removed),
         ))
     }
 
+    /// XTRIM key MAXLEN|MINID [~|=] threshold [LIMIT count]
     fn execute_xtrim(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
-        expect_min_arity("XTRIM", &arguments, 4)?;
-        if !arguments[2].eq_ignore_ascii_case(b"MAXLEN") {
-            return Err(Error::protocol("XTRIM supports only the MAXLEN strategy"));
-        }
-        let max_len = parse_bit_offset(&arguments[3])?;
-        // Mirror apply's removal count so prepared and applied responses
-        // satisfy the transaction consistency invariant.
-        let current_len = match self.values.get(&arguments[1]) {
-            Some(entry) if !self.is_expired(entry) => match &entry.value {
-                Value::Stream { entries, .. } => entries.len() as i64,
-                _ => return Err(Error::protocol(WRONG_TYPE)),
-            },
-            _ => 0,
+        let (strategy, approximate, next) = parse_trim_strategy(&arguments, 2)?;
+        let limit = match &arguments[next..] {
+            [] => None,
+            [option, value] if option.eq_ignore_ascii_case(b"LIMIT") => {
+                Some(parse_trim_limit(value)?)
+            }
+            _ => return Err(syntax_error()),
         };
-        let removed = if max_len >= current_len as u64 {
-            0
-        } else {
-            current_len - max_len as i64
+        if limit.is_some() && !approximate {
+            return Err(Error::protocol(
+                "ERR syntax error, LIMIT cannot be used without the special ~ option",
+            ));
+        }
+        let trim = StreamTrim {
+            strategy,
+            budget: trim_budget(approximate, limit),
+        };
+        // The reply previews apply's count.
+        let removed = match self.stream_entry(&arguments[1])? {
+            None => 0,
+            Some(entry) => preview_stream_trim(stream_parts(entry).0, &trim),
         };
         Ok((
-            Some(Operation::StreamTrim {
+            Some(Operation::StreamTrimTo {
                 key: arguments[1].clone(),
-                max_len,
+                trim,
             }),
             Frame::Integer(removed),
         ))
+    }
+
+    /// XREAD [COUNT n] [BLOCK ms] STREAMS key... id...
+    ///
+    /// Never blocks: the reply is a null array when nothing is past the
+    /// given IDs, and the connection layer decides whether to wait on that.
+    fn execute_xread(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
+        let mut count = None;
+        let mut index = 1;
+        let streams_at = loop {
+            match arguments.get(index) {
+                Some(option) if option.eq_ignore_ascii_case(b"STREAMS") => break index + 1,
+                Some(option) => {
+                    let value = arguments.get(index + 1).ok_or_else(syntax_error)?;
+                    if option.eq_ignore_ascii_case(b"COUNT") {
+                        count = Some(parse_canonical_i64(value, NOT_AN_INTEGER)?);
+                    } else if option.eq_ignore_ascii_case(b"BLOCK") {
+                        let timeout = parse_canonical_i64(
+                            value,
+                            "ERR timeout is not an integer or out of range",
+                        )?;
+                        if timeout < 0 {
+                            return Err(Error::protocol("ERR timeout is negative"));
+                        }
+                    } else {
+                        return Err(syntax_error());
+                    }
+                    index += 2;
+                }
+                None => {
+                    return Err(Error::protocol(
+                        "ERR wrong number of arguments for 'xread' command",
+                    ));
+                }
+            }
+        };
+        let rest = &arguments[streams_at..];
+        if rest.is_empty() || rest.len() % 2 != 0 {
+            return Err(Error::protocol(
+                "ERR Unbalanced XREAD list of streams: for each stream key an ID or '$' must be specified.",
+            ));
+        }
+        let stream_count = rest.len() / 2;
+        // Every ID is checked before anything is read.
+        let mut cursors = Vec::with_capacity(stream_count);
+        for cursor in &rest[stream_count..] {
+            cursors.push(match cursor.as_ref() {
+                b"$" => XReadCursor::Tail,
+                b"+" => XReadCursor::Latest,
+                _ => XReadCursor::After(parse_stream_id(cursor)?),
+            });
+        }
+        // COUNT 0 or less reads everything.
+        let limit = count.and_then(|count| usize::try_from(count).ok());
+        let mut pairs = Vec::new();
+        for (key, cursor) in rest[..stream_count].iter().zip(cursors) {
+            let Some(entry) = self.stream_entry(key)? else {
+                continue;
+            };
+            let (entries, last_id) = stream_parts(entry);
+            let (start, limit, reverse) = match cursor {
+                XReadCursor::Tail => (Bound::Excluded(last_id), limit, false),
+                XReadCursor::Latest => (Bound::Unbounded, Some(1), true),
+                XReadCursor::After(id) => (Bound::Excluded(id), limit, false),
+            };
+            let found = entries.range((start, Bound::Unbounded));
+            let selected = take_stream_entries(found, reverse, limit.unwrap_or(usize::MAX));
+            if selected.is_empty() {
+                continue;
+            }
+            pairs.push((
+                Frame::bulk_string(key.clone()),
+                Frame::Array(
+                    selected
+                        .iter()
+                        .map(|(id, fields)| stream_entry_frame(**id, fields))
+                        .collect(),
+                ),
+            ));
+        }
+        let response = if pairs.is_empty() {
+            Frame::NullArray
+        } else {
+            Frame::Map(pairs)
+        };
+        Ok((None, response))
     }
 
     /// Prepare BITOP: validate the operation and sources at prepare time so a
@@ -5131,9 +5296,285 @@ fn read_sampler(key: &Bytes, logical_time: u64) -> DeterministicRng {
 /// from allocating without limit.
 const MAX_REPETITIONS: i64 = 1_000_000;
 
+const INVALID_STREAM_ID: &str = "ERR Invalid stream ID specified as stream command argument";
+const NOT_AN_INTEGER: &str = "ERR value is not an integer or out of range";
+
+/// Entries the `~` form of a trim looks at when LIMIT is absent. LIMIT 0
+/// lifts the budget entirely.
+const DEFAULT_TRIM_BUDGET: u64 = 10_000;
+
+/// The examination budget of a trim: none for an exact one, LIMIT for a
+/// `~` one when it is positive, the default otherwise.
+fn trim_budget(approximate: bool, limit: Option<u64>) -> Option<u64> {
+    if !approximate {
+        return None;
+    }
+    Some(
+        limit
+            .filter(|limit| *limit > 0)
+            .unwrap_or(DEFAULT_TRIM_BUDGET),
+    )
+}
+
+/// An integer exactly as Redis prints it: no plus sign, no leading zeros,
+/// no minus zero. `message` is the error for anything else.
+fn parse_canonical_i64(value: &Bytes, message: &'static str) -> Result<i64> {
+    let text = std::str::from_utf8(value).map_err(|_| Error::protocol(message))?;
+    text.parse::<i64>()
+        .ok()
+        .filter(|number| number.to_string() == text)
+        .ok_or_else(|| Error::protocol(message))
+}
+
+fn syntax_error() -> Error {
+    Error::protocol("ERR syntax error")
+}
+
+/// The two numbers of a stream ID, `ms-seq`. A bare `ms` is `ms-0`.
+fn parse_stream_id(value: &[u8]) -> Result<(u64, u64)> {
+    let text = std::str::from_utf8(value).map_err(|_| Error::protocol(INVALID_STREAM_ID))?;
+    match text.split_once('-') {
+        Some((ms, seq)) => Ok((stream_id_number(ms)?, stream_id_number(seq)?)),
+        None => Ok((stream_id_number(text)?, 0)),
+    }
+}
+
+/// One half of a stream ID: digits only, so `+1`, `-0` and `1.5` are not
+/// IDs.
+fn stream_id_number(text: &str) -> Result<u64> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(Error::protocol(INVALID_STREAM_ID));
+    }
+    text.parse().map_err(|_| Error::protocol(INVALID_STREAM_ID))
+}
+
+/// One end of an XRANGE range: `-` is the first possible ID and `+` the
+/// last one, a leading `(` makes the bound exclusive, and a bare `ms` is
+/// `ms-0` at the start and `ms-<max>` at the end.
+fn parse_range_bound(value: &Bytes, end: bool) -> Result<Bound<(u64, u64)>> {
+    let (exclusive, text) = match value.strip_prefix(b"(") {
+        Some(text) => (true, text),
+        None => (false, value.as_ref()),
+    };
+    let sentinel = match text {
+        b"-" => Some((0, 0)),
+        b"+" => Some((u64::MAX, u64::MAX)),
+        _ => None,
+    };
+    if let Some(id) = sentinel {
+        return Ok(if exclusive {
+            Bound::Excluded(id)
+        } else {
+            Bound::Included(id)
+        });
+    }
+    let (ms, seq) = parse_stream_id(text)?;
+    let id = (
+        ms,
+        if end && !text.contains(&b'-') {
+            u64::MAX
+        } else {
+            seq
+        },
+    );
+    Ok(if exclusive {
+        Bound::Excluded(id)
+    } else {
+        Bound::Included(id)
+    })
+}
+
+/// `MAXLEN|MINID [~|=] threshold` starting at `index`: the strategy,
+/// whether it was marked `~`, and the index just past it.
+fn parse_trim_strategy(arguments: &[Bytes], index: usize) -> Result<(TrimStrategy, bool, usize)> {
+    let max_len = arguments[index].eq_ignore_ascii_case(b"MAXLEN");
+    if !max_len && !arguments[index].eq_ignore_ascii_case(b"MINID") {
+        return Err(syntax_error());
+    }
+    let mut cursor = index + 1;
+    let mut approximate = false;
+    if let Some(marker) = arguments.get(cursor) {
+        if marker.as_ref() == b"~" {
+            approximate = true;
+            cursor += 1;
+        } else if marker.as_ref() == b"=" {
+            cursor += 1;
+        }
+    }
+    let value = arguments.get(cursor).ok_or_else(syntax_error)?;
+    let strategy = if max_len {
+        let max_len = parse_canonical_i64(value, NOT_AN_INTEGER)?;
+        if max_len < 0 {
+            return Err(Error::protocol("ERR The MAXLEN argument must be >= 0."));
+        }
+        TrimStrategy::MaxLen(max_len as u64)
+    } else {
+        TrimStrategy::MinId(parse_stream_id(value)?)
+    };
+    Ok((strategy, approximate, cursor + 1))
+}
+
+fn parse_trim_limit(value: &Bytes) -> Result<u64> {
+    let limit = parse_canonical_i64(value, NOT_AN_INTEGER)?;
+    if limit < 0 {
+        return Err(Error::protocol("ERR The LIMIT argument must be >= 0."));
+    }
+    Ok(limit as u64)
+}
+
+/// The ID an append gets. An explicit ID has to be past the top of the
+/// stream, `ms-*` takes the next free sequence of that millisecond and
+/// `*` starts from the replicated clock.
+fn resolve_stream_id(
+    id: Option<(u64, Option<u64>)>,
+    last_id: (u64, u64),
+    clock_ms: u64,
+) -> std::result::Result<(u64, u64), &'static str> {
+    const NOT_INCREASING: &str =
+        "ERR The ID specified in XADD is equal or smaller than the target stream top item";
+    let (ms, seq) = match id {
+        Some((ms, Some(seq))) => {
+            if (ms, seq) <= last_id {
+                return Err(if (ms, seq) == (0, 0) {
+                    "ERR The ID specified in XADD must be greater than 0-0"
+                } else {
+                    NOT_INCREASING
+                });
+            }
+            (ms, seq)
+        }
+        // Same rule as auto: that millisecond, or the next sequence when
+        // the stream is already in it.
+        Some((ms, None)) if ms >= last_id.0 => auto_stream_id(ms, last_id)?,
+        Some(_) => return Err(NOT_INCREASING),
+        None => auto_stream_id(clock_ms, last_id)?,
+    };
+    if (ms, seq) == (0, 0) {
+        return Err("ERR The ID specified in XADD must be greater than 0-0");
+    }
+    Ok((ms, seq))
+}
+
+/// Bytes one stream entry is charged for its fields; the same figure
+/// `entry_size` uses, so deletes and trims keep the counter exact.
+fn stream_entry_bytes(fields: &[(Bytes, Bytes)]) -> u64 {
+    16 + fields
+        .iter()
+        .map(|(field, value)| (field.len() + value.len()) as u64)
+        .sum::<u64>()
+}
+
+/// The entries and last ID of an entry already checked to be a stream.
+fn stream_parts(entry: &Entry) -> (&StreamEntries, (u64, u64)) {
+    match &entry.value {
+        Value::Stream { entries, last_id } => (entries, *last_id),
+        _ => unreachable!("caller checked the value is a stream"),
+    }
+}
+
+fn stream_parts_mut(entry: &mut Entry) -> (&mut StreamEntries, &mut (u64, u64)) {
+    match &mut entry.value {
+        Value::Stream { entries, last_id } => (entries, last_id),
+        _ => unreachable!("caller checked the value is a stream"),
+    }
+}
+
+/// One stream entry as XRANGE and XREAD return it: `[id, [field, value...]]`.
+fn stream_entry_frame(id: (u64, u64), fields: &[(Bytes, Bytes)]) -> Frame {
+    let mut field_frames = Vec::with_capacity(fields.len() * 2);
+    for (field, value) in fields {
+        field_frames.push(Frame::bulk_string(field.clone()));
+        field_frames.push(Frame::bulk_string(value.clone()));
+    }
+    Frame::Array(vec![
+        Frame::bulk_string(format!("{}-{}", id.0, id.1)),
+        Frame::Array(field_frames),
+    ])
+}
+
+/// Whether a trim's next step removes the oldest entry: the stream is over
+/// its cap or that entry is below the ID boundary, and the `~` budget is
+/// not spent yet.
+fn trim_removes_oldest(entries: &StreamEntries, trim: &StreamTrim, examined: u64) -> bool {
+    if trim.budget.is_some_and(|budget| examined >= budget) {
+        return false;
+    }
+    let Some((oldest, _)) = entries.first_key_value() else {
+        return false;
+    };
+    match &trim.strategy {
+        TrimStrategy::MaxLen(max_len) => entries.len() as u64 > *max_len,
+        TrimStrategy::MinId(min_id) => *oldest < *min_id,
+    }
+}
+
+/// How many entries a trim removes, counted instead of popped: the oldest
+/// ones until the stream fits its cap or reaches the ID boundary, and
+/// never more than the `~` budget lets apply look at.
+fn preview_stream_trim(entries: &StreamEntries, trim: &StreamTrim) -> i64 {
+    let wanted = match &trim.strategy {
+        TrimStrategy::MaxLen(max_len) => (entries.len() as u64).saturating_sub(*max_len),
+        TrimStrategy::MinId(min_id) => entries
+            .range((Bound::Unbounded, Bound::Excluded(*min_id)))
+            .count() as u64,
+    };
+    wanted.min(trim.budget.unwrap_or(u64::MAX)) as i64
+}
+
+/// The first `limit` entries of a range walk, newest first when reversed.
+fn take_stream_entries<'a>(
+    found: std::collections::btree_map::Range<'a, (u64, u64), StreamFields>,
+    reverse: bool,
+    limit: usize,
+) -> Vec<StreamEntryRef<'a>> {
+    if reverse {
+        found.rev().take(limit).collect()
+    } else {
+        found.take(limit).collect()
+    }
+}
+
+/// The inclusive window of a range, or `None` when it is empty: an
+/// exclusive bound moves in by one ID and the ends may be crossed.
+fn normalize_stream_range(
+    start: Bound<(u64, u64)>,
+    end: Bound<(u64, u64)>,
+) -> Option<((u64, u64), (u64, u64))> {
+    let low = match start {
+        Bound::Included(id) => Some(id),
+        Bound::Excluded(id) => stream_id_successor(id),
+        Bound::Unbounded => Some((0, 0)),
+    }?;
+    let high = match end {
+        Bound::Included(id) => Some(id),
+        Bound::Excluded(id) => stream_id_predecessor(id),
+        Bound::Unbounded => Some((u64::MAX, u64::MAX)),
+    }?;
+    (low <= high).then_some((low, high))
+}
+
+/// The ID right after this one, or `None` at the very last ID.
+fn stream_id_successor(id: (u64, u64)) -> Option<(u64, u64)> {
+    match id.1.checked_add(1) {
+        Some(seq) => Some((id.0, seq)),
+        None => id.0.checked_add(1).map(|ms| (ms, 0)),
+    }
+}
+
+/// The ID right before this one, or `None` at the very first ID.
+fn stream_id_predecessor(id: (u64, u64)) -> Option<(u64, u64)> {
+    match id.1.checked_sub(1) {
+        Some(seq) => Some((id.0, seq)),
+        None => id.0.checked_sub(1).map(|ms| (ms, u64::MAX)),
+    }
+}
+
 /// The next automatic stream ID: the clock millisecond (never below the
 /// last ID's) and, inside the same millisecond, the last sequence + 1.
-fn auto_stream_id(clock_ms: u64, last_id: (u64, u64)) -> Result<(u64, u64)> {
+fn auto_stream_id(
+    clock_ms: u64,
+    last_id: (u64, u64),
+) -> std::result::Result<(u64, u64), &'static str> {
     let ms = clock_ms.max(last_id.0);
     if ms != last_id.0 {
         return Ok((ms, 0));
@@ -5142,11 +5583,7 @@ fn auto_stream_id(clock_ms: u64, last_id: (u64, u64)) -> Result<(u64, u64)> {
         .1
         .checked_add(1)
         .map(|seq| (ms, seq))
-        .ok_or_else(|| {
-            Error::protocol(
-                "ERR The stream has exhausted the last possible ID for the current millisecond",
-            )
-        })
+        .ok_or("ERR The stream has exhausted the last possible ID for the current millisecond")
 }
 
 /// Largest bit offset Redis accepts: 2^32 - 1, a 512 MB bitmap.
@@ -6440,7 +6877,15 @@ mod tests {
         // XADD is a replicated write: prepare yields a StreamAdd with no
         // explicit ID (apply derives it from the staged logical clock), and
         // the reply carries the concrete auto ID.
-        assert!(matches!(add1, Some(Operation::StreamAdd { id: None, .. })));
+        assert!(matches!(
+            add1,
+            Some(Operation::StreamAppend {
+                id: None,
+                trim: None,
+                no_create: false,
+                ..
+            })
+        ));
         assert!(matches!(id1, Frame::BulkString(_)));
         let (_add2, id2) = state
             .execute_request(command(&[b"XADD", b"s", b"*", b"sensor", b"two"]))
@@ -6535,18 +6980,676 @@ mod tests {
         state
             .execute_request(command(&[b"SET", b"text", b"plain"]))
             .unwrap();
-        assert!(
-            state
-                .execute_request(command(&[b"XLEN", b"text"]))
-                .unwrap()
-                .1
-                == Frame::Integer(0)
-        );
         let wrong_type = state
             .execute_request(command(&[b"XADD", b"text", b"*", b"a", b"b"]))
             .unwrap_err()
             .to_string();
         assert!(wrong_type.contains("WRONGTYPE"));
+        let cases: &[&[&[u8]]] = &[
+            &[b"XLEN", b"text"],
+            &[b"XRANGE", b"text", b"-", b"+"],
+            &[b"XREAD", b"STREAMS", b"text", b"0"],
+            &[b"XDEL", b"text", b"1-1"],
+            &[b"XTRIM", b"text", b"MAXLEN", b"1"],
+        ];
+        for parts in cases {
+            let error = state
+                .execute_request(command(parts))
+                .expect_err("a stream command on a string must fail")
+                .to_string();
+            assert!(error.contains("WRONGTYPE"), "{parts:?}: {error}");
+        }
+    }
+
+    /// The IDs of each entry in an XRANGE-style reply.
+    fn stream_ids(frame: &Frame) -> Vec<String> {
+        let Frame::Array(entries) = frame else {
+            panic!("expected an array of entries, got {frame:?}");
+        };
+        entries
+            .iter()
+            .map(|entry| {
+                let Frame::Array(pair) = entry else {
+                    panic!("expected [id, fields], got {entry:?}");
+                };
+                let Frame::BulkString(id) = &pair[0] else {
+                    panic!("expected a bulk string ID, got {pair:?}");
+                };
+                String::from_utf8(id.to_vec()).unwrap()
+            })
+            .collect()
+    }
+
+    fn reply(state: &mut StateMachine, parts: &[&[u8]]) -> Frame {
+        state.execute_request(command(parts)).unwrap().1
+    }
+
+    fn error_text(state: &mut StateMachine, parts: &[&[u8]]) -> String {
+        state
+            .execute_request(command(parts))
+            .expect_err("command must fail")
+            .to_string()
+    }
+
+    #[test]
+    fn stream_entries_keep_duplicate_fields_and_emptied_streams_keep_their_last_id() {
+        let mut state = StateMachine::default();
+        state.advance_logical_time(1_000);
+        // Duplicate field names survive, in the order XADD gave them.
+        assert_eq!(
+            reply(
+                &mut state,
+                &[b"XADD", b"s", b"*", b"b", b"1", b"a", b"2", b"a", b"3"]
+            ),
+            Frame::bulk_string("1000-0")
+        );
+        assert_eq!(
+            reply(&mut state, &[b"XRANGE", b"s", b"-", b"+"]),
+            Frame::Array(vec![Frame::Array(vec![
+                Frame::bulk_string("1000-0"),
+                Frame::Array(vec![
+                    Frame::bulk_string("b"),
+                    Frame::bulk_string("1"),
+                    Frame::bulk_string("a"),
+                    Frame::bulk_string("2"),
+                    Frame::bulk_string("a"),
+                    Frame::bulk_string("3"),
+                ]),
+            ])])
+        );
+
+        // Draining a stream leaves an empty stream key behind, exactly like
+        // Redis: its last ID has to outlive its entries.
+        assert_eq!(
+            reply(&mut state, &[b"XDEL", b"s", b"1000-0"]),
+            Frame::Integer(1)
+        );
+        let cases: &[(&[&[u8]], Frame)] = &[
+            (&[b"TYPE", b"s"], Frame::simple_string("stream")),
+            (&[b"EXISTS", b"s"], Frame::Integer(1)),
+            (&[b"XLEN", b"s"], Frame::Integer(0)),
+            (&[b"XRANGE", b"s", b"-", b"+"], Frame::Array(Vec::new())),
+            (&[b"XREAD", b"STREAMS", b"s", b"0"], Frame::NullArray),
+        ];
+        for (parts, expected) in cases {
+            assert_eq!(reply(&mut state, parts), *expected, "{parts:?}");
+        }
+        // The next auto ID continues past the deleted one instead of
+        // handing 1000-0 out a second time, and a drained stream still
+        // refuses an ID at or below its top.
+        assert_eq!(
+            reply(&mut state, &[b"XADD", b"s", b"*", b"c", b"4"]),
+            Frame::bulk_string("1000-1")
+        );
+        assert_eq!(
+            reply(&mut state, &[b"XTRIM", b"s", b"MAXLEN", b"0"]),
+            Frame::Integer(1)
+        );
+        assert_eq!(reply(&mut state, &[b"EXISTS", b"s"]), Frame::Integer(1));
+        assert_eq!(
+            error_text(&mut state, &[b"XADD", b"s", b"1000-1", b"x", b"y"]),
+            "ERR The ID specified in XADD is equal or smaller than the target stream top item"
+        );
+
+        // XDEL and XTRIM answers count what apply will remove, so a
+        // transaction gets the same numbers.
+        assert_eq!(
+            reply(&mut state, &[b"XDEL", b"s", b"1000-1", b"9-9", b"1000-1"]),
+            Frame::Integer(0)
+        );
+        reply(&mut state, &[b"XADD", b"s", b"2000-0", b"f", b"v"]);
+        reply(&mut state, &[b"XADD", b"s", b"3000-0", b"f", b"v"]);
+        assert_eq!(
+            reply(&mut state, &[b"XTRIM", b"s", b"MINID", b"2000-1"]),
+            Frame::Integer(1)
+        );
+        assert_eq!(
+            stream_ids(&reply(&mut state, &[b"XRANGE", b"s", b"-", b"+"])),
+            ["3000-0"]
+        );
+    }
+
+    #[test]
+    fn xadd_options_match_redis() {
+        let mut state = StateMachine::default();
+        state.advance_logical_time(1_000);
+
+        // NOMKSTREAM answers nil and creates nothing...
+        assert_eq!(
+            reply(
+                &mut state,
+                &[b"XADD", b"n", b"NOMKSTREAM", b"*", b"a", b"b"]
+            ),
+            Frame::Null
+        );
+        assert_eq!(reply(&mut state, &[b"EXISTS", b"n"]), Frame::Integer(0));
+        // ...but appends to a stream that is already there.
+        reply(&mut state, &[b"XADD", b"n", b"1-0", b"a", b"b"]);
+        assert_eq!(
+            reply(
+                &mut state,
+                &[
+                    b"XADD",
+                    b"n",
+                    b"nomkstream",
+                    b"maxlen",
+                    b"=",
+                    b"2",
+                    b"*",
+                    b"c",
+                    b"d"
+                ]
+            ),
+            Frame::bulk_string("1000-0")
+        );
+        assert_eq!(reply(&mut state, &[b"XLEN", b"n"]), Frame::Integer(2));
+
+        // MAXLEN keeps the newest entries.
+        for id in ["1-0", "2-0", "3-0"] {
+            reply(
+                &mut state,
+                &[b"XADD", b"m", b"MAXLEN", b"2", id.as_bytes(), b"a", b"b"],
+            );
+        }
+        assert_eq!(
+            stream_ids(&reply(&mut state, &[b"XRANGE", b"m", b"-", b"+"])),
+            ["2-0", "3-0"]
+        );
+        // MAXLEN 0 empties the stream and keeps the key.
+        reply(
+            &mut state,
+            &[b"XADD", b"m", b"MAXLEN", b"0", b"4-0", b"a", b"b"],
+        );
+        assert_eq!(reply(&mut state, &[b"XLEN", b"m"]), Frame::Integer(0));
+        assert_eq!(reply(&mut state, &[b"EXISTS", b"m"]), Frame::Integer(1));
+        // The top of the stream is still 4-0.
+        assert_eq!(
+            error_text(&mut state, &[b"XADD", b"m", b"4-0", b"a", b"b"]),
+            "ERR The ID specified in XADD is equal or smaller than the target stream top item"
+        );
+
+        // MINID drops everything older than the ID.
+        reply(&mut state, &[b"XADD", b"m", b"10-0", b"a", b"b"]);
+        reply(
+            &mut state,
+            &[b"XADD", b"m", b"MINID", b"11-1", b"12-0", b"a", b"b"],
+        );
+        assert_eq!(
+            stream_ids(&reply(&mut state, &[b"XRANGE", b"m", b"-", b"+"])),
+            ["12-0"]
+        );
+
+        // `~` only looks at LIMIT entries from the oldest end; LIMIT 0
+        // looks at all of them.
+        for id in ["20-0", "21-0", "22-0"] {
+            reply(&mut state, &[b"XADD", b"t", id.as_bytes(), b"a", b"b"]);
+        }
+        reply(
+            &mut state,
+            &[
+                b"XADD", b"t", b"MAXLEN", b"~", b"1", b"LIMIT", b"1", b"23-0", b"a", b"b",
+            ],
+        );
+        assert_eq!(
+            stream_ids(&reply(&mut state, &[b"XRANGE", b"t", b"-", b"+"])),
+            ["21-0", "22-0", "23-0"]
+        );
+        reply(
+            &mut state,
+            &[
+                b"XADD", b"t", b"LIMIT", b"0", b"MAXLEN", b"~", b"1", b"24-0", b"a", b"b",
+            ],
+        );
+        assert_eq!(
+            stream_ids(&reply(&mut state, &[b"XRANGE", b"t", b"-", b"+"])),
+            ["24-0"]
+        );
+
+        // XTRIM takes the same two strategies.
+        for id in ["30-0", "31-0", "32-0"] {
+            reply(&mut state, &[b"XADD", b"x", id.as_bytes(), b"a", b"b"]);
+        }
+        assert_eq!(
+            reply(&mut state, &[b"XTRIM", b"x", b"MAXLEN", b"1"]),
+            Frame::Integer(2)
+        );
+        for id in ["40-0", "41-0", "42-0"] {
+            reply(&mut state, &[b"XADD", b"x", id.as_bytes(), b"a", b"b"]);
+        }
+        assert_eq!(
+            reply(&mut state, &[b"XTRIM", b"x", b"MINID", b"41-0"]),
+            Frame::Integer(2)
+        );
+        assert_eq!(
+            reply(
+                &mut state,
+                &[b"XTRIM", b"x", b"MAXLEN", b"~", b"1", b"LIMIT", b"1"]
+            ),
+            Frame::Integer(1)
+        );
+        assert_eq!(
+            stream_ids(&reply(&mut state, &[b"XRANGE", b"x", b"-", b"+"])),
+            ["42-0"]
+        );
+        assert_eq!(
+            reply(&mut state, &[b"XTRIM", b"x", b"MAXLEN", b"0"]),
+            Frame::Integer(1)
+        );
+        assert_eq!(reply(&mut state, &[b"EXISTS", b"x"]), Frame::Integer(1));
+        assert_eq!(
+            reply(&mut state, &[b"XTRIM", b"x", b"MAXLEN", b"0"]),
+            Frame::Integer(0)
+        );
+
+        // `ms-*` takes the next free sequence of that millisecond, and a
+        // bare millisecond is `ms-0`.
+        assert_eq!(
+            reply(&mut state, &[b"XADD", b"q", b"100-*", b"a", b"b"]),
+            Frame::bulk_string("100-0")
+        );
+        assert_eq!(
+            reply(&mut state, &[b"XADD", b"q", b"100-*", b"a", b"b"]),
+            Frame::bulk_string("100-1")
+        );
+        assert_eq!(
+            reply(&mut state, &[b"XADD", b"q", b"200-*", b"a", b"b"]),
+            Frame::bulk_string("200-0")
+        );
+        assert_eq!(
+            error_text(&mut state, &[b"XADD", b"q", b"50-*", b"a", b"b"]),
+            "ERR The ID specified in XADD is equal or smaller than the target stream top item"
+        );
+        assert_eq!(
+            reply(&mut state, &[b"XADD", b"q", b"300", b"a", b"b"]),
+            Frame::bulk_string("300-0")
+        );
+
+        // Rejections, each with the text Redis answers with.
+        let limit_without_tilde =
+            "ERR syntax error, LIMIT cannot be used without the special ~ option";
+        let wrong_number = "ERR wrong number of arguments for XADD";
+        let cases: &[(&[&[u8]], &str)] = &[
+            (
+                &[
+                    b"XADD", b"m", b"MAXLEN", b"1", b"LIMIT", b"2", b"*", b"a", b"b",
+                ],
+                limit_without_tilde,
+            ),
+            (
+                &[
+                    b"XADD", b"m", b"MINID", b"1-1", b"LIMIT", b"2", b"*", b"a", b"b",
+                ],
+                limit_without_tilde,
+            ),
+            (
+                &[b"XADD", b"m", b"LIMIT", b"2", b"*", b"a", b"b"],
+                limit_without_tilde,
+            ),
+            (
+                &[b"XTRIM", b"m", b"MAXLEN", b"1", b"LIMIT", b"5"],
+                limit_without_tilde,
+            ),
+            (
+                &[b"XADD", b"m", b"MAXLEN", b"-1", b"*", b"a", b"b"],
+                "ERR The MAXLEN argument must be >= 0.",
+            ),
+            (
+                &[b"XADD", b"m", b"MAXLEN", b"x", b"*", b"a", b"b"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[
+                    b"XADD", b"m", b"MAXLEN", b"~", b"1", b"LIMIT", b"x", b"*", b"a", b"b",
+                ],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[
+                    b"XADD", b"m", b"MAXLEN", b"~", b"1", b"LIMIT", b"-1", b"*", b"a", b"b",
+                ],
+                "ERR The LIMIT argument must be >= 0.",
+            ),
+            (
+                &[b"XADD", b"m", b"MINID", b"x", b"*", b"a", b"b"],
+                "ERR Invalid stream ID specified as stream command argument",
+            ),
+            (
+                &[b"XTRIM", b"m", b"MINID", b"x"],
+                "ERR Invalid stream ID specified as stream command argument",
+            ),
+            (
+                &[b"XDEL", b"m", b"*"],
+                "ERR Invalid stream ID specified as stream command argument",
+            ),
+            (
+                &[
+                    b"XADD", b"m", b"MAXLEN", b"1", b"MINID", b"1-1", b"*", b"a", b"b",
+                ],
+                "ERR syntax error, MAXLEN and MINID cannot be specified at the same time",
+            ),
+            (&[b"XADD", b"m", b"MAXLEN", b"1", b"*"], wrong_number),
+            (&[b"XADD", b"m", b"MAXLEN", b"1", b"*", b"a"], wrong_number),
+            (
+                &[b"XADD", b"m", b"*", b"a", b"b", b"NOMKSTREAM"],
+                wrong_number,
+            ),
+            (
+                &[b"XADD", b"m", b"MAXLEN", b"1"],
+                "ERR wrong number of arguments for 'xadd' command",
+            ),
+            (
+                &[b"XADD", b"m", b"0-0", b"a", b"b"],
+                "ERR The ID specified in XADD must be greater than 0-0",
+            ),
+            (
+                &[b"XADD", b"m", b"+1-0", b"a", b"b"],
+                "ERR Invalid stream ID specified as stream command argument",
+            ),
+            (
+                &[b"XADD", b"m", b"5-", b"a", b"b"],
+                "ERR Invalid stream ID specified as stream command argument",
+            ),
+            (
+                &[b"XADD", b"m", b"-", b"a", b"b"],
+                "ERR Invalid stream ID specified as stream command argument",
+            ),
+            (
+                &[b"XADD", b"m", b"1.5-0", b"a", b"b"],
+                "ERR Invalid stream ID specified as stream command argument",
+            ),
+            (
+                &[b"XADD", b"m", b"18446744073709551616-0", b"a", b"b"],
+                "ERR Invalid stream ID specified as stream command argument",
+            ),
+            (&[b"XTRIM", b"m", b"FOO", b"1"], "ERR syntax error"),
+            (&[b"XTRIM", b"m", b"MAXLEN", b"1", b"2"], "ERR syntax error"),
+        ];
+        for (parts, expected) in cases {
+            assert_eq!(error_text(&mut state, parts), *expected, "{parts:?}");
+        }
+        // None of the rejected commands touched a stream.
+        assert_eq!(reply(&mut state, &[b"XLEN", b"m"]), Frame::Integer(1));
+        assert_eq!(reply(&mut state, &[b"XLEN", b"q"]), Frame::Integer(4));
+    }
+
+    #[test]
+    fn stream_ranges_take_exclusive_bounds_counts_and_reverse_order() {
+        let mut state = StateMachine::default();
+        for (id, value) in [("1-0", "a"), ("5-10", "b"), ("5-11", "c"), ("10-0", "d")] {
+            reply(
+                &mut state,
+                &[b"XADD", b"r", id.as_bytes(), value.as_bytes(), b"v"],
+            );
+        }
+        reply(&mut state, &[b"SET", b"str", b"v"]);
+        let cases: &[(&[&[u8]], Vec<&str>)] = &[
+            (
+                &[b"XRANGE", b"r", b"-", b"+"],
+                vec!["1-0", "5-10", "5-11", "10-0"],
+            ),
+            (
+                &[b"XRANGE", b"r", b"(1-0", b"+"],
+                vec!["5-10", "5-11", "10-0"],
+            ),
+            (&[b"XRANGE", b"r", b"-", b"(5-10"], vec!["1-0"]),
+            (&[b"XRANGE", b"r", b"5", b"+"], vec!["5-10", "5-11", "10-0"]),
+            (&[b"XRANGE", b"r", b"-", b"5"], vec!["1-0", "5-10", "5-11"]),
+            (&[b"XRANGE", b"r", b"5", b"5"], vec!["5-10", "5-11"]),
+            (&[b"XRANGE", b"r", b"+", b"-"], vec![]),
+            (
+                &[b"XRANGE", b"r", b"-", b"+", b"COUNT", b"2"],
+                vec!["1-0", "5-10"],
+            ),
+            (
+                &[b"XREVRANGE", b"r", b"+", b"-"],
+                vec!["10-0", "5-11", "5-10", "1-0"],
+            ),
+            (
+                &[b"XREVRANGE", b"r", b"5", b"-"],
+                vec!["5-11", "5-10", "1-0"],
+            ),
+            (
+                &[b"XREVRANGE", b"r", b"+", b"-", b"COUNT", b"2"],
+                vec!["10-0", "5-11"],
+            ),
+            (&[b"XREVRANGE", b"r", b"-", b"+"], vec![]),
+            (&[b"XRANGE", b"missing", b"-", b"+"], vec![]),
+        ];
+        for (parts, expected) in cases {
+            assert_eq!(
+                stream_ids(&reply(&mut state, parts)),
+                expected.as_slice(),
+                "{parts:?}"
+            );
+        }
+        let cases: &[&[&[u8]]] = &[
+            &[b"XRANGE", b"r", b"-", b"+", b"COUNT", b"0"],
+            &[b"XRANGE", b"r", b"-", b"+", b"COUNT", b"-1"],
+        ];
+        for parts in cases {
+            assert_eq!(reply(&mut state, parts), Frame::NullArray, "{parts:?}");
+        }
+        let cases: &[(&[&[u8]], &str)] = &[
+            (
+                &[b"XRANGE", b"r", b"-", b"+", b"COUNT", b"x"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[b"XRANGE", b"r", b"-", b"+", b"COUNT", b"2", b"extra"],
+                "ERR syntax error",
+            ),
+            (
+                &[b"XRANGE", b"r", b"-", b"+", b"LIMIT", b"2"],
+                "ERR syntax error",
+            ),
+            (
+                &[b"XRANGE", b"r", b"bad", b"+"],
+                "ERR Invalid stream ID specified as stream command argument",
+            ),
+            (
+                &[b"XRANGE", b"r", b"18446744073709551616-0", b"+"],
+                "ERR Invalid stream ID specified as stream command argument",
+            ),
+            (
+                &[b"XRANGE", b"str", b"-", b"+"],
+                "WRONGTYPE Operation against a key holding the wrong kind of value",
+            ),
+            (
+                &[b"XLEN", b"str"],
+                "WRONGTYPE Operation against a key holding the wrong kind of value",
+            ),
+            (
+                &[b"XRANGE", b"r", b"-"],
+                "ERR wrong number of arguments for 'xrange' command",
+            ),
+            (
+                &[b"XREVRANGE", b"r"],
+                "ERR wrong number of arguments for 'xrevrange' command",
+            ),
+            (
+                &[b"XLEN"],
+                "ERR wrong number of arguments for 'xlen' command",
+            ),
+        ];
+        for (parts, expected) in cases {
+            assert_eq!(error_text(&mut state, parts), *expected, "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn xread_returns_what_is_past_each_cursor() {
+        let mut state = StateMachine::default();
+        for (id, value) in [("1-0", "a"), ("5-10", "b")] {
+            reply(
+                &mut state,
+                &[b"XADD", b"r", id.as_bytes(), b"f", value.as_bytes()],
+            );
+        }
+        reply(&mut state, &[b"XADD", b"s", b"2-0", b"f", b"c"]);
+        reply(&mut state, &[b"SET", b"str", b"v"]);
+        fn entry(id: &'static str, value: &'static str) -> Frame {
+            Frame::Array(vec![
+                Frame::bulk_string(id),
+                Frame::Array(vec![Frame::bulk_string("f"), Frame::bulk_string(value)]),
+            ])
+        }
+        fn streams(streams: Vec<(&'static str, Vec<Frame>)>) -> Frame {
+            Frame::Map(
+                streams
+                    .into_iter()
+                    .map(|(key, entries)| (Frame::bulk_string(key), Frame::Array(entries)))
+                    .collect(),
+            )
+        }
+        fn both(streams_in_r: Vec<Frame>, streams_in_s: Vec<Frame>) -> Frame {
+            streams(vec![("r", streams_in_r), ("s", streams_in_s)])
+        }
+        let cases: &[(&[&[u8]], Frame)] = &[
+            (
+                &[b"XREAD", b"STREAMS", b"r", b"0"],
+                streams(vec![("r", vec![entry("1-0", "a"), entry("5-10", "b")])]),
+            ),
+            (
+                &[b"XREAD", b"STREAMS", b"r", b"s", b"0", b"0"],
+                both(
+                    vec![entry("1-0", "a"), entry("5-10", "b")],
+                    vec![entry("2-0", "c")],
+                ),
+            ),
+            (
+                &[b"XREAD", b"COUNT", b"1", b"STREAMS", b"r", b"s", b"0", b"0"],
+                both(vec![entry("1-0", "a")], vec![entry("2-0", "c")]),
+            ),
+            (
+                &[b"XREAD", b"STREAMS", b"r", b"s", b"$", b"0"],
+                streams(vec![("s", vec![entry("2-0", "c")])]),
+            ),
+            (
+                &[b"XREAD", b"STREAMS", b"r", b"1-0"],
+                streams(vec![("r", vec![entry("5-10", "b")])]),
+            ),
+            (
+                &[b"XREAD", b"STREAMS", b"r", b"1"],
+                streams(vec![("r", vec![entry("5-10", "b")])]),
+            ),
+            (
+                &[b"XREAD", b"STREAMS", b"r", b"+"],
+                streams(vec![("r", vec![entry("5-10", "b")])]),
+            ),
+        ];
+        for (parts, expected) in cases {
+            assert_eq!(reply(&mut state, parts), *expected, "{parts:?}");
+        }
+        let cases: &[&[&[u8]]] = &[
+            &[b"XREAD", b"STREAMS", b"r", b"$"],
+            &[b"XREAD", b"STREAMS", b"r", b"s", b"$", b"$"],
+            &[b"XREAD", b"STREAMS", b"missing", b"0"],
+            &[b"XREAD", b"BLOCK", b"10", b"STREAMS", b"r", b"5-10"],
+        ];
+        for parts in cases {
+            assert_eq!(reply(&mut state, parts), Frame::NullArray, "{parts:?}");
+        }
+        let cases: &[(&[&[u8]], &str)] = &[
+            (
+                &[b"XREAD", b"STREAMS", b"str", b"0"],
+                "WRONGTYPE Operation against a key holding the wrong kind of value",
+            ),
+            (
+                &[b"XREAD", b"STREAMS", b"missing", b"str", b"0", b"0"],
+                "WRONGTYPE Operation against a key holding the wrong kind of value",
+            ),
+            (
+                &[b"XREAD", b"COUNT", b"1", b"STREAMS", b"r", b"0", b"s"],
+                "ERR Unbalanced XREAD list of streams: for each stream key an ID or '$' must be specified.",
+            ),
+            (
+                &[b"XREAD", b"STREAMS", b"r"],
+                "ERR wrong number of arguments for 'xread' command",
+            ),
+            (
+                &[b"XREAD", b"FOO", b"1", b"STREAMS", b"r", b"0"],
+                "ERR syntax error",
+            ),
+            (
+                &[b"XREAD", b"STREAMS", b"r", b"*"],
+                "ERR Invalid stream ID specified as stream command argument",
+            ),
+            (
+                &[b"XREAD", b"STREAMS", b"r", b"(1-0"],
+                "ERR Invalid stream ID specified as stream command argument",
+            ),
+            (
+                &[b"XREAD", b"BLOCK", b"x", b"STREAMS", b"r", b"0"],
+                "ERR timeout is not an integer or out of range",
+            ),
+            (
+                &[b"XREAD", b"BLOCK", b"-1", b"STREAMS", b"r", b"0"],
+                "ERR timeout is negative",
+            ),
+            (
+                &[b"XREAD", b"COUNT", b"x", b"STREAMS", b"r", b"0"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[b"XREAD", b"COUNT", b"1"],
+                "ERR wrong number of arguments for 'xread' command",
+            ),
+        ];
+        for (parts, expected) in cases {
+            assert_eq!(error_text(&mut state, parts), *expected, "{parts:?}");
+        }
+
+        // The connection layer waits on exactly the streams and timeout a
+        // blocking XREAD names.
+        assert_eq!(
+            StateMachine::xread_block(&command(&[
+                b"XREAD", b"BLOCK", b"250", b"STREAMS", b"r", b"s", b"$", b"$"
+            ])),
+            Some((
+                250,
+                vec![Bytes::from_static(b"r"), Bytes::from_static(b"s")]
+            ))
+        );
+        assert_eq!(
+            StateMachine::xread_block(&command(&[b"XREAD", b"STREAMS", b"r", b"0"])),
+            None
+        );
+    }
+
+    #[test]
+    fn transactions_run_stream_commands_at_commit_time() {
+        let mut state = StateMachine::default();
+        let requests = vec![
+            command(&[b"XADD", b"t", b"1-0", b"a", b"1"]),
+            command(&[b"XLEN", b"t"]),
+            command(&[b"XREAD", b"STREAMS", b"t", b"0"]),
+            command(&[b"XDEL", b"t", b"1-0"]),
+            command(&[b"XLEN", b"t"]),
+            command(&[b"XDEL", b"t", b"1-0"]),
+            command(&[b"XADD", b"t", b"1-0", b"a", b"1"]),
+        ];
+        let (operation, _) = state.prepare_transaction(&requests, 1_000).unwrap();
+        assert_eq!(
+            state.apply(operation),
+            ApplyResult::Response(Frame::Array(vec![
+                Frame::bulk_string("1-0"),
+                Frame::Integer(1),
+                Frame::Map(vec![(
+                    Frame::bulk_string("t"),
+                    Frame::Array(vec![Frame::Array(vec![
+                        Frame::bulk_string("1-0"),
+                        Frame::Array(vec![Frame::bulk_string("a"), Frame::bulk_string("1"),]),
+                    ])]),
+                )]),
+                Frame::Integer(1),
+                Frame::Integer(0),
+                Frame::Integer(0),
+                Frame::error(
+                    "ERR The ID specified in XADD is equal or smaller than the target stream top item"
+                ),
+            ]))
+        );
+        assert_eq!(reply(&mut state, &[b"EXISTS", b"t"]), Frame::Integer(1));
     }
 
     #[test]
