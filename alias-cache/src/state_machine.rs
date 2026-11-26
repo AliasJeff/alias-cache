@@ -54,14 +54,17 @@ fn command_spec(command: &[u8]) -> Option<&'static (&'static [u8], usize, usize,
 
 /// Whether a write is safe to combine into a bounded batch RPC.
 ///
-/// SET GET and list pops may return values that are much larger than their
-/// request. They stay on the single-request path so one batch cannot exceed
+/// SET GET, GETSET and list pops may return values that are much larger
+/// than their request. They stay on the single-request path so one batch cannot exceed
 /// the bounded Raft response frame because of stored data.
 pub fn is_batchable_write(command: &[u8], _request: &Request) -> bool {
     if !is_replicated_write(command) {
         return false;
     }
-    if command.eq_ignore_ascii_case(b"LPOP") || command.eq_ignore_ascii_case(b"RPOP") {
+    if [b"LPOP".as_slice(), b"RPOP", b"GETSET"]
+        .iter()
+        .any(|name| command.eq_ignore_ascii_case(name))
+    {
         return false;
     }
     if command.eq_ignore_ascii_case(b"SET") && request_has_set_get_option(_request) {
@@ -79,7 +82,7 @@ fn request_has_set_get_option(request: &Request) -> bool {
 }
 
 pub fn batch_request_has_unique_keys(command: &[u8], request: &Request) -> bool {
-    if !command.eq_ignore_ascii_case(b"DEL") {
+    if !command.eq_ignore_ascii_case(b"DEL") && !command.eq_ignore_ascii_case(b"UNLINK") {
         return true;
     }
     let Request::Command(arguments) = request;
@@ -112,7 +115,11 @@ const COMMANDS: &[(&[u8], usize, usize, bool)] = &[
     (b"GET", 2, 2, false),
     (b"SET", 3, ANY_ARGS, true),
     (b"DEL", 2, ANY_ARGS, true),
+    (b"UNLINK", 2, ANY_ARGS, true),
     (b"EXISTS", 2, ANY_ARGS, false),
+    (b"KEYS", 2, 2, false),
+    (b"RENAME", 3, 3, true),
+    (b"RENAMENX", 3, 3, true),
     (b"MGET", 2, ANY_ARGS, false),
     (b"MSET", 3, ANY_ARGS, true),
     (b"INCRBY", 3, 3, true),
@@ -122,6 +129,8 @@ const COMMANDS: &[(&[u8], usize, usize, bool)] = &[
     (b"SETEX", 4, 4, true),
     (b"SETNX", 3, 3, true),
     (b"APPEND", 3, 3, true),
+    (b"GETSET", 3, 3, true),
+    (b"PSETEX", 4, 4, true),
     (b"STRLEN", 2, 2, false),
     (b"SETBIT", 4, 4, true),
     (b"GETBIT", 3, 3, false),
@@ -189,6 +198,8 @@ const COMMANDS: &[(&[u8], usize, usize, bool)] = &[
     (b"ZREVRANK", 3, 3, false),
     (b"TYPE", 2, 2, false),
     (b"DBSIZE", 1, 1, false),
+    (b"FLUSHALL", 1, ANY_ARGS, true),
+    (b"FLUSHDB", 1, ANY_ARGS, true),
     (b"SCAN", 2, ANY_ARGS, false),
     (b"HSCAN", 3, ANY_ARGS, false),
     (b"SSCAN", 3, ANY_ARGS, false),
@@ -457,6 +468,24 @@ pub enum Operation {
         iterator: i64,
         data: Bytes,
     },
+    /// SETNX: its reply is 1 or 0, which SET NX cannot say.
+    SetIfMissing {
+        key: Bytes,
+        value: Bytes,
+    },
+    /// GETSET: the old value is the reply.
+    GetSet {
+        key: Bytes,
+        value: Bytes,
+    },
+    /// RENAME, and RENAMENX when `only_if_missing`.
+    Rename {
+        key: Bytes,
+        to: Bytes,
+        only_if_missing: bool,
+    },
+    /// FLUSHALL and FLUSHDB: there is one keyspace here, so both drop it.
+    Flush,
 }
 
 /// The filter to create when a bloom key is missing.
@@ -527,7 +556,11 @@ impl Operation {
             | Self::StreamTrim { .. }
             | Self::StreamAppend { .. }
             | Self::StreamTrimTo { .. }
-            | Self::Delete { .. } => 0,
+            | Self::Delete { .. }
+            | Self::SetIfMissing { .. }
+            | Self::GetSet { .. }
+            | Self::Rename { .. }
+            | Self::Flush => 0,
             Self::AdvanceTime { write_time } => *write_time,
             Self::Transaction { write_time, .. } => *write_time,
             Self::Request { .. } => 0,
@@ -577,6 +610,10 @@ impl Operation {
             | Self::ExpireSweep { .. }
             | Self::SetPop { .. }
             | Self::Transaction { .. }
+            | Self::SetIfMissing { .. }
+            | Self::GetSet { .. }
+            | Self::Rename { .. }
+            | Self::Flush
             | Self::Request { .. } => &[],
         }
     }
@@ -648,61 +685,6 @@ pub struct StateMachine {
     /// layer after each apply to wake blocked XREADs.
     #[serde(skip, default)]
     stream_appends: Vec<Bytes>,
-}
-
-/// New bytes a write operation would charge against max_memory.
-///
-/// In-place mutations (counters, TTL changes, shrinks) charge nothing.
-fn incoming_bytes(operation: &Operation) -> u64 {
-    match operation {
-        Operation::Client { operation, .. } => incoming_bytes(operation),
-        Operation::ClientBatch { .. }
-        | Operation::ExpireSweep { .. }
-        | Operation::SetPop { .. } => 0,
-        Operation::Request { request } => request_memory_bytes(request),
-        Operation::Transaction { operations, .. } => operations.iter().map(incoming_bytes).sum(),
-        Operation::Set { key, value } | Operation::SetWithExpiration { key, value, .. } => {
-            (key.len() + value.len()) as u64
-        }
-        Operation::MultiSet { pairs } => pairs
-            .iter()
-            .map(|(key, value)| (key.len() + value.len()) as u64)
-            .sum(),
-        Operation::HashSet { key, fields, .. } => {
-            (key.len() as u64)
-                + fields
-                    .iter()
-                    .map(|(field, value)| (field.len() + value.len()) as u64)
-                    .sum::<u64>()
-        }
-        Operation::HashSetNx { key, field, value } => {
-            (key.len() + field.len() + value.len()) as u64
-        }
-        Operation::HashIncrement { key, field, .. } => (key.len() + field.len()) as u64,
-        Operation::ListPush { key, elements, .. } => {
-            (key.len() as u64) + elements.iter().map(|b| b.len() as u64).sum::<u64>()
-        }
-        Operation::SetAdd { key, members }
-        | Operation::SetRemove { key, members }
-        | Operation::SortedSetRemove { key, members }
-        | Operation::HashDelete {
-            key,
-            fields: members,
-        } => (key.len() as u64) + members.iter().map(|b| b.len() as u64).sum::<u64>(),
-        Operation::SortedSetAdd { key, entries } => {
-            (key.len() as u64)
-                + entries
-                    .iter()
-                    .map(|(member, _)| member.len() as u64 + 8)
-                    .sum::<u64>()
-        }
-        Operation::SortedSetIncrement { key, member, .. } => (key.len() + member.len()) as u64,
-        Operation::Append { key, suffix } => (key.len() + suffix.len()) as u64,
-        Operation::StreamAppend { key, fields, .. } => {
-            stream_entry_bytes(fields) + key.len() as u64
-        }
-        _ => 0,
-    }
 }
 
 fn request_memory_bytes(request: &Request) -> u64 {
@@ -1411,6 +1393,17 @@ enum BitUnit {
 }
 
 /// Approximate payload size of one live entry, excluding tree overhead.
+/// How many digits a counter gains from one step: none when the step
+/// overflows, since then nothing is written.
+fn digit_growth(current: i64, increment: i64) -> u64 {
+    current.checked_add(increment).map_or(0, |total| {
+        total
+            .to_string()
+            .len()
+            .saturating_sub(current.to_string().len()) as u64
+    })
+}
+
 fn entry_size(key: &Bytes, entry: &Entry) -> u64 {
     let value_size = match &entry.value {
         Value::String(bytes) => bytes.len() as u64,
@@ -1654,6 +1647,210 @@ impl StateMachine {
         }
     }
 
+    /// A key's size as the memory counter sees it; 0 when it is missing.
+    fn live_size(&self, key: &Bytes) -> u64 {
+        self.live_entry(key)
+            .map_or(0, |entry| entry_size(key, entry))
+    }
+
+    /// Growth of a write that brings `incoming` bytes of elements to a key:
+    /// nothing for the key when it already holds that type, the key itself
+    /// when it is new, and whatever a value of another type frees when it
+    /// is replaced.
+    fn collection_growth(
+        &self,
+        key: &Bytes,
+        incoming: u64,
+        same_type: impl Fn(&Value) -> bool,
+    ) -> u64 {
+        match self.live_entry(key) {
+            Some(entry) if same_type(&entry.value) => incoming,
+            Some(entry) => (key.len() as u64 + incoming).saturating_sub(entry_size(key, entry)),
+            None => key.len() as u64 + incoming,
+        }
+    }
+
+    /// Bytes a write would add to the store: what it brings in on top of
+    /// what it replaces or frees. The memory gate looks at this, so a write
+    /// that rewrites in place, shrinks a value, or only removes passes at
+    /// the limit. An upper bound, never an underestimate.
+    fn memory_growth(&self, operation: &Operation) -> u64 {
+        let is_string = |value: &Value| matches!(value, Value::String(_));
+        match operation {
+            Operation::Client { operation, .. } => self.memory_growth(operation),
+            Operation::Transaction { operations, .. } => operations
+                .iter()
+                .map(|operation| self.memory_growth(operation))
+                .sum(),
+            Operation::Set { key, value }
+            | Operation::SetWithExpiration { key, value, .. }
+            | Operation::GetSet { key, value } => {
+                ((key.len() + value.len()) as u64).saturating_sub(self.live_size(key))
+            }
+            Operation::SetIfMissing { key, value } => match self.live_entry(key) {
+                Some(_) => 0,
+                None => (key.len() + value.len()) as u64,
+            },
+            Operation::MultiSet { pairs } => {
+                // The last value for a key is the one that lands.
+                let latest: BTreeMap<&Bytes, &Bytes> =
+                    pairs.iter().map(|(key, value)| (key, value)).collect();
+                latest
+                    .iter()
+                    .map(|(key, value)| {
+                        ((key.len() + value.len()) as u64).saturating_sub(self.live_size(key))
+                    })
+                    .sum()
+            }
+            Operation::Append { key, suffix } => {
+                self.collection_growth(key, suffix.len() as u64, is_string)
+            }
+            // A counter grows by the digits the sum has over the ones it has.
+            Operation::Increment { key, increment } => {
+                let fresh = u64::from(self.live_entry(key).is_none());
+                key.len() as u64 * fresh
+                    + digit_growth(self.counter_value(key).unwrap_or(0), *increment)
+            }
+            Operation::HashSet { key, fields, .. } => {
+                let hash = self.hash_for_key(key).ok().flatten();
+                let mut delta = 0_i64;
+                let mut seen: HashMap<&Bytes, usize> = HashMap::with_capacity(fields.len());
+                for (field, value) in fields {
+                    let old = seen
+                        .get(field)
+                        .copied()
+                        .or_else(|| hash.and_then(|hash| hash.get(field)).map(|old| old.len()));
+                    delta += value.len() as i64 - old.unwrap_or(0) as i64;
+                    seen.insert(field, value.len());
+                }
+                self.collection_growth(key, delta.max(0) as u64, |value| {
+                    matches!(value, Value::Hash(_))
+                })
+            }
+            Operation::HashSetNx { key, field, value } => {
+                let taken = self
+                    .hash_for_key(key)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|hash| hash.contains_field(field));
+                if taken {
+                    0
+                } else {
+                    self.collection_growth(key, (field.len() + value.len()) as u64, |value| {
+                        matches!(value, Value::Hash(_))
+                    })
+                }
+            }
+            Operation::HashIncrement {
+                key,
+                field,
+                increment,
+            } => {
+                let current = self
+                    .hash_for_key(key)
+                    .ok()
+                    .flatten()
+                    .and_then(|hash| hash.get(field));
+                let field_bytes = current.map_or(field.len() as u64, |_| 0);
+                let digits = digit_growth(
+                    current
+                        .and_then(|old| parse_canonical_i64(old, "").ok())
+                        .unwrap_or(0),
+                    *increment,
+                );
+                self.collection_growth(key, field_bytes + digits, |value| {
+                    matches!(value, Value::Hash(_))
+                })
+            }
+            Operation::ListPush { key, elements, .. } => self.collection_growth(
+                key,
+                elements.iter().map(|element| element.len() as u64).sum(),
+                |value| matches!(value, Value::List(_)),
+            ),
+            Operation::ListSet { key, value, .. } => self
+                .list_for_key(key)
+                .ok()
+                .flatten()
+                .map_or(0, |_| value.len() as u64),
+            Operation::SetAdd { key, members } => {
+                let set = self.set_for_key(key).ok().flatten();
+                let incoming = members
+                    .iter()
+                    .filter(|member| set.is_none_or(|set| !set.contains(member)))
+                    .map(|member| member.len() as u64)
+                    .sum();
+                self.collection_growth(key, incoming, |value| matches!(value, Value::Set(_)))
+            }
+            Operation::SortedSetAdd { key, entries } => {
+                let sorted_set = self.sorted_set_for_key(key).ok().flatten();
+                let incoming = entries
+                    .iter()
+                    .filter(|(member, _)| sorted_set.is_none_or(|set| set.score(member).is_none()))
+                    .map(|(member, _)| member.len() as u64 + 8)
+                    .sum();
+                self.collection_growth(key, incoming, |value| matches!(value, Value::SortedSet(_)))
+            }
+            Operation::SortedSetIncrement { key, member, .. } => {
+                let known = self
+                    .sorted_set_for_key(key)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|sorted_set| sorted_set.score(member).is_some());
+                self.collection_growth(
+                    key,
+                    if known { 0 } else { member.len() as u64 + 8 },
+                    |value| matches!(value, Value::SortedSet(_)),
+                )
+            }
+            Operation::StreamAppend {
+                key,
+                fields,
+                no_create,
+                ..
+            } => match self.live_entry(key) {
+                None if *no_create => 0,
+                _ => self.collection_growth(key, stream_entry_bytes(fields), |value| {
+                    matches!(value, Value::Stream { .. })
+                }),
+            },
+            Operation::Rename { key, to, .. } => match self.live_entry(to) {
+                // The old value under the new name goes; count the key only.
+                Some(_) => 0,
+                None => (to.len() as u64).saturating_sub(key.len() as u64),
+            },
+            Operation::BitmapOp { dest, sources, .. } => {
+                // The result is as long as the longest source.
+                let widest = sources
+                    .iter()
+                    .filter_map(|key| self.string_bytes(key).ok().flatten())
+                    .map(|bytes| bytes.len() as u64)
+                    .max()
+                    .unwrap_or(0);
+                self.collection_growth(dest, widest, is_string)
+            }
+            Operation::BloomAddMany { key, create, .. } => match create {
+                // The first layer is paid in full; the ones that open later
+                // are gated as they open.
+                Some(spec) if self.live_entry(key).is_none() => {
+                    let rate = f64::from_bits(spec.error_rate);
+                    key.len() as u64
+                        + BloomLayer::shape_bytes(
+                            spec.capacity,
+                            if spec.non_scaling || spec.expansion == 0 {
+                                rate
+                            } else {
+                                rate * BLOOM_TIGHTENING
+                            },
+                        )
+                }
+                _ => 0,
+            },
+            // Everything else frees, rewrites in place, or is gated where
+            // its size becomes known.
+            _ => 0,
+        }
+    }
+
     /// Whether `more` bytes would push the store past max_memory.
     fn exceeds_memory(&self, more: u64) -> bool {
         self.max_memory
@@ -1861,7 +2058,11 @@ impl StateMachine {
             | Operation::StreamTrim { .. }
             | Operation::StreamAppend { .. }
             | Operation::StreamTrimTo { .. }
-            | Operation::Delete { .. } => None,
+            | Operation::Delete { .. }
+            | Operation::SetIfMissing { .. }
+            | Operation::GetSet { .. }
+            | Operation::Rename { .. }
+            | Operation::Flush => None,
             Operation::AdvanceTime { write_time } => Some(*write_time),
             Operation::Transaction { write_time, .. } => Some(*write_time),
             Operation::Request { .. } => None,
@@ -1948,7 +2149,14 @@ impl StateMachine {
                 {
                     return ApplyResult::Response(Frame::Null);
                 }
-                let previous = existing.map(|entry| value_to_frame(Some(&entry.value)));
+                let previous = match existing.map(|entry| &entry.value) {
+                    Some(Value::String(old)) => Some(Frame::BulkString(old.clone())),
+                    Some(_) if return_previous => {
+                        return ApplyResult::Response(wrong_type_frame());
+                    }
+                    Some(_) => None,
+                    None => None,
+                };
                 let expire_at = if keep_ttl {
                     existing.and_then(|entry| entry.expire_at)
                 } else {
@@ -2146,9 +2354,7 @@ impl StateMachine {
                 match existing {
                     None => {
                         let mut hash = Box::new(ArrayHash::new());
-                        let Some(total) = 0_i64.checked_add(increment) else {
-                            return ApplyResult::Response(Frame::error(NOT_INTEGER));
-                        };
+                        let total = increment;
                         hash.insert(field, Bytes::from(total.to_string()));
                         self.insert_entry(
                             key,
@@ -2171,24 +2377,18 @@ impl StateMachine {
                             };
                             match hash.get(&field) {
                                 None => 0,
-                                Some(bytes) => {
-                                    match std::str::from_utf8(bytes)
-                                        .map_err(|_| NOT_INTEGER)
-                                        .and_then(|text| {
-                                            text.parse::<i64>().map_err(|_| NOT_INTEGER)
-                                        }) {
-                                        Ok(value) => value,
-                                        Err(error) => {
-                                            return ApplyResult::Response(
-                                                crate::protocol::error_frame(error),
-                                            );
-                                        }
+                                Some(bytes) => match parse_canonical_i64(bytes, NOT_INTEGER) {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        return ApplyResult::Response(
+                                            crate::protocol::error_frame(error),
+                                        );
                                     }
-                                }
+                                },
                             }
                         };
                         let Some(total) = current.checked_add(increment) else {
-                            return ApplyResult::Response(Frame::error(NOT_INTEGER));
+                            return ApplyResult::Response(Frame::error(OVERFLOW));
                         };
                         let new_value = Bytes::from(total.to_string());
                         let new_len = new_value.len() as i64;
@@ -2772,29 +2972,16 @@ impl StateMachine {
             }
             Operation::Append { key, suffix } => self.apply_append(key, suffix),
             Operation::Increment { key, increment } => {
-                const NOT_INTEGER: &str = "ERR value is not an integer or out of range";
-                let existing = self
-                    .values
-                    .get(&key)
-                    .filter(|entry| !self.is_expired(entry))
-                    .cloned();
-                let expire_at = existing.as_ref().and_then(|entry| entry.expire_at);
-                let current = match existing.map(|entry| entry.value) {
-                    None => 0,
-                    Some(Value::String(bytes)) => match std::str::from_utf8(&bytes)
-                        .map_err(|_| NOT_INTEGER)
-                        .and_then(|text| text.parse::<i64>().map_err(|_| NOT_INTEGER))
-                    {
-                        Ok(value) => value,
-                        Err(error) => {
-                            return ApplyResult::Response(crate::protocol::error_frame(error));
-                        }
-                    },
-                    Some(_) => return ApplyResult::Response(wrong_type_frame()),
+                let current = match self.counter_value(&key) {
+                    Ok(current) => current,
+                    Err(error) => {
+                        return ApplyResult::Response(crate::protocol::error_frame(error));
+                    }
                 };
                 let Some(total) = current.checked_add(increment) else {
-                    return ApplyResult::Response(Frame::error(NOT_INTEGER));
+                    return ApplyResult::Response(Frame::error(OVERFLOW));
                 };
+                let expire_at = self.live_entry(&key).and_then(|entry| entry.expire_at);
                 self.insert_entry(
                     key,
                     Entry {
@@ -3071,6 +3258,73 @@ impl StateMachine {
                 }
                 ApplyResult::Response(Frame::Integer(removed as i64))
             }
+            Operation::SetIfMissing { key, value } => {
+                if self.live_entry(&key).is_some() {
+                    return ApplyResult::Response(Frame::Integer(0));
+                }
+                self.insert_entry(
+                    key,
+                    Entry {
+                        value: Value::String(value),
+                        expire_at: None,
+                        version: 0,
+                    },
+                );
+                ApplyResult::Response(Frame::Integer(1))
+            }
+            Operation::GetSet { key, value } => {
+                let previous = match self.live_entry(&key).map(|entry| &entry.value) {
+                    Some(Value::String(old)) => Frame::BulkString(old.clone()),
+                    Some(_) => return ApplyResult::Response(wrong_type_frame()),
+                    None => Frame::Null,
+                };
+                self.insert_entry(
+                    key,
+                    Entry {
+                        value: Value::String(value),
+                        expire_at: None,
+                        version: 0,
+                    },
+                );
+                ApplyResult::Response(previous)
+            }
+            Operation::Rename {
+                key,
+                to,
+                only_if_missing,
+            } => {
+                if self.live_entry(&key).is_none() {
+                    return ApplyResult::Response(Frame::error("ERR no such key"));
+                }
+                if key == to {
+                    let reply = if only_if_missing {
+                        Frame::Integer(0)
+                    } else {
+                        Frame::simple_string("OK")
+                    };
+                    return ApplyResult::Response(reply);
+                }
+                if only_if_missing && self.live_entry(&to).is_some() {
+                    return ApplyResult::Response(Frame::Integer(0));
+                }
+                let moved = self.values.remove(&key).expect("the source is live above");
+                self.memory_bytes = self.memory_bytes.saturating_sub(entry_size(&key, &moved));
+                self.insert_entry(to, moved);
+                let reply = if only_if_missing {
+                    Frame::Integer(1)
+                } else {
+                    Frame::simple_string("OK")
+                };
+                ApplyResult::Response(reply)
+            }
+            Operation::Flush => {
+                // A fresh table: clearing in place would keep the capacity
+                // of the keyspace it just dropped.
+                self.values = HashMap::new();
+                self.memory_bytes = 0;
+                self.expiry_wheel.reset(self.logical_time);
+                ApplyResult::Response(Frame::simple_string("OK"))
+            }
             Operation::Expire { key, expire_at, .. }
             | Operation::ExpireSeconds { key, expire_at, .. } => {
                 let version = self.version_clock.wrapping_add(1);
@@ -3284,8 +3538,20 @@ impl StateMachine {
         if command.eq_ignore_ascii_case(b"SET") {
             return self.execute_set(arguments);
         }
-        if command.eq_ignore_ascii_case(b"DEL") {
+        if command.eq_ignore_ascii_case(b"DEL") || command.eq_ignore_ascii_case(b"UNLINK") {
             return self.execute_del(arguments);
+        }
+        if command.eq_ignore_ascii_case(b"RENAME") {
+            return self.execute_rename(arguments, false);
+        }
+        if command.eq_ignore_ascii_case(b"RENAMENX") {
+            return self.execute_rename(arguments, true);
+        }
+        if command.eq_ignore_ascii_case(b"KEYS") {
+            return self.execute_keys(arguments);
+        }
+        if command.eq_ignore_ascii_case(b"FLUSHALL") || command.eq_ignore_ascii_case(b"FLUSHDB") {
+            return self.execute_flush(arguments);
         }
         if command.eq_ignore_ascii_case(b"EXISTS") {
             return self.execute_exists(arguments);
@@ -3311,31 +3577,16 @@ impl StateMachine {
             return self.execute_decrby(&arguments);
         }
         if command.eq_ignore_ascii_case(b"SETEX") {
-            if arguments.len() != 4 {
-                return Err(Error::protocol(
-                    "ERR wrong number of arguments for 'setex' command",
-                ));
-            }
-            return self.execute_set(vec![
-                Bytes::from_static(b"SET"),
-                arguments[1].clone(),
-                arguments[3].clone(),
-                Bytes::from_static(b"EX"),
-                arguments[2].clone(),
-            ]);
+            return self.execute_set_expiring(arguments, "setex", 1_000);
+        }
+        if command.eq_ignore_ascii_case(b"PSETEX") {
+            return self.execute_set_expiring(arguments, "psetex", 1);
         }
         if command.eq_ignore_ascii_case(b"SETNX") {
-            if arguments.len() != 3 {
-                return Err(Error::protocol(
-                    "ERR wrong number of arguments for 'setnx' command",
-                ));
-            }
-            return self.execute_set(vec![
-                Bytes::from_static(b"SET"),
-                arguments[1].clone(),
-                arguments[2].clone(),
-                Bytes::from_static(b"NX"),
-            ]);
+            return self.execute_setnx(arguments);
+        }
+        if command.eq_ignore_ascii_case(b"GETSET") {
+            return self.execute_get_set(arguments);
         }
         if command.eq_ignore_ascii_case(b"APPEND") {
             return self.execute_append(&arguments);
@@ -3554,16 +3805,16 @@ impl StateMachine {
             return self.execute_collection_scan(arguments, ScanTarget::SortedSet);
         }
         if command.eq_ignore_ascii_case(b"PEXPIRE") {
-            return self.execute_expire(arguments, "PEXPIRE", 1, false);
+            return self.execute_expire(arguments, "pexpire", 1, false);
         }
         if command.eq_ignore_ascii_case(b"EXPIRE") {
-            return self.execute_expire(arguments, "EXPIRE", 1_000, false);
+            return self.execute_expire(arguments, "expire", 1_000, false);
         }
         if command.eq_ignore_ascii_case(b"PEXPIREAT") {
-            return self.execute_expire(arguments, "PEXPIREAT", 1, true);
+            return self.execute_expire(arguments, "pexpireat", 1, true);
         }
         if command.eq_ignore_ascii_case(b"EXPIREAT") {
-            return self.execute_expire(arguments, "EXPIREAT", 1_000, true);
+            return self.execute_expire(arguments, "expireat", 1_000, true);
         }
         if command.eq_ignore_ascii_case(b"TTL") {
             return self.execute_ttl(arguments);
@@ -3895,7 +4146,7 @@ impl StateMachine {
                     .map_or(0, |bytes| bytes.len() as u64);
                 (offset / 8 + 1).saturating_sub(current)
             }
-            operation => incoming_bytes(operation),
+            operation => self.memory_growth(operation),
         };
         if self.memory_bytes.saturating_add(incoming) > max_memory {
             return Err(Error::protocol(
@@ -3982,118 +4233,174 @@ impl StateMachine {
         Ok((None, string_value_to_frame(value)?))
     }
 
+    /// The deadline an expiration argument names: a whole number of units
+    /// from now, or an absolute one. Zero and anything past the clock are
+    /// not expirations, as in Redis.
+    fn expiration_deadline(
+        &self,
+        value: &Bytes,
+        unit_ms: u64,
+        absolute: bool,
+        name: &'static str,
+    ) -> Result<u64> {
+        let invalid = |name: &'static str| {
+            Error::protocol(format!("ERR invalid expire time in '{name}' command"))
+        };
+        let value = u64::try_from(parse_canonical_i64(value, NOT_AN_INTEGER)?)
+            .map_err(|_| invalid(name))?;
+        if value == 0 {
+            return Err(invalid(name));
+        }
+        let milliseconds = value.checked_mul(unit_ms).ok_or_else(|| invalid(name))?;
+        if absolute {
+            // Deadlines live in a signed 64-bit clock.
+            if milliseconds > i64::MAX as u64 {
+                return Err(invalid(name));
+            }
+            Ok(milliseconds)
+        } else {
+            self.logical_time
+                .checked_add(milliseconds)
+                .filter(|deadline| *deadline <= i64::MAX as u64)
+                .ok_or_else(|| invalid(name))
+        }
+    }
+
+    /// SET key value [NX|XX] [GET] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL]
     fn execute_set(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
+        // `None` for no expiration, `Some(None)` for KEEPTTL.
+        let mut expiration: Option<Option<u64>> = None;
         let mut only_if_exists = false;
         let mut only_if_missing = false;
-        let mut keep_ttl = false;
         let mut return_previous = false;
-        let mut expire_at = None;
         let mut index = 3;
-        while index < arguments.len() {
-            if arguments[index].eq_ignore_ascii_case(b"NX") {
-                if only_if_exists {
-                    return Err(Error::protocol("SET NX and XX are mutually exclusive"));
+        while let Some(option) = arguments.get(index) {
+            let is = |name: &[u8]| option.eq_ignore_ascii_case(name);
+            if is(b"NX") || is(b"XX") {
+                if only_if_exists || only_if_missing {
+                    return Err(syntax_error());
                 }
-                only_if_missing = true;
+                only_if_missing = is(b"NX");
+                only_if_exists = is(b"XX");
                 index += 1;
-            } else if arguments[index].eq_ignore_ascii_case(b"XX") {
-                if only_if_missing {
-                    return Err(Error::protocol("SET NX and XX are mutually exclusive"));
+            } else if is(b"KEEPTTL") {
+                if expiration.is_some() {
+                    return Err(syntax_error());
                 }
-                only_if_exists = true;
+                expiration = Some(None);
                 index += 1;
-            } else if arguments[index].eq_ignore_ascii_case(b"KEEPTTL") {
-                if keep_ttl || expire_at.is_some() {
-                    return Err(Error::protocol("SET expiration options are duplicated"));
-                }
-                keep_ttl = true;
-                index += 1;
-            } else if arguments[index].eq_ignore_ascii_case(b"GET") {
-                if return_previous {
-                    return Err(Error::protocol("SET GET option is duplicated"));
-                }
+            } else if is(b"GET") {
                 return_previous = true;
                 index += 1;
-            } else if arguments[index].eq_ignore_ascii_case(b"PX")
-                || arguments[index].eq_ignore_ascii_case(b"EX")
-                || arguments[index].eq_ignore_ascii_case(b"PXAT")
-                || arguments[index].eq_ignore_ascii_case(b"EXAT")
-            {
-                if keep_ttl || expire_at.is_some() || index + 1 >= arguments.len() {
-                    return Err(Error::protocol("SET expiration options are invalid"));
+            } else if is(b"EX") || is(b"PX") || is(b"EXAT") || is(b"PXAT") {
+                if expiration.is_some() {
+                    return Err(syntax_error());
                 }
-                let option = &arguments[index];
-                let value = parse_non_negative_u64(&arguments[index + 1], "SET")?;
-                let absolute =
-                    option.eq_ignore_ascii_case(b"EXAT") || option.eq_ignore_ascii_case(b"PXAT");
-                let absolute_expire_at = if option.eq_ignore_ascii_case(b"EX") {
-                    if value == 0 {
-                        return Err(Error::protocol("SET expiration must be positive"));
-                    }
-                    let milliseconds = value
-                        .checked_mul(1_000)
-                        .ok_or_else(|| Error::protocol("SET EX expiration overflows"))?;
-                    self.logical_time
-                        .checked_add(milliseconds)
-                        .ok_or_else(|| Error::protocol("SET expiration overflows"))?
-                } else if option.eq_ignore_ascii_case(b"PX") {
-                    if value == 0 {
-                        return Err(Error::protocol("SET expiration must be positive"));
-                    }
-                    self.logical_time
-                        .checked_add(value)
-                        .ok_or_else(|| Error::protocol("SET expiration overflows"))?
-                } else if option.eq_ignore_ascii_case(b"EXAT") {
-                    value
-                        .checked_mul(1_000)
-                        .ok_or_else(|| Error::protocol("SET EXAT expiration overflows"))?
-                } else {
-                    value
-                };
-                if absolute && absolute_expire_at <= self.logical_time {
-                    return Err(Error::protocol(
-                        "SET absolute expiration must be in the future",
-                    ));
-                }
-                expire_at = Some(absolute_expire_at);
+                let value = arguments.get(index + 1).ok_or_else(syntax_error)?;
+                let deadline = self.expiration_deadline(
+                    value,
+                    if is(b"EX") || is(b"EXAT") { 1_000 } else { 1 },
+                    is(b"EXAT") || is(b"PXAT"),
+                    "set",
+                )?;
+                expiration = Some(Some(deadline));
                 index += 2;
             } else {
-                return Err(Error::protocol("unsupported SET option"));
+                return Err(syntax_error());
             }
         }
-        let blocked_by_condition = (only_if_missing
-            && self
-                .values
-                .get(&arguments[1])
-                .is_some_and(|entry| !self.is_expired(entry)))
-            || (only_if_exists
-                && self
-                    .values
-                    .get(&arguments[1])
-                    .is_none_or(|entry| self.is_expired(entry)));
-        if blocked_by_condition {
-            return Ok((None, Frame::Null));
+        let existing = self.live_entry(&arguments[1]).map(|entry| &entry.value);
+        // GET reads the old value first: a key of another type fails there,
+        // NX or not, and nothing is written.
+        if return_previous && existing.is_some_and(|value| !matches!(value, Value::String(_))) {
+            return Err(Error::protocol(WRONG_TYPE));
         }
-        let operation = Operation::SetWithExpiration {
-            key: arguments[1].clone(),
-            value: arguments[2].clone(),
-            expire_at,
-            write_time: self.logical_time,
-            only_if_exists,
-            only_if_missing,
-            keep_ttl,
-            return_previous,
+        let old_value = || match existing {
+            Some(Value::String(old)) => Frame::BulkString(old.clone()),
+            _ => Frame::Null,
         };
+        let present = existing.is_some();
+        if (only_if_missing && present) || (only_if_exists && !present) {
+            return Ok((
+                None,
+                if return_previous {
+                    old_value()
+                } else {
+                    Frame::Null
+                },
+            ));
+        }
         let response = if return_previous {
-            self.values
-                .get(&arguments[1])
-                .filter(|entry| !self.is_expired(entry))
-                .map(|entry| value_to_frame(Some(&entry.value)))
-                .unwrap_or(Frame::Null)
+            old_value()
         } else {
             Frame::simple_string("OK")
         };
-        Ok((Some(operation), response))
+        Ok((
+            Some(Operation::SetWithExpiration {
+                key: arguments[1].clone(),
+                value: arguments[2].clone(),
+                expire_at: expiration.flatten(),
+                write_time: self.logical_time,
+                only_if_exists,
+                only_if_missing,
+                keep_ttl: expiration == Some(None),
+                return_previous,
+            }),
+            response,
+        ))
+    }
+
+    /// SETEX key seconds value and PSETEX key milliseconds value.
+    fn execute_set_expiring(
+        &self,
+        arguments: Vec<Bytes>,
+        name: &'static str,
+        unit_ms: u64,
+    ) -> Result<(Option<Operation>, Frame)> {
+        let expire_at = self.expiration_deadline(&arguments[2], unit_ms, false, name)?;
+        Ok((
+            Some(Operation::SetWithExpiration {
+                key: arguments[1].clone(),
+                value: arguments[3].clone(),
+                expire_at: Some(expire_at),
+                write_time: self.logical_time,
+                only_if_exists: false,
+                only_if_missing: false,
+                keep_ttl: false,
+                return_previous: false,
+            }),
+            Frame::simple_string("OK"),
+        ))
+    }
+
+    /// SETNX key value: 1 when it set the key, 0 when the key was there.
+    fn execute_setnx(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
+        if self.live_entry(&arguments[1]).is_some() {
+            return Ok((None, Frame::Integer(0)));
+        }
+        Ok((
+            Some(Operation::SetIfMissing {
+                key: arguments[1].clone(),
+                value: arguments[2].clone(),
+            }),
+            Frame::Integer(1),
+        ))
+    }
+
+    /// GETSET key value: the old value, and the TTL goes with it.
+    fn execute_get_set(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
+        let previous = match self.live_entry(&arguments[1]).map(|entry| &entry.value) {
+            None => Frame::Null,
+            Some(Value::String(old)) => Frame::BulkString(old.clone()),
+            Some(_) => return Err(Error::protocol(WRONG_TYPE)),
+        };
+        Ok((
+            Some(Operation::GetSet {
+                key: arguments[1].clone(),
+                value: arguments[2].clone(),
+            }),
+            previous,
+        ))
     }
 
     fn execute_del(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
@@ -4134,12 +4441,11 @@ impl StateMachine {
         expect_min_arity("MGET", &arguments, 2)?;
         let mut values = Vec::with_capacity(arguments.len() - 1);
         for key in &arguments[1..] {
-            values.push(string_value_to_frame(
-                self.values
-                    .get(key)
-                    .filter(|entry| !self.is_expired(entry))
-                    .map(|entry| &entry.value),
-            )?);
+            // A key of another type reads as missing here, as in Redis.
+            values.push(match self.live_entry(key).map(|entry| &entry.value) {
+                Some(Value::String(value)) => Frame::BulkString(value.clone()),
+                _ => Frame::Null,
+            });
         }
         Ok((None, Frame::Array(values)))
     }
@@ -4158,14 +4464,9 @@ impl StateMachine {
     }
 
     fn execute_increment(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
-        const NOT_INTEGER: &str = "value is not an integer or out of range";
         expect_arity("INCRBY", &arguments, 3)?;
-        let key = arguments[1].clone();
-        let increment = std::str::from_utf8(&arguments[2])
-            .map_err(|_| Error::protocol(NOT_INTEGER))?
-            .parse::<i64>()
-            .map_err(|_| Error::protocol(NOT_INTEGER))?;
-        self.prepare_increment(key, increment)
+        let increment = parse_canonical_i64(&arguments[2], NOT_AN_INTEGER)?;
+        self.prepare_increment(arguments[1].clone(), increment)
     }
 
     /// INCR/DECR: INCRBY with an implicit ±1 step.
@@ -4179,16 +4480,15 @@ impl StateMachine {
         self.prepare_increment(arguments[1].clone(), increment)
     }
 
-    /// DECRBY key n: INCRBY with the negated step.
+    /// DECRBY key n: INCRBY with the negated step. Redis cannot negate its
+    /// smallest number and answers with the overflow reply.
     fn execute_decrby(&self, arguments: &[Bytes]) -> Result<(Option<Operation>, Frame)> {
-        const NOT_INTEGER: &str = "value is not an integer or out of range";
         expect_arity("DECRBY", arguments, 3)?;
-        let key = arguments[1].clone();
-        let increment = std::str::from_utf8(&arguments[2])
-            .map_err(|_| Error::protocol(NOT_INTEGER))?
-            .parse::<i64>()
-            .map_err(|_| Error::protocol(NOT_INTEGER))?;
-        self.prepare_increment(key, increment.wrapping_neg())
+        let decrement = parse_canonical_i64(&arguments[2], NOT_AN_INTEGER)?;
+        let increment = decrement
+            .checked_neg()
+            .ok_or_else(|| Error::protocol(OVERFLOW))?;
+        self.prepare_increment(arguments[1].clone(), increment)
     }
 
     /// APPEND key suffix: read-modify-write must happen at apply time so
@@ -4235,28 +4535,27 @@ impl StateMachine {
         Ok((None, Frame::Integer(length as i64)))
     }
 
+    /// INCR and friends: the sum is computed here for the reply, and again
+    /// at apply from the state at the log position.
     fn prepare_increment(&self, key: Bytes, increment: i64) -> Result<(Option<Operation>, Frame)> {
-        const NOT_INTEGER: &str = "value is not an integer or out of range";
-        let current = match self
-            .values
-            .get(&key)
-            .filter(|entry| !self.is_expired(entry))
-            .map(|entry| &entry.value)
-        {
-            None => 0,
-            Some(Value::String(bytes)) => std::str::from_utf8(bytes)
-                .map_err(|_| Error::protocol(NOT_INTEGER))?
-                .parse::<i64>()
-                .map_err(|_| Error::protocol(NOT_INTEGER))?,
-            Some(_) => return Err(Error::protocol(WRONG_TYPE)),
-        };
-        let total = current
+        let total = self
+            .counter_value(&key)?
             .checked_add(increment)
-            .ok_or_else(|| Error::protocol(NOT_INTEGER))?;
+            .ok_or_else(|| Error::protocol(OVERFLOW))?;
         Ok((
             Some(Operation::Increment { key, increment }),
             Frame::Integer(total),
         ))
+    }
+
+    /// The number a counter key holds, read the way Redis reads one: a
+    /// canonical integer. 0 when the key is missing.
+    fn counter_value(&self, key: &Bytes) -> Result<i64> {
+        match self.live_entry(key).map(|entry| &entry.value) {
+            None => Ok(0),
+            Some(Value::String(bytes)) => parse_canonical_i64(bytes, NOT_AN_INTEGER),
+            Some(_) => Err(Error::protocol(WRONG_TYPE)),
+        }
     }
 
     /// Apply-time APPEND: concatenate and report the combined length.
@@ -4950,25 +5249,18 @@ impl StateMachine {
     }
 
     fn execute_hash_increment(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
-        const NOT_INTEGER: &str = "hash value is not an integer";
+        const NOT_INTEGER: &str = "ERR hash value is not an integer";
         expect_arity("HINCRBY", &arguments, 4)?;
         let key = arguments[1].clone();
         let field = arguments[2].clone();
-        let increment = std::str::from_utf8(&arguments[3])
-            .map_err(|_| Error::protocol(NOT_INTEGER))?
-            .parse::<i64>()
-            .map_err(|_| Error::protocol(NOT_INTEGER))?;
-        // Reject before replication only on the deterministic failure paths:
-        // wrong type and a non-integer current value. Overflow repeats under
-        // apply because the field may change before this operation commits.
+        // The increment is any integer argument; the field is the one that
+        // must hold an integer.
+        let increment = parse_canonical_i64(&arguments[3], NOT_AN_INTEGER)?;
         let current = match self.hash_for_key(&key)? {
             None => 0,
             Some(hash) => match hash.get(&field) {
                 None => 0,
-                Some(value) => std::str::from_utf8(value)
-                    .map_err(|_| Error::protocol(NOT_INTEGER))?
-                    .parse::<i64>()
-                    .map_err(|_| Error::protocol(NOT_INTEGER))?,
+                Some(value) => parse_canonical_i64(value, NOT_INTEGER)?,
             },
         };
         let total = current
@@ -5044,7 +5336,87 @@ impl StateMachine {
         ))
     }
 
-    /// Cursor over all live keys in byte order.
+    /// KEYS pattern: every live key the glob names, in byte order.
+    fn execute_keys(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
+        expect_arity("KEYS", &arguments, 2)?;
+        let mut keys: Vec<Bytes> = self
+            .values
+            .iter()
+            .filter(|(_, entry)| !self.is_expired(entry))
+            .filter(|(key, _)| glob_match(&arguments[1], key))
+            .map(|(key, _)| key.clone())
+            .collect();
+        keys.sort_unstable();
+        Ok((
+            None,
+            Frame::Array(keys.into_iter().map(Frame::BulkString).collect()),
+        ))
+    }
+
+    /// RENAME key newkey, or RENAMENX when the new key must be free. The
+    /// value moves with its TTL.
+    fn execute_rename(
+        &self,
+        arguments: Vec<Bytes>,
+        only_if_missing: bool,
+    ) -> Result<(Option<Operation>, Frame)> {
+        let name = if only_if_missing {
+            "RENAMENX"
+        } else {
+            "RENAME"
+        };
+        expect_arity(name, &arguments, 3)?;
+        let key = &arguments[1];
+        let to = &arguments[2];
+        if self.live_entry(key).is_none() {
+            return Err(Error::protocol("ERR no such key"));
+        }
+        let set = |done: bool| {
+            if only_if_missing {
+                Frame::Integer(i64::from(done))
+            } else {
+                Frame::simple_string("OK")
+            }
+        };
+        // Renaming a key to itself changes nothing.
+        if key == to {
+            return Ok((None, set(!only_if_missing)));
+        }
+        if only_if_missing && self.live_entry(to).is_some() {
+            return Ok((None, set(false)));
+        }
+        Ok((
+            Some(Operation::Rename {
+                key: key.clone(),
+                to: to.clone(),
+                only_if_missing,
+            }),
+            set(true),
+        ))
+    }
+
+    /// FLUSHALL [ASYNC|SYNC] and FLUSHDB [ASYNC|SYNC]: nothing is ever
+    /// freed on another thread here, so the mode makes no difference.
+    fn execute_flush(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
+        // Either mode may be named, as often as it likes, but not both.
+        let mut named: Option<bool> = None;
+        for mode in &arguments[1..] {
+            let asynchronous = if mode.eq_ignore_ascii_case(b"ASYNC") {
+                true
+            } else if mode.eq_ignore_ascii_case(b"SYNC") {
+                false
+            } else {
+                return Err(syntax_error());
+            };
+            if named.is_some_and(|previous| previous != asynchronous) {
+                return Err(syntax_error());
+            }
+            named = Some(asynchronous);
+        }
+        Ok((Some(Operation::Flush), Frame::simple_string("OK")))
+    }
+
+    /// Cursor over all live keys.
     ///
     /// The cursor is the number of keys already returned, encoded as decimal
     /// text so integer-cursor clients can pass it back verbatim.
@@ -5575,7 +5947,7 @@ impl StateMachine {
         let key = arguments[1].clone();
         let count = match arguments.get(2) {
             None => None,
-            Some(value) => Some(parse_non_negative_u64(value, command)?),
+            Some(value) => Some(parse_positive_count(value)?),
         };
         let Some(list) = self.list_for_key(&key)? else {
             return Ok((
@@ -5852,7 +6224,7 @@ impl StateMachine {
         let key = arguments[1].clone();
         let count = match arguments.get(2) {
             None => None,
-            Some(value) => Some(parse_non_negative_u64(value, "SPOP")?),
+            Some(value) => Some(parse_positive_count(value)?),
         };
         let Some(set) = self.set_for_key(&key)? else {
             return Ok((None, empty_pop_reply(count)));
@@ -6156,14 +6528,6 @@ impl StateMachine {
             })
             .unwrap_or(Frame::Null);
         Ok((None, rank))
-    }
-}
-
-fn value_to_frame(value: Option<&Value>) -> Frame {
-    match value {
-        Some(Value::String(value)) => Frame::BulkString(value.clone()),
-        Some(_) => wrong_type_frame(),
-        None => Frame::Null,
     }
 }
 
@@ -6763,10 +7127,24 @@ fn parse_scan_options(options: &[Bytes], name: &str) -> Result<(usize, Option<By
     Ok((count, pattern))
 }
 
-/// Redis glob matching: `*` any sequence, `?` any one byte, `[...]` a
-/// character class (leading `^` negates, `a-z` ranges, `\` escapes inside
-/// and outside classes), `\x` a literal byte anywhere else.
+/// Redis glob matching: `*` any run of bytes, `?` any one, `[...]` a byte
+/// class (a leading `^` negates it, `a-z` is a range whichever way it is
+/// written, `\` escapes), `\` any one byte literally, a trailing one
+/// included.
 fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
+    /// Where the class opened at `from` closes, if it does.
+    fn class_end(pattern: &[u8], from: usize) -> Option<usize> {
+        let mut index = from;
+        while index < pattern.len() {
+            match pattern[index] {
+                b'\\' => index += 2,
+                b']' => return Some(index),
+                _ => index += 1,
+            }
+        }
+        None
+    }
+
     fn class_matches(class: &[u8], byte: u8) -> bool {
         let (negated, class) = match class.first() {
             Some(b'^') => (true, &class[1..]),
@@ -6776,95 +7154,83 @@ fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
         let mut index = 0;
         while index < class.len() {
             if class[index] == b'\\' && index + 1 < class.len() {
-                if class[index + 1] == byte {
-                    matched = true;
-                }
+                matched |= class[index + 1] == byte;
                 index += 2;
             } else if index + 2 < class.len() && class[index + 1] == b'-' {
-                if class[index] <= byte && byte <= class[index + 2] {
-                    matched = true;
-                }
+                // A range written backwards is the same range.
+                let (low, high) = if class[index] <= class[index + 2] {
+                    (class[index], class[index + 2])
+                } else {
+                    (class[index + 2], class[index])
+                };
+                matched |= low <= byte && byte <= high;
                 index += 3;
             } else {
-                if class[index] == byte {
-                    matched = true;
-                }
+                matched |= class[index] == byte;
                 index += 1;
             }
         }
         matched != negated
     }
 
-    fn inner(mut pattern: &[u8], mut text: &[u8]) -> bool {
-        while let Some((&p, rest)) = pattern.split_first() {
-            match p {
-                b'*' => {
-                    // Collapse consecutive stars and try every suffix.
-                    let tail = pattern;
-                    let _ = tail;
-                    pattern = rest;
-                    if pattern.is_empty() {
-                        return true;
-                    }
-                    // Try to match the remainder at each position; use the
-                    // iterative form so long inputs cannot blow the stack on
-                    // pathological `*` nesting.
-                    for offset in 0..=text.len() {
-                        if inner(pattern, &text[offset..]) {
-                            return true;
-                        }
-                    }
-                    return false;
-                }
-                b'?' => {
-                    let Some((&t, t_rest)) = text.split_first() else {
-                        return false;
-                    };
-                    let _ = t;
-                    pattern = rest;
-                    text = t_rest;
-                }
-                b'\\' => {
-                    let Some((&literal, p_rest)) = rest.split_first() else {
-                        return false;
-                    };
-                    let Some((&t, t_rest)) = text.split_first() else {
-                        return false;
-                    };
-                    if literal != t {
-                        return false;
-                    }
-                    pattern = p_rest;
-                    text = t_rest;
-                }
-                b'[' => {
-                    let Some(class_end) = rest.iter().position(|&b| b == b']') else {
-                        return false;
-                    };
-                    let Some((&t, t_rest)) = text.split_first() else {
-                        return false;
-                    };
-                    if !class_matches(&rest[..class_end], t) {
-                        return false;
-                    }
-                    pattern = &rest[class_end + 1..];
-                    text = t_rest;
-                }
-                literal => {
-                    let Some((&t, t_rest)) = text.split_first() else {
-                        return false;
-                    };
-                    if literal != t {
-                        return false;
-                    }
-                    pattern = rest;
-                    text = t_rest;
+    // Where the last star stands in the pattern and in the text, to come
+    // back to when the rest of the pattern does not fit. One pass: a
+    // pattern full of stars costs its length times the text's, no more.
+    let mut star: Option<(usize, usize)> = None;
+    let (mut next, mut at) = (0, 0);
+    while at < text.len() {
+        let byte = text[at];
+        // How many pattern bytes the match used; `None` when it did not fit.
+        let used = match pattern.get(next) {
+            Some(b'*') => {
+                star = Some((next, at));
+                next += 1;
+                continue;
+            }
+            Some(b'?') => Some(1),
+            Some(b'\\') => {
+                // A backslash quotes the next byte; a trailing one is itself.
+                let quoted = pattern.get(next + 1).copied().unwrap_or(b'\\') == byte;
+                quoted.then_some(usize::from(next + 1 < pattern.len()) + 1)
+            }
+            Some(b'[') => {
+                let from = next + 1;
+                let (class, width, open_ended) = match class_end(pattern, from) {
+                    Some(end) => (&pattern[from..end], end - next + 1, false),
+                    // A class that never closes runs to the end of the
+                    // pattern and loses its last byte; nothing may follow.
+                    None => (&pattern[from..], pattern.len() - next - 1, true),
+                };
+                if !class_matches(class, byte) {
+                    None
+                } else if open_ended {
+                    return at + 1 == text.len();
+                } else {
+                    Some(width)
                 }
             }
+            Some(wanted) => (*wanted == byte).then_some(1),
+            None => None,
+        };
+        match used {
+            Some(width) => {
+                next += width;
+                at += 1;
+            }
+            // The star takes one more byte in; the rest is tried after
+            // it, from the star's new position.
+            None => match star {
+                Some((star_at, text_at)) => {
+                    next = star_at + 1;
+                    at = text_at + 1;
+                    star = Some((star_at, at));
+                }
+                None => return false,
+            },
         }
-        text.is_empty()
     }
-    inner(pattern, text)
+    // Only stars may be left over.
+    pattern[next..].iter().all(|&byte| byte == b'*')
 }
 
 /// Shape a scan reply: the next cursor followed by the returned elements.
@@ -6926,20 +7292,18 @@ fn expect_min_arity(command: &str, arguments: &[Bytes], minimum: usize) -> Resul
     Ok(())
 }
 
-fn parse_non_negative_u64(value: &Bytes, command: &str) -> Result<u64> {
-    let value = std::str::from_utf8(value)
-        .map_err(|_| Error::protocol(format!("{command} ttl is not valid UTF-8")))?;
-    value
-        .parse::<u64>()
-        .map_err(|_| Error::protocol(format!("{command} ttl is invalid")))
+/// A count argument, read the way Redis reads one: a canonical whole
+/// number, zero included. Anything else is out of range.
+fn parse_positive_count(value: &Bytes) -> Result<u64> {
+    const OUT_OF_RANGE: &str = "ERR value is out of range, must be positive";
+    let count = parse_canonical_i64(value, OUT_OF_RANGE)?;
+    u64::try_from(count).map_err(|_| Error::protocol(OUT_OF_RANGE))
 }
 
-fn parse_signed_i64(value: &Bytes, command: &str) -> Result<i64> {
-    let value = std::str::from_utf8(value)
-        .map_err(|_| Error::protocol(format!("{command} ttl is not valid UTF-8")))?;
-    value
-        .parse::<i64>()
-        .map_err(|_| Error::protocol(format!("{command} ttl is invalid")))
+/// An integer argument, read the way Redis reads one: canonical, so `+1`
+/// and `01` are not numbers here either.
+fn parse_signed_i64(value: &Bytes, _command: &str) -> Result<i64> {
+    parse_canonical_i64(value, NOT_AN_INTEGER)
 }
 
 fn normalize_list_index(index: i64, length: usize) -> Option<usize> {
@@ -7530,39 +7894,221 @@ mod tests {
     }
 
     #[test]
-    fn incrby_rejects_non_integers_overflow_and_wrong_types() {
+    fn counters_read_integers_the_way_redis_does() {
         let mut state = StateMachine::default();
-        state
-            .execute_request(command(&[b"SET", b"text", b"abc"]))
-            .unwrap();
-        let not_integer = state
-            .execute_request(command(&[b"INCRBY", b"text", b"1"]))
-            .unwrap_err()
-            .to_string();
-        assert!(not_integer.contains("not an integer"));
+        let int = Frame::Integer;
+        let bulk = Frame::bulk_string;
+        let not_integer = "ERR value is not an integer or out of range";
+        let overflow = "ERR increment or decrement would overflow";
+        assert_eq!(committed(&mut state, &[b"INCR", b"k"]), int(1));
+        assert_eq!(committed(&mut state, &[b"INCRBY", b"k", b"41"]), int(42));
+        assert_eq!(committed(&mut state, &[b"DECR", b"k"]), int(41));
+        assert_eq!(committed(&mut state, &[b"DECRBY", b"k", b"40"]), int(1));
+        assert_eq!(committed(&mut state, &[b"GET", b"k"]), bulk("1"));
 
-        state
-            .execute_request(command(&[b"INCRBY", b"big", b"9223372036854775807"]))
-            .unwrap();
-        let overflow = state
-            .execute_request(command(&[b"INCRBY", b"big", b"1"]))
-            .unwrap_err()
-            .to_string();
-        assert!(overflow.contains("not an integer"));
+        // A value is a number only in the one spelling Redis writes them.
+        let spellings: &[&[u8]] = &[
+            b"01",
+            b"+5",
+            b"-0",
+            b" 5",
+            b"5 ",
+            b"",
+            b"9223372036854775808",
+            b"0x10",
+            b"1.0",
+        ];
+        let counters: &[&[&[u8]]] = &[
+            &[b"INCR", b"s"],
+            &[b"DECR", b"s"],
+            &[b"INCRBY", b"s", b"1"],
+            &[b"DECRBY", b"s", b"1"],
+        ];
+        for stored in spellings {
+            committed(&mut state, &[b"SET", b"s", stored]);
+            for parts in counters {
+                assert_eq!(
+                    committed_error(&mut state, parts),
+                    not_integer,
+                    "{stored:?}"
+                );
+            }
+            assert_eq!(
+                committed(&mut state, &[b"GET", b"s"]),
+                Frame::BulkString(Bytes::copy_from_slice(stored))
+            );
+        }
+        // The step is read just as strictly, on every side.
+        let steps: &[&[u8]] = &[
+            b"+1",
+            b"01",
+            b"-0",
+            b"1.5",
+            b"",
+            b"9223372036854775808",
+            b"-9223372036854775809",
+        ];
+        for step in steps {
+            let commands: &[&[&[u8]]] = &[&[b"INCRBY", b"k", step], &[b"DECRBY", b"k", step]];
+            for parts in commands {
+                assert_eq!(committed_error(&mut state, parts), not_integer, "{step:?}");
+            }
+        }
+        assert_eq!(committed(&mut state, &[b"GET", b"k"]), bulk("1"));
 
-        state
-            .execute_request(command(&[b"HSET", b"hash", b"field", b"value"]))
+        // The ends of the range are an error of their own, and the smallest
+        // number cannot be subtracted.
+        committed(&mut state, &[b"SET", b"max", b"9223372036854775807"]);
+        committed(&mut state, &[b"SET", b"min", b"-9223372036854775808"]);
+        let too_far: &[&[&[u8]]] = &[
+            &[b"INCR", b"max"],
+            &[b"DECR", b"min"],
+            &[b"INCRBY", b"min", b"-1"],
+            &[b"DECRBY", b"max", b"-1"],
+            &[b"DECRBY", b"k", b"-9223372036854775808"],
+            &[b"INCRBY", b"min", b"-9223372036854775808"],
+        ];
+        for parts in too_far {
+            assert_eq!(committed_error(&mut state, parts), overflow, "{parts:?}");
+        }
+        // Nothing moved on a failed step, and the wide steps that fit do go.
+        assert_eq!(
+            committed(&mut state, &[b"GET", b"max"]),
+            bulk("9223372036854775807")
+        );
+        assert_eq!(
+            committed(&mut state, &[b"GET", b"min"]),
+            bulk("-9223372036854775808")
+        );
+        assert_eq!(
+            committed(&mut state, &[b"DECRBY", b"min", b"-9223372036854775807"]),
+            int(-1)
+        );
+        // A counter keeps its TTL.
+        committed(&mut state, &[b"SET", b"ttl", b"1", b"EX", b"100"]);
+        assert_eq!(committed(&mut state, &[b"INCR", b"ttl"]), int(2));
+        assert_eq!(committed(&mut state, &[b"TTL", b"ttl"]), int(100));
+        // Only string keys count.
+        committed(&mut state, &[b"HSET", b"hash", b"f", b"v"]);
+        let not_counters: &[&[&[u8]]] = &[&[b"INCRBY", b"hash", b"1"], &[b"DECR", b"hash"]];
+        for parts in not_counters {
+            assert_eq!(committed_error(&mut state, parts), WRONG_TYPE, "{parts:?}");
+        }
+        let invalid: &[(&[&[u8]], &str)] = &[
+            (
+                &[b"INCR", b"k", b"1"],
+                "ERR wrong number of arguments for 'incr' command",
+            ),
+            (
+                &[b"INCRBY", b"k"],
+                "ERR wrong number of arguments for 'incrby' command",
+            ),
+            (
+                &[b"DECRBY", b"k"],
+                "ERR wrong number of arguments for 'decrby' command",
+            ),
+            (
+                &[b"DECR"],
+                "ERR wrong number of arguments for 'decr' command",
+            ),
+        ];
+        for (parts, expected) in invalid {
+            assert_eq!(committed_error(&mut state, parts), *expected, "{parts:?}");
+        }
+        // A replica applying the same step answers the same.
+        let (operation, _) = state
+            .prepare_request(command(&[b"INCRBY", b"k", b"7"]))
             .unwrap();
-        let wrong_type = state
-            .execute_request(command(&[b"INCRBY", b"hash", b"1"]))
-            .unwrap_err()
-            .to_string();
-        assert!(wrong_type.contains("WRONGTYPE"));
+        let mut replica = state.clone();
+        assert_eq!(
+            replica.apply(operation.expect("INCRBY replicates")),
+            ApplyResult::Response(int(8))
+        );
+    }
 
-        assert!(
-            state
-                .execute_request(command(&[b"INCRBY", b"key", b"nope"]))
-                .is_err()
+    #[test]
+    fn hincrby_reads_both_numbers_the_way_redis_does() {
+        let mut state = StateMachine::default();
+        let int = Frame::Integer;
+        let not_integer = "ERR value is not an integer or out of range";
+        let hash_value = "ERR hash value is not an integer";
+        let overflow = "ERR increment or decrement would overflow";
+        assert_eq!(
+            committed(&mut state, &[b"HINCRBY", b"h", b"f", b"5"]),
+            int(5)
+        );
+        assert_eq!(
+            committed(
+                &mut state,
+                &[b"HINCRBY", b"h", b"f", b"-9223372036854775808"]
+            ),
+            int(-9223372036854775803)
+        );
+        assert_eq!(
+            committed(&mut state, &[b"HGET", b"h", b"f"]),
+            Frame::bulk_string("-9223372036854775803")
+        );
+        // The step is any integer argument.
+        let steps: &[&[u8]] = &[b"+1", b"01", b"x", b"9223372036854775808"];
+        for step in steps {
+            assert_eq!(
+                committed_error(&mut state, &[b"HINCRBY", b"h", b"new", step]),
+                not_integer,
+                "{step:?}"
+            );
+        }
+        assert_eq!(committed(&mut state, &[b"HLEN", b"h"]), int(1));
+        // The field must hold a number in the one spelling Redis writes.
+        let stored_values: &[&[u8]] = &[b"01", b"+5", b"-0", b"abc"];
+        for stored in stored_values {
+            committed(&mut state, &[b"HSET", b"h", b"t", stored]);
+            assert_eq!(
+                committed_error(&mut state, &[b"HINCRBY", b"h", b"t", b"1"]),
+                hash_value,
+                "{stored:?}"
+            );
+        }
+        committed(&mut state, &[b"HSET", b"h", b"n", b"9223372036854775807"]);
+        assert_eq!(
+            committed_error(&mut state, &[b"HINCRBY", b"h", b"n", b"1"]),
+            overflow
+        );
+        assert_eq!(
+            committed(&mut state, &[b"HGET", b"h", b"n"]),
+            Frame::bulk_string("9223372036854775807")
+        );
+        committed(&mut state, &[b"SET", b"s", b"v"]);
+        assert_eq!(
+            committed_error(&mut state, &[b"HINCRBY", b"s", b"f", b"1"]),
+            WRONG_TYPE
+        );
+        assert_eq!(
+            committed_error(&mut state, &[b"HINCRBY", b"h", b"f"]),
+            "ERR wrong number of arguments for 'hincrby' command"
+        );
+
+        // The same checks hold at apply, on the field as it is by then.
+        committed(&mut state, &[b"HSET", b"h", b"t", b"1"]);
+        committed(&mut state, &[b"HSET", b"h", b"n", b"9223372036854775806"]);
+        let (later_text, _) = state
+            .prepare_request(command(&[b"HINCRBY", b"h", b"t", b"1"]))
+            .unwrap();
+        let (later_full, _) = state
+            .prepare_request(command(&[b"HINCRBY", b"h", b"n", b"1"]))
+            .unwrap();
+        committed(&mut state, &[b"HSET", b"h", b"t", b"text"]);
+        committed(&mut state, &[b"HSET", b"h", b"n", b"9223372036854775807"]);
+        assert_eq!(
+            state.apply(later_text.expect("it replicated")),
+            ApplyResult::Response(Frame::error(hash_value))
+        );
+        assert_eq!(
+            state.apply(later_full.expect("it replicated")),
+            ApplyResult::Response(Frame::error(overflow))
+        );
+        assert_eq!(
+            committed(&mut state, &[b"HGET", b"h", b"t"]),
+            Frame::bulk_string("text")
         );
     }
 
@@ -7745,7 +8291,8 @@ mod tests {
             "rejected write must not have landed"
         );
 
-        // In-place changes that shrink pass; growth beyond the cap fails.
+        // In-place changes that shrink pass, and so does a rewrite that
+        // stays under the cap: the gate looks at growth.
         state
             .execute_request(command(&[b"SET", b"key", b"v"]))
             .unwrap();
@@ -7753,11 +8300,15 @@ mod tests {
         state
             .execute_request(command(&[b"SET", b"key", b"value"]))
             .unwrap();
-        let oom = state
+        state
             .execute_request(command(&[b"SET", b"key", b"0123456789"]))
+            .unwrap();
+        assert_eq!(state.memory_usage(), 13);
+        let oom = state
+            .execute_request(command(&[b"SET", b"key", b"0123456789012345"]))
             .unwrap_err()
             .to_string();
-        assert!(oom.contains("OOM"));
+        assert!(oom.contains("OOM"), "got: {oom}");
 
         // Deleting frees room again.
         state.execute_request(command(&[b"DEL", b"key"])).unwrap();
@@ -7777,6 +8328,50 @@ mod tests {
         let mut restored = state.clone();
         restored.recompute_memory();
         assert_eq!(restored.memory_usage(), state.memory_usage());
+    }
+
+    #[test]
+    fn memory_gate_charges_what_a_write_adds() {
+        let mut state = StateMachine::default();
+        let int = Frame::Integer;
+        let oom = "OOM command not allowed when used memory > 'maxmemory'";
+        state.set_max_memory(Some(30));
+        committed(&mut state, &[b"SET", b"s", b"01234567890123456789"]);
+        committed(&mut state, &[b"HSET", b"h", b"a", b"1", b"b", b"22"]);
+        assert_eq!(state.memory_usage(), 27);
+        // A new sorted set of one member is ten bytes: a key, a member, a
+        // score.
+        assert_eq!(
+            committed_error(&mut state, &[b"ZADD", b"z", b"1", b"q"]),
+            oom
+        );
+        // Removing nothing is free. It used to be charged like a write.
+        assert_eq!(
+            committed(&mut state, &[b"HDEL", b"h", b"bbbbbbbbbb"]),
+            int(0)
+        );
+        committed(&mut state, &[b"SADD", b"t", b"m"]);
+        assert_eq!(state.memory_usage(), 29);
+        assert_eq!(
+            committed(&mut state, &[b"SREM", b"t", b"zzzzzzzzzz"]),
+            int(0)
+        );
+        // Rewrites are charged by what they add, not by their whole size.
+        committed(&mut state, &[b"SET", b"s", b"01234567890123"]);
+        assert_eq!(state.memory_usage(), 23);
+        committed(&mut state, &[b"HSET", b"h", b"a", b"123456"]);
+        assert_eq!(state.memory_usage(), 28);
+        committed(&mut state, &[b"SET", b"c", b"5"]);
+        assert_eq!(state.memory_usage(), 30);
+        assert_eq!(committed(&mut state, &[b"INCR", b"c"]), int(6));
+        // One more digit is one byte too many.
+        assert_eq!(committed_error(&mut state, &[b"INCRBY", b"c", b"5"]), oom);
+        // A key of another type is replaced, not added to.
+        committed(&mut state, &[b"SET", b"h", b"x"]);
+        assert_eq!(state.memory_usage(), 21);
+        let mut recount = state.clone();
+        recount.recompute_memory();
+        assert_eq!(recount.memory_usage(), state.memory_usage());
     }
 
     /// Run a command the way the raft path does: prepare, then apply. The
@@ -9701,22 +10296,35 @@ mod tests {
 
     #[test]
     fn set_option_matrix_and_expire_boundaries() {
-        // (arguments, expect_error_fragment) — every rejected combination
-        // must fail before any state changes.
+        // (arguments, the whole error) — every rejected combination must
+        // fail before any state changes, with the text Redis answers with.
+        let syntax = "ERR syntax error";
+        let invalid_expire = "ERR invalid expire time in 'set' command";
+        let not_integer = "ERR value is not an integer or out of range";
         let invalid: &[(&[&[u8]], &str)] = &[
-            (&[b"NX", b"XX"], "mutually exclusive"),
-            (&[b"XX", b"NX"], "mutually exclusive"),
-            (&[b"PX", b"100", b"EX", b"100"], "expiration options are"),
-            (&[b"EX", b"100", b"PX", b"100"], "expiration options are"),
-            (&[b"EX", b"100", b"EXAT", b"200"], "expiration options are"),
-            (&[b"PXAT", b"200", b"KEEPTTL"], "expiration options are"),
-            (&[b"EX", b"100", b"PXAT", b"200"], "expiration options are"),
-            (&[b"EX", b"0"], "must be positive"),
-            (&[b"PX", b"-5"], "ttl is invalid"),
-            (&[b"EX", b"abc"], "invalid"),
-            (&[b"EXAT", b"abc"], "invalid"),
-            (&[b"PXAT", b"-1"], "ttl is invalid"),
-            (&[b"PX", b"99999999999999999999"], "ttl is invalid"),
+            (&[b"NX", b"XX"], syntax),
+            (&[b"XX", b"NX"], syntax),
+            (&[b"NX", b"NX"], syntax),
+            (&[b"PX", b"100", b"EX", b"100"], syntax),
+            (&[b"EX", b"100", b"PX", b"100"], syntax),
+            (&[b"EX", b"100", b"EXAT", b"200"], syntax),
+            (&[b"PXAT", b"200", b"KEEPTTL"], syntax),
+            (&[b"EX", b"100", b"PXAT", b"200"], syntax),
+            (&[b"KEEPTTL", b"KEEPTTL"], syntax),
+            (&[b"EX"], syntax),
+            (&[b"PX"], syntax),
+            (&[b"FOO"], syntax),
+            (&[b"EX", b"0"], invalid_expire),
+            (&[b"PX", b"-5"], invalid_expire),
+            (&[b"PXAT", b"-1"], invalid_expire),
+            (&[b"EXAT", b"0"], invalid_expire),
+            (&[b"EXAT", b"9999999999999999"], invalid_expire),
+            (&[b"EX", b"9223372036854775807"], invalid_expire),
+            (&[b"PX", b"99999999999999999999"], not_integer),
+            (&[b"EX", b"abc"], not_integer),
+            (&[b"EXAT", b"abc"], not_integer),
+            (&[b"EX", b"+5"], not_integer),
+            (&[b"PX", b"05"], not_integer),
         ];
         for (options, fragment) in invalid {
             let mut state = StateMachine::default();
@@ -9733,9 +10341,9 @@ mod tests {
                 ))
                 .unwrap_err()
                 .to_string();
-            assert!(
-                error.contains(fragment),
-                "SET {options:?} must fail with {fragment:?}, got {error}"
+            assert_eq!(
+                error, *fragment,
+                "SET {options:?} must fail with {fragment:?}"
             );
             assert_eq!(
                 state.execute_request(command(&[b"GET", b"key"])).unwrap().1,
@@ -9743,14 +10351,6 @@ mod tests {
                 "failed SET must leave no trace for {options:?}"
             );
         }
-
-        // GET option duplication is rejected too.
-        let mut state = StateMachine::default();
-        let error = state
-            .execute_request(command(&[b"SET", b"key", b"value", b"GET", b"GET"]))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("duplicated"));
 
         // Legal combinations: (arguments, preexisting_key, expect_reply,
         // expect_pttl_after — None means no TTL, Some means PTTL returns a
@@ -10216,6 +10816,219 @@ mod tests {
     }
 
     #[test]
+    fn keys_rename_unlink_and_flush_answer_like_redis() {
+        let mut state = StateMachine::default();
+        let int = Frame::Integer;
+        let ok = Frame::simple_string("OK");
+        let bulk = Frame::bulk_string;
+        let no_such_key = "ERR no such key";
+        let arity = |name: &str| format!("ERR wrong number of arguments for '{name}' command");
+        committed(
+            &mut state,
+            &[
+                b"MSET", b"a", b"1", b"ab", b"2", b"abc", b"3", b"b", b"4", b"h:llo", b"5", b"a?c",
+                b"6", b"a[c", b"7", b"a-b", b"8",
+            ],
+        );
+        committed(&mut state, &[b"RPUSH", b"list", b"x"]);
+        // Every live key, in byte order.
+        assert_eq!(
+            committed(&mut state, &[b"KEYS", b"*"]),
+            Frame::Array(vec![
+                bulk("a"),
+                bulk("a-b"),
+                bulk("a?c"),
+                bulk("a[c"),
+                bulk("ab"),
+                bulk("abc"),
+                bulk("b"),
+                bulk("h:llo"),
+                bulk("list"),
+            ])
+        );
+        // The pattern rules, with what Redis answers for each.
+        let cases: &[(&[&[u8]], Vec<Frame>)] = &[
+            (
+                &[b"KEYS", b"a*"],
+                vec![
+                    bulk("a"),
+                    bulk("a-b"),
+                    bulk("a?c"),
+                    bulk("a[c"),
+                    bulk("ab"),
+                    bulk("abc"),
+                ],
+            ),
+            (
+                &[b"KEYS", b"a?c"],
+                vec![bulk("a?c"), bulk("a[c"), bulk("abc")],
+            ),
+            (&[b"KEYS", b"a[bc]"], vec![bulk("ab")]),
+            (&[b"KEYS", b"a[^b]"], vec![]),
+            (&[b"KEYS", b"a[a-c]"], vec![bulk("ab")]),
+            (&[b"KEYS", b"a[a-c-e]"], vec![bulk("ab")]),
+            (&[b"KEYS", b"a[b-a]"], vec![bulk("ab")]),
+            (&[b"KEYS", b"a[]"], vec![]),
+            (&[b"KEYS", b"a[]c"], vec![]),
+            (&[b"KEYS", b"a["], vec![]),
+            (&[b"KEYS", b"*[*"], vec![]),
+            (&[b"KEYS", b"h?:llo"], vec![]),
+            (&[b"KEYS", b"h\\:llo"], vec![bulk("h:llo")]),
+            (&[b"KEYS", b"a\\?c"], vec![bulk("a?c")]),
+            (&[b"KEYS", b"a\\x"], vec![]),
+            (&[b"KEYS", b"[a-"], vec![bulk("a")]),
+            (&[b"KEYS", b"[bc"], vec![bulk("b")]),
+            (&[b"KEYS", b"ab["], vec![]),
+            (&[b"KEYS", b"ab[c"], vec![bulk("abc")]),
+            (&[b"KEYS", b"a-b"], vec![bulk("a-b")]),
+            (&[b"KEYS", b"a[b"], vec![bulk("ab")]),
+            (
+                &[b"KEYS", b"a??"],
+                vec![bulk("a-b"), bulk("a?c"), bulk("a[c"), bulk("abc")],
+            ),
+            (&[b"KEYS", b"*-b"], vec![bulk("a-b")]),
+            (&[b"KEYS", b"a[^]"], vec![bulk("ab")]),
+            (&[b"KEYS", b""], vec![]),
+            (&[b"KEYS", b"a"], vec![bulk("a")]),
+            (
+                &[b"KEYS", b"**"],
+                vec![
+                    bulk("a"),
+                    bulk("a-b"),
+                    bulk("a?c"),
+                    bulk("a[c"),
+                    bulk("ab"),
+                    bulk("abc"),
+                    bulk("b"),
+                    bulk("h:llo"),
+                    bulk("list"),
+                ],
+            ),
+        ];
+        for (parts, expected) in cases {
+            assert_eq!(
+                committed(&mut state, parts),
+                Frame::Array(expected.clone()),
+                "{parts:?}"
+            );
+        }
+        assert_eq!(committed_error(&mut state, &[b"KEYS"]), arity("keys"));
+        assert_eq!(
+            committed_error(&mut state, &[b"KEYS", b"*", b"*"]),
+            arity("keys")
+        );
+        // An expired key is not listed, though it is still in the store.
+        committed(&mut state, &[b"SET", b"gone", b"v", b"PXAT", b"1"]);
+        state.advance_logical_time(2);
+        assert_eq!(
+            committed(&mut state, &[b"KEYS", b"g*"]),
+            Frame::Array(vec![])
+        );
+
+        // RENAME moves the value with its TTL, and the reply says so.
+        committed(&mut state, &[b"SET", b"t", b"1", b"EX", b"100"]);
+        assert_eq!(committed(&mut state, &[b"RENAME", b"t", b"u"]), ok);
+        assert_eq!(committed(&mut state, &[b"GET", b"u"]), bulk("1"));
+        assert_eq!(committed(&mut state, &[b"TTL", b"u"]), int(100));
+        assert_eq!(committed(&mut state, &[b"EXISTS", b"t"]), int(0));
+        assert_eq!(committed(&mut state, &[b"RENAME", b"list", b"u"]), ok);
+        assert_eq!(
+            committed(&mut state, &[b"TYPE", b"u"]),
+            Frame::simple_string("list")
+        );
+        // Renaming a key to itself changes nothing.
+        assert_eq!(committed(&mut state, &[b"RENAME", b"u", b"u"]), ok);
+        assert_eq!(committed(&mut state, &[b"RENAMENX", b"u", b"u"]), int(0));
+        assert_eq!(
+            committed(&mut state, &[b"TYPE", b"u"]),
+            Frame::simple_string("list")
+        );
+        // RENAMENX only moves into a free name.
+        assert_eq!(committed(&mut state, &[b"RENAMENX", b"u", b"z"]), int(1));
+        assert_eq!(committed(&mut state, &[b"EXISTS", b"u"]), int(0));
+        assert_eq!(committed(&mut state, &[b"RENAMENX", b"z", b"a"]), int(0));
+        assert_eq!(
+            committed(&mut state, &[b"TYPE", b"z"]),
+            Frame::simple_string("list")
+        );
+        assert_eq!(
+            committed(&mut state, &[b"TYPE", b"a"]),
+            Frame::simple_string("string")
+        );
+        // A missing source is the error, whatever the destination.
+        let missing_source: &[&[&[u8]]] = &[
+            &[b"RENAME", b"nope", b"y"],
+            &[b"RENAMENX", b"nope", b"y"],
+            &[b"RENAMENX", b"nope", b"a"],
+        ];
+        for parts in missing_source {
+            assert_eq!(committed_error(&mut state, parts), no_such_key, "{parts:?}");
+        }
+        assert_eq!(
+            committed_error(&mut state, &[b"RENAME", b"a"]),
+            arity("rename")
+        );
+        assert_eq!(
+            committed_error(&mut state, &[b"RENAMENX", b"a"]),
+            arity("renamenx")
+        );
+        // A WATCH on either name sees a rename.
+        let watched = state.key_versions(&[Bytes::from_static(b"a"), Bytes::from_static(b"free")]);
+        committed(&mut state, &[b"RENAME", b"a", b"free"]);
+        assert_ne!(
+            state.key_versions(&[Bytes::from_static(b"a"), Bytes::from_static(b"free")]),
+            watched
+        );
+
+        // UNLINK counts the keys it removed, each once.
+        committed(&mut state, &[b"SET", b"x", b"1"]);
+        assert_eq!(
+            committed(&mut state, &[b"UNLINK", b"x", b"ab", b"x"]),
+            int(2)
+        );
+        assert_eq!(committed(&mut state, &[b"UNLINK", b"nope"]), int(0));
+        assert_eq!(committed_error(&mut state, &[b"UNLINK"]), arity("unlink"));
+        assert_eq!(committed(&mut state, &[b"EXISTS", b"ab"]), int(0));
+
+        // FLUSHALL and FLUSHDB drop everything, with its TTLs and its size.
+        assert!(state.memory_usage() > 0);
+        let flushes: &[&[&[u8]]] = &[
+            &[b"FLUSHALL"],
+            &[b"FLUSHALL", b"ASYNC"],
+            &[b"FLUSHALL", b"SYNC"],
+            &[b"FLUSHDB"],
+            &[b"FLUSHDB", b"async"],
+        ];
+        for parts in flushes {
+            committed(&mut state, &[b"SET", b"k", b"v", b"EX", b"10"]);
+            assert_eq!(committed(&mut state, parts), ok, "{parts:?}");
+            assert_eq!(committed(&mut state, &[b"DBSIZE"]), int(0));
+            assert_eq!(state.memory_usage(), 0);
+            assert!(!state.expiration_due());
+        }
+        assert_eq!(
+            committed_error(&mut state, &[b"FLUSHALL", b"FOO"]),
+            "ERR syntax error"
+        );
+        assert_eq!(
+            committed_error(&mut state, &[b"FLUSHDB", b"FOO"]),
+            "ERR syntax error"
+        );
+        // Naming both modes is a syntax error; naming one twice is not.
+        assert_eq!(
+            committed_error(&mut state, &[b"FLUSHALL", b"ASYNC", b"SYNC"]),
+            "ERR syntax error"
+        );
+        assert_eq!(committed(&mut state, &[b"FLUSHDB", b"SYNC", b"sync"]), ok);
+        // The store works on after a flush, and the counter still matches a recount.
+        committed(&mut state, &[b"SET", b"after", b"v", b"PX", b"60000"]);
+        assert_eq!(committed(&mut state, &[b"DBSIZE"]), int(1));
+        let mut recount = state.clone();
+        recount.recompute_memory();
+        assert_eq!(recount.memory_usage(), state.memory_usage());
+    }
+
+    #[test]
     fn glob_matcher_supports_star_question_and_classes() {
         assert!(glob_match(b"*", b"anything"));
         assert!(glob_match(b"ben*", b"benchmark-key-1"));
@@ -10229,6 +11042,67 @@ mod tests {
         assert!(!glob_match(b"[^a-c]at", b"bat"));
         assert!(glob_match(b"\\*", b"*"));
         assert!(!glob_match(b"\\*", b"x"));
+        // Every rule above holds for a pattern after a star too.
+        assert!(glob_match(b"*[a-c]?", b"xxb1"));
+        assert!(!glob_match(b"*[a-c]?", b"xxd1"));
+        // A trailing backslash is a backslash, as in Redis.
+        assert!(glob_match(b"a\\\\", b"a\\"));
+        assert!(glob_match(b"a\\", b"a\\"));
+        assert!(!glob_match(b"a\\", b"a"));
+        // Many stars against text that does not match stay quick.
+        let needles = b"*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
+        assert!(!glob_match(needles, &[b'a'; 64]));
+        let mut ending = vec![b'a'; 15];
+        ending.push(b'b');
+        assert!(glob_match(needles, &ending));
+        assert!(!glob_match(needles, b""));
+        assert!(glob_match(b"****************", b"anything at all"));
+    }
+
+    #[test]
+    fn integer_arguments_are_read_the_way_redis_reads_them() {
+        let mut state = StateMachine::default();
+        let not_integer = "ERR value is not an integer or out of range";
+        let out_of_range = "ERR value is out of range, must be positive";
+        let invalid: &[(&[&[u8]], &str)] = &[
+            (&[b"EXPIRE", b"k", b"+5"], not_integer),
+            (&[b"EXPIRE", b"k", b"05"], not_integer),
+            (&[b"PEXPIRE", b"k", b"-0"], not_integer),
+            (&[b"EXPIREAT", b"k", b"1.5"], not_integer),
+            (&[b"LINDEX", b"k", b"+1"], not_integer),
+            (&[b"LINDEX", b"k", b"01"], not_integer),
+            (&[b"LRANGE", b"k", b"0", b"+2"], not_integer),
+            (&[b"LREM", b"k", b"+1", b"a"], not_integer),
+            (&[b"LSET", b"k", b"-0", b"a"], not_integer),
+            (&[b"LTRIM", b"k", b"01", b"-1"], not_integer),
+            (&[b"LPOP", b"k", b"-1"], out_of_range),
+            (&[b"LPOP", b"k", b"+1"], out_of_range),
+            (&[b"LPOP", b"k", b"01"], out_of_range),
+            (&[b"LPOP", b"k", b"x"], out_of_range),
+            (&[b"RPOP", b"k", b"-5"], out_of_range),
+            (&[b"SPOP", b"k", b"-1"], out_of_range),
+            (&[b"SPOP", b"k", b"x"], out_of_range),
+        ];
+        for (parts, expected) in invalid {
+            assert_eq!(committed_error(&mut state, parts), *expected, "{parts:?}");
+        }
+        // Zero is a count: an empty reply, not an error.
+        committed(&mut state, &[b"RPUSH", b"k", b"a"]);
+        committed(&mut state, &[b"SADD", b"s", b"a"]);
+        assert_eq!(
+            committed(&mut state, &[b"LPOP", b"k", b"0"]),
+            Frame::Array(vec![])
+        );
+        assert_eq!(
+            committed(&mut state, &[b"SPOP", b"s", b"0"]),
+            Frame::Array(vec![])
+        );
+        // And an expiration in the past deletes the key, as EXPIRE goes.
+        assert_eq!(
+            committed(&mut state, &[b"EXPIRE", b"k", b"-1"]),
+            Frame::Integer(1)
+        );
+        assert_eq!(committed(&mut state, &[b"EXISTS", b"k"]), Frame::Integer(0));
     }
 
     #[test]
@@ -10284,34 +11158,198 @@ mod tests {
     }
 
     #[test]
-    fn setex_setnx_rewrite_into_set_options() {
+    fn setnx_setex_psetex_and_getset_answer_like_redis() {
         let mut state = StateMachine::default();
+        let int = Frame::Integer;
+        let ok = Frame::simple_string("OK");
+        let bulk = Frame::bulk_string;
+        // SETNX answers 1 or 0. It used to answer OK or nil, like SET NX.
+        assert_eq!(committed(&mut state, &[b"SETNX", b"a", b"1"]), int(1));
+        assert_eq!(committed(&mut state, &[b"SETNX", b"a", b"2"]), int(0));
+        assert_eq!(committed(&mut state, &[b"GET", b"a"]), bulk("1"));
+        committed(&mut state, &[b"RPUSH", b"l", b"1"]);
+        assert_eq!(committed(&mut state, &[b"SETNX", b"l", b"2"]), int(0));
         assert_eq!(
-            state
-                .execute_request(command(&[b"SETEX", b"k", b"60", b"v"]))
-                .unwrap()
-                .1,
-            Frame::simple_string("OK")
+            committed(&mut state, &[b"TYPE", b"l"]),
+            Frame::simple_string("list")
         );
-        let entry = state.values.get(&Bytes::from_static(b"k")).unwrap();
-        assert!(entry.expire_at.is_some());
+
+        // SET GET hands back the old value, or nil, and reads it before
+        // anything else: a key of another type fails there, NX or not.
         assert_eq!(
-            state
-                .execute_request(command(&[b"SETNX", b"k", b"other"]))
-                .unwrap()
-                .1,
+            committed(&mut state, &[b"SET", b"a", b"3", b"GET"]),
+            bulk("1")
+        );
+        assert_eq!(
+            committed(&mut state, &[b"SET", b"fresh", b"3", b"GET"]),
             Frame::Null
         );
         assert_eq!(
-            state.execute_request(command(&[b"GET", b"k"])).unwrap().1,
-            Frame::bulk_string("v")
+            committed_error(&mut state, &[b"SET", b"l", b"9", b"GET"]),
+            WRONG_TYPE
         );
         assert_eq!(
-            state
-                .execute_request(command(&[b"SETNX", b"fresh", b"first"]))
-                .unwrap()
-                .1,
-            Frame::simple_string("OK")
+            committed_error(&mut state, &[b"SET", b"l", b"9", b"GET", b"NX"]),
+            WRONG_TYPE
+        );
+        assert_eq!(
+            committed(&mut state, &[b"TYPE", b"l"]),
+            Frame::simple_string("list")
+        );
+        assert_eq!(
+            committed(&mut state, &[b"SET", b"a", b"9", b"GET", b"NX"]),
+            bulk("3")
+        );
+        assert_eq!(committed(&mut state, &[b"GET", b"a"]), bulk("3"));
+        // Without GET another type is simply replaced.
+        assert_eq!(committed(&mut state, &[b"SET", b"l", b"9", b"XX"]), ok);
+        assert_eq!(
+            committed(&mut state, &[b"TYPE", b"l"]),
+            Frame::simple_string("string")
+        );
+        assert_eq!(
+            committed(&mut state, &[b"SET", b"a", b"4", b"GET", b"GET"]),
+            bulk("3")
+        );
+
+        // A deadline in the past sets the key, and it is gone at once.
+        assert_eq!(
+            committed(&mut state, &[b"SET", b"gone", b"v", b"PXAT", b"1"]),
+            ok
+        );
+        state.advance_logical_time(2);
+        assert_eq!(committed(&mut state, &[b"EXISTS", b"gone"]), int(0));
+        assert_eq!(
+            committed(&mut state, &[b"SET", b"gone", b"v", b"EXAT", b"1"]),
+            ok
+        );
+        state.advance_logical_time(1_001);
+        assert_eq!(committed(&mut state, &[b"EXISTS", b"gone"]), int(0));
+        assert_eq!(
+            committed(
+                &mut state,
+                &[b"SET", b"kept", b"v", b"PXAT", b"9223372036854775807"]
+            ),
+            ok
+        );
+        assert_eq!(committed(&mut state, &[b"EXISTS", b"kept"]), int(1));
+
+        // SETEX and PSETEX name themselves in the expire error.
+        assert_eq!(committed(&mut state, &[b"SETEX", b"s", b"10", b"v"]), ok);
+        assert_eq!(committed(&mut state, &[b"TTL", b"s"]), int(10));
+        assert_eq!(committed(&mut state, &[b"PSETEX", b"p", b"5000", b"v"]), ok);
+        assert_eq!(committed(&mut state, &[b"PTTL", b"p"]), int(5000));
+        let invalid: &[(&[&[u8]], &str)] = &[
+            (
+                &[b"SETEX", b"s", b"0", b"v"],
+                "ERR invalid expire time in 'setex' command",
+            ),
+            (
+                &[b"SETEX", b"s", b"-1", b"v"],
+                "ERR invalid expire time in 'setex' command",
+            ),
+            (
+                &[b"SETEX", b"s", b"x", b"v"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[b"SETEX", b"s", b"+5", b"v"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[b"SETEX", b"s", b"9223372036854775807", b"v"],
+                "ERR invalid expire time in 'setex' command",
+            ),
+            (
+                &[b"SETEX", b"s", b"1"],
+                "ERR wrong number of arguments for 'setex' command",
+            ),
+            (
+                &[b"PSETEX", b"p", b"0", b"v"],
+                "ERR invalid expire time in 'psetex' command",
+            ),
+            (
+                &[b"PSETEX", b"p", b"x", b"v"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[b"PSETEX", b"p", b"v"],
+                "ERR wrong number of arguments for 'psetex' command",
+            ),
+            (
+                &[b"SETNX", b"a"],
+                "ERR wrong number of arguments for 'setnx' command",
+            ),
+            (
+                &[b"SETNX", b"a", b"b", b"c"],
+                "ERR wrong number of arguments for 'setnx' command",
+            ),
+            (
+                &[b"GETSET", b"a"],
+                "ERR wrong number of arguments for 'getset' command",
+            ),
+        ];
+        for (parts, expected) in invalid {
+            assert_eq!(committed_error(&mut state, parts), *expected, "{parts:?}");
+        }
+        assert_eq!(committed(&mut state, &[b"TTL", b"s"]), int(10));
+        // SETEX replaces a key of another type, like SET does.
+        committed(&mut state, &[b"RPUSH", b"l2", b"1"]);
+        assert_eq!(committed(&mut state, &[b"SETEX", b"l2", b"10", b"v"]), ok);
+        assert_eq!(
+            committed(&mut state, &[b"TYPE", b"l2"]),
+            Frame::simple_string("string")
+        );
+
+        // GETSET hands back the old value and drops the TTL.
+        assert_eq!(
+            committed(&mut state, &[b"GETSET", b"g", b"hello"]),
+            Frame::Null
+        );
+        assert_eq!(committed(&mut state, &[b"APPEND", b"g", b"world"]), int(10));
+        assert_eq!(
+            committed(&mut state, &[b"GETSET", b"g", b"bye"]),
+            bulk("helloworld")
+        );
+        assert_eq!(committed(&mut state, &[b"GET", b"g"]), bulk("bye"));
+        committed(&mut state, &[b"SET", b"g", b"1", b"EX", b"100"]);
+        assert_eq!(committed(&mut state, &[b"GETSET", b"g", b"2"]), bulk("1"));
+        assert_eq!(committed(&mut state, &[b"TTL", b"g"]), int(-1));
+        assert_eq!(committed(&mut state, &[b"GET", b"l2"]), bulk("v"));
+        committed(&mut state, &[b"RPUSH", b"m", b"1"]);
+        assert_eq!(
+            committed_error(&mut state, &[b"GETSET", b"m", b"3"]),
+            WRONG_TYPE
+        );
+
+        // MGET reads a key of another type as missing.
+        assert_eq!(
+            committed(&mut state, &[b"MGET", b"g", b"m", b"missing"]),
+            Frame::Array(vec![bulk("2"), Frame::Null, Frame::Null])
+        );
+
+        // A replica applying the same operations answers the same.
+        let (operation, _) = state
+            .prepare_request(command(&[b"GETSET", b"g", b"3"]))
+            .unwrap();
+        let mut replica = state.clone();
+        assert_eq!(
+            replica.apply(operation.expect("GETSET replicates")),
+            ApplyResult::Response(bulk("2"))
+        );
+        let (operation, _) = state
+            .prepare_request(command(&[b"SETNX", b"g", b"x"]))
+            .unwrap();
+        assert!(
+            operation.is_none(),
+            "a key that is there leaves nothing to replicate"
+        );
+        let (operation, _) = state
+            .prepare_request(command(&[b"SETNX", b"new", b"x"]))
+            .unwrap();
+        assert_eq!(
+            replica.apply(operation.expect("SETNX replicates")),
+            ApplyResult::Response(int(1))
         );
     }
 
@@ -12684,7 +13722,7 @@ mod tests {
                     b"5".to_vec(),
                     b"WAT".to_vec(),
                 ],
-                "ERR wrong number of arguments for 'EXPIRE' command",
+                "ERR wrong number of arguments for 'expire' command",
             ),
             (
                 vec![
@@ -12692,7 +13730,7 @@ mod tests {
                     b"a".to_vec(),
                     b"9223372036854775807".to_vec(),
                 ],
-                "ERR invalid expire time in 'EXPIRE' command",
+                "ERR invalid expire time in 'expire' command",
             ),
         ] {
             let request =
