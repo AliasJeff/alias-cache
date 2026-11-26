@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::collections::{ArrayHash, ArraySet, DeterministicRng, SortedSet};
 use crate::error::{Error, Result};
-use crate::protocol::{Frame, Request};
+use crate::protocol::{Frame, Request, format_double};
 
 pub type ClientRequestId = u128;
 
@@ -7062,11 +7062,11 @@ fn parse_score(value: &Bytes) -> Result<i64> {
 }
 
 fn format_score(score: i64) -> Bytes {
-    Bytes::from(score_as_f64(score).to_string())
+    Bytes::from(format_double(score_as_f64(score)))
 }
 
 fn score_frame(score: f64) -> Frame {
-    Frame::bulk_string(score.to_string())
+    Frame::bulk_string(format_double(score))
 }
 
 fn score_as_f64(score: i64) -> f64 {

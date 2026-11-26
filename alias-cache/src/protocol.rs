@@ -263,24 +263,55 @@ impl Frame {
     }
 }
 
-fn format_double(value: f64) -> String {
+/// A double the way Redis prints one: `%.17g` with the trailing zeros
+/// gone, so `0.1` reads back `0.10000000000000001`, a whole `1e16` stays
+/// `10000000000000000`, and the exponent form keeps its sign and two digits.
+pub fn format_double(value: f64) -> String {
     if value.is_nan() {
-        "nan".to_string()
-    } else if value.is_infinite() {
-        if value.is_sign_negative() {
+        return "nan".to_string();
+    }
+    if value.is_infinite() {
+        return if value.is_sign_negative() {
             "-inf".to_string()
         } else {
             "inf".to_string()
-        }
-    } else if value == 0.0 {
-        if value.is_sign_negative() {
+        };
+    }
+    if value == 0.0 {
+        return if value.is_sign_negative() {
             "-0".to_string()
         } else {
             "0".to_string()
+        };
+    }
+    let sign = if value.is_sign_negative() { "-" } else { "" };
+    // Seventeen significant digits, as `1.0000000000000000e20`.
+    let scientific = format!("{:.16e}", value.abs());
+    let (mantissa, exponent) = scientific.split_once('e').expect("{:e} writes an exponent");
+    let digits = mantissa.replace('.', "");
+    let exponent: i32 = exponent.parse().expect("{:e} writes an integer exponent");
+    let text = if !(-4..17).contains(&exponent) {
+        let kept = digits.trim_end_matches('0');
+        let mantissa = match kept.len() {
+            1 => kept.to_string(),
+            _ => format!("{}.{}", &kept[..1], &kept[1..]),
+        };
+        format!(
+            "{mantissa}e{}{:02}",
+            if exponent < 0 { '-' } else { '+' },
+            exponent.unsigned_abs()
+        )
+    } else if exponent >= 0 {
+        let split = exponent as usize + 1;
+        match digits[split..].trim_end_matches('0') {
+            "" => digits[..split].to_string(),
+            fraction => format!("{}.{}", &digits[..split], fraction),
         }
     } else {
-        value.to_string()
-    }
+        let zeros = exponent.unsigned_abs() as usize - 1;
+        format!("0.{}{}", "0".repeat(zeros), digits.trim_end_matches('0'))
+    };
+    format!("{sign}{text}")
 }
 
 fn encode_line(prefix: u8, value: &[u8], output: &mut BytesMut) -> Result<()> {
@@ -886,6 +917,53 @@ mod tests {
 
     fn decode(input: &[u8]) -> Result<Vec<Frame>> {
         Decoder::new(ProtocolLimits::default()).push(input)
+    }
+
+    #[test]
+    fn doubles_print_the_way_redis_prints_them() {
+        // Every line is what `ZSCORE` answers for that number.
+        let cases: &[(f64, &str)] = &[
+            (0.0, "0"),
+            (-0.0, "-0"),
+            (f64::INFINITY, "inf"),
+            (f64::NEG_INFINITY, "-inf"),
+            (1.0, "1"),
+            (-1.0, "-1"),
+            (100.0, "100"),
+            (2.5, "2.5"),
+            (123.456, "123.456"),
+            (0.1, "0.10000000000000001"),
+            (0.3, "0.29999999999999999"),
+            (0.7, "0.69999999999999996"),
+            (1.1, "1.1000000000000001"),
+            (2.1, "2.1000000000000001"),
+            (99.99, "99.989999999999995"),
+            (0.000123456789, "0.000123456789"),
+            (0.0001, "0.0001"),
+            (0.00001, "1.0000000000000001e-05"),
+            (1e-7, "9.9999999999999995e-08"),
+            (123456789012345.6, "123456789012345.59"),
+            (1e15, "1000000000000000"),
+            (1e16, "10000000000000000"),
+            (1e17, "1e+17"),
+            (123456789012345678.0, "1.2345678901234568e+17"),
+            (6.02e23, "6.02e+23"),
+            (1e20, "1e+20"),
+            (1e308, "1e+308"),
+            (f64::MAX, "1.7976931348623157e+308"),
+            (5e-324, "4.9406564584124654e-324"),
+            (-9223372036854775808.0, "-9.2233720368547758e+18"),
+        ];
+        for (value, printed) in cases {
+            assert_eq!(format_double(*value), *printed, "{value:e}");
+            // What comes back still reads as the same number.
+            assert_eq!(
+                printed.parse::<f64>().unwrap().to_bits(),
+                value.to_bits(),
+                "{printed}"
+            );
+        }
+        assert_eq!(format_double(f64::NAN), "nan");
     }
 
     #[test]
