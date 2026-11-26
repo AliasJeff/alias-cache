@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fmt::Write as _;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -129,10 +128,16 @@ const COMMANDS: &[(&[u8], usize, usize, bool)] = &[
     (b"BITCOUNT", 2, 5, false),
     (b"BITPOS", 3, 6, false),
     (b"BITOP", 4, ANY_ARGS, true),
-    (b"BF.RESERVE", 4, 4, true),
+    (b"BF.RESERVE", 4, 7, true),
     (b"BF.ADD", 3, 3, true),
+    (b"BF.MADD", 3, ANY_ARGS, true),
+    (b"BF.INSERT", 4, ANY_ARGS, true),
     (b"BF.EXISTS", 3, 3, false),
+    (b"BF.MEXISTS", 3, ANY_ARGS, false),
     (b"BF.INFO", 2, 3, false),
+    (b"BF.CARD", 2, 2, false),
+    (b"BF.SCANDUMP", 3, 3, false),
+    (b"BF.LOADCHUNK", 4, 4, true),
     (b"XADD", 5, ANY_ARGS, true),
     (b"XLEN", 2, 2, false),
     (b"XRANGE", 4, ANY_ARGS, false),
@@ -218,6 +223,9 @@ pub enum Value {
     List(VecDeque<Bytes>),
     Set(Box<ArraySet>),
     SortedSet(Box<SortedSet>),
+    /// A RedisBloom-style scalable filter. `BloomFilter` above is the
+    /// layout filters written before it had: those still load and answer.
+    ScalableBloom(Box<ScalableBloom>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -429,6 +437,36 @@ pub enum Operation {
         key: Bytes,
         trim: StreamTrim,
     },
+    /// BF.RESERVE.
+    BloomCreate {
+        key: Bytes,
+        spec: BloomSpec,
+    },
+    /// BF.ADD, BF.MADD and BF.INSERT: add every item, creating the filter
+    /// from `create` when the key is missing. BF.ADD alone wants a single
+    /// integer back, hence `single`.
+    BloomAddMany {
+        key: Bytes,
+        items: Vec<Bytes>,
+        create: Option<BloomSpec>,
+        single: bool,
+    },
+    /// BF.LOADCHUNK.
+    BloomLoadChunk {
+        key: Bytes,
+        iterator: i64,
+        data: Bytes,
+    },
+}
+
+/// The filter to create when a bloom key is missing.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BloomSpec {
+    /// As its `f64` bits, so the struct stays comparable.
+    error_rate: u64,
+    capacity: u64,
+    expansion: u32,
+    non_scaling: bool,
 }
 
 /// How a trim decides which entries go.
@@ -481,6 +519,9 @@ impl Operation {
             | Self::BitmapOp { .. }
             | Self::BloomReserve { .. }
             | Self::BloomAdd { .. }
+            | Self::BloomCreate { .. }
+            | Self::BloomAddMany { .. }
+            | Self::BloomLoadChunk { .. }
             | Self::StreamAdd { .. }
             | Self::StreamDelete { .. }
             | Self::StreamTrim { .. }
@@ -521,6 +562,9 @@ impl Operation {
             | Self::BitmapOp { .. }
             | Self::BloomReserve { .. }
             | Self::BloomAdd { .. }
+            | Self::BloomCreate { .. }
+            | Self::BloomAddMany { .. }
+            | Self::BloomLoadChunk { .. }
             | Self::StreamAdd { .. }
             | Self::StreamDelete { .. }
             | Self::StreamTrim { .. }
@@ -670,45 +714,658 @@ fn request_memory_bytes(request: &Request) -> u64 {
         .sum()
 }
 
-/// Largest capacity BF.RESERVE accepts; the filter is allocated in full
-/// up front, so the bound keeps one command from allocating without limit.
-const MAX_BLOOM_CAPACITY: u64 = 100_000_000;
+/// Largest capacity one layer is sized for. A filter is allocated in
+/// full up front, so the bound keeps one command from allocating without
+/// limit.
+const MAX_BLOOM_CAPACITY: u64 = 1 << 30;
+const MAX_BLOOM_EXPANSION: u32 = 32_768;
 
-/// Default capacity for BF.ADD on an unreserved key.
-const DEFAULT_BF_CAPACITY: u64 = 1_024;
-/// Default error-rate numerator over 1,000 (i.e. one percent).
-const DEFAULT_BF_ERROR_NUMERATOR: u32 = 10;
+/// The filter BF.ADD creates for a missing key: 100 items at one percent,
+/// doubling.
+const DEFAULT_BLOOM_CAPACITY: u64 = 100;
+const DEFAULT_BLOOM_ERROR: f64 = 0.01;
+const DEFAULT_BLOOM_EXPANSION: u32 = 2;
+/// Every layer after the first is sized for half the error rate of the
+/// one before, so the whole chain keeps the requested rate.
+const BLOOM_TIGHTENING: f64 = 0.5;
+/// Error rates above this are accepted but sized as this.
+const BLOOM_ERROR_CAP: f64 = 0.25;
+/// RedisBloom's seed for the first of an item's two hash passes.
+const BLOOM_HASH_SEED: u64 = 0xc6a4_a793_5bd1_e995;
+/// Bytes one BF.SCANDUMP call hands back at most.
+const BLOOM_DUMP_CHUNK: usize = 16 * 1024 * 1024;
+/// What a layer's own fields count for in the memory counter, on top
+/// of its bitmap.
+const BLOOM_LAYER_BYTES: u64 = 16;
 
-/// Bits required for `capacity` items at an error rate of
-/// `numerator / 1000` (capped to sane bounds).
-fn bloom_bit_count(capacity: u64, error_rate_numerator: u32) -> u64 {
-    let numerator = error_rate_numerator.clamp(1, 500) as f64;
-    let p = numerator / 1_000.0;
-    let capacity = capacity.max(1) as f64;
-    let bits = -capacity * p.ln() / (2.0_f64.ln() * 2.0_f64.ln());
-    (bits.ceil() as u64).max(8)
+const BLOOM_CREATE_FAILED: &str = "ERR could not create filter";
+const BLOOM_INSERT_FAILED: &str = "ERR problem inserting into filter";
+const BLOOM_FULL: &str = "ERR non scaling filter is full";
+const BLOOM_BAD_DUMP: &str = "ERR received bad data";
+const BLOOM_BAD_OFFSET: &str = "ERR invalid offset - no link found";
+const BLOOM_BIG_CHUNK: &str = "ERR invalid chunk - Too big for current filter";
+const NOT_FOUND: &str = "ERR not found";
+
+type BloomResult<T> = std::result::Result<T, &'static str>;
+
+/// A RedisBloom-style scalable filter: layers that grow as they fill. A
+/// lookup asks every layer; an add goes to the newest, which is replaced
+/// by a larger one once full.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScalableBloom {
+    layers: Vec<BloomLayer>,
+    /// Items the filter judged new over its lifetime.
+    items: u64,
+    /// How many times larger each new layer is than the one before.
+    growth: u32,
+    /// Never add layers: adding to a full filter fails instead.
+    non_scaling: bool,
 }
 
-/// Hash functions per item for the same error rate.
-fn bloom_hash_count(error_rate_numerator: u32) -> u8 {
-    let numerator = error_rate_numerator.clamp(1, 500) as f64;
-    let p = numerator / 1_000.0;
-    let k = (2.0_f64.ln() / p.ln()).round();
-    k.clamp(1.0, 16.0) as u8
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BloomLayer {
+    bitmap: Vec<u8>,
+    /// Items the layer is sized for.
+    capacity: u64,
+    /// Items added to it.
+    size: u64,
+    /// False positive rate the layer is sized for.
+    error: f64,
+    /// Bits per item it was sized with.
+    bits_per_item: f64,
+    hashes: u32,
+    /// Bits in the bitmap, a multiple of 64.
+    bits: u64,
+    /// The hash family the bitmap was filled with.
+    hash: BloomHash,
 }
 
-/// Deterministic double hash over an item: FNV-1a 64 with two distinct
-/// offset bases. Every replica derives identical bit indexes.
-fn bloom_hash(item: &Bytes, m: u64) -> (u64, u64) {
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h2: u64 = 0x6c62_272e_07bb_0142;
-    for byte in item {
-        h1 ^= u64::from(*byte);
-        h1 = h1.wrapping_mul(0x100_0000_01b3);
-        h2 ^= u64::from(*byte);
-        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+enum BloomHash {
+    /// RedisBloom's: two MurmurHash64A passes.
+    #[default]
+    Murmur,
+    /// The FNV pair filters written before this layout used.
+    Legacy,
+}
+
+// Floats are never NaN here (every rate is checked), so they compare by bits.
+impl PartialEq for BloomLayer {
+    fn eq(&self, other: &Self) -> bool {
+        self.bitmap == other.bitmap
+            && self.capacity == other.capacity
+            && self.size == other.size
+            && self.error.to_bits() == other.error.to_bits()
+            && self.bits_per_item.to_bits() == other.bits_per_item.to_bits()
+            && self.hashes == other.hashes
+            && self.bits == other.bits
+            && self.hash == other.hash
     }
-    (h1 % m, h2 % m)
+}
+impl Eq for BloomLayer {}
+
+impl PartialEq for ScalableBloom {
+    fn eq(&self, other: &Self) -> bool {
+        self.layers == other.layers
+            && self.items == other.items
+            && self.growth == other.growth
+            && self.non_scaling == other.non_scaling
+    }
+}
+impl Eq for ScalableBloom {}
+
+impl ScalableBloom {
+    fn new(capacity: u64, error_rate: f64, expansion: u32, non_scaling: bool) -> BloomResult<Self> {
+        // EXPANSION 0 means NONSCALING, as in Redis.
+        let non_scaling = non_scaling || expansion == 0;
+        // A scalable filter halves the requested rate up front; the
+        // layers after the first tighten further.
+        let first_error = if non_scaling {
+            error_rate
+        } else {
+            error_rate * BLOOM_TIGHTENING
+        };
+        let layer = BloomLayer::new(capacity, first_error)?;
+        let mut layers = Vec::new();
+        layers
+            .try_reserve_exact(1)
+            .map_err(|_| BLOOM_CREATE_FAILED)?;
+        layers.push(layer);
+        Ok(Self {
+            layers,
+            items: 0,
+            growth: expansion,
+            non_scaling,
+        })
+    }
+
+    /// Whether the item may have been added. It never says no to one
+    /// that was.
+    fn contains(&self, item: &[u8]) -> bool {
+        self.layers.iter().rev().any(|layer| layer.contains(item))
+    }
+
+    /// Add an item: `true` when it was new, `false` when the filter
+    /// already had it.
+    fn add(&mut self, item: &[u8]) -> BloomResult<bool> {
+        // Every layer answers first: an item of an older layer must not
+        // land in the newest one a second time.
+        if self.contains(item) {
+            return Ok(false);
+        }
+        if self.is_full() {
+            let Some(capacity) = self.next_capacity() else {
+                return Err(BLOOM_FULL);
+            };
+            let current = self.layers.last().expect("a filter has a layer");
+            let error = current.error * BLOOM_TIGHTENING;
+            if capacity == 0 || !error.is_finite() || error <= 0.0 {
+                return Err(BLOOM_INSERT_FAILED);
+            }
+            let next = BloomLayer::new(capacity, error)?;
+            self.layers
+                .try_reserve(1)
+                .map_err(|_| BLOOM_INSERT_FAILED)?;
+            self.layers.push(next);
+        }
+        let layer = self.layers.last_mut().expect("a filter has a layer");
+        let added = layer.insert(item);
+        if added {
+            layer.size += 1;
+            self.items += 1;
+        }
+        Ok(added)
+    }
+
+    /// Whether the next new item opens a layer.
+    fn is_full(&self) -> bool {
+        self.layers.iter().all(|layer| layer.size >= layer.capacity)
+    }
+
+    /// The capacity of the layer that would open next: `None` for a filter
+    /// that cannot grow. A layer carried over from the older layout has no
+    /// capacity of its own, so the first new layer starts at the default.
+    fn next_capacity(&self) -> Option<u64> {
+        if self.non_scaling {
+            return None;
+        }
+        let current = self.layers.last().expect("a filter has a layer");
+        Some(if current.capacity == 0 {
+            DEFAULT_BLOOM_CAPACITY
+        } else {
+            current
+                .capacity
+                .checked_mul(u64::from(self.growth))
+                .unwrap_or(u64::MAX)
+                .min(MAX_BLOOM_CAPACITY)
+        })
+    }
+
+    /// Bytes the layers' bitmaps take.
+    fn bitmap_bytes(&self) -> usize {
+        self.layers.iter().map(|layer| layer.bitmap.len()).sum()
+    }
+
+    /// Items every layer is sized for, together.
+    fn capacity(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|layer| layer.capacity)
+            .fold(0, u64::saturating_add)
+    }
+
+    /// The header BF.SCANDUMP starts with: the shape of the filter and
+    /// one link per layer, in RedisBloom's layout.
+    fn dump_header(&self) -> Bytes {
+        let mut out = Vec::with_capacity(20 + 53 * self.layers.len());
+        out.extend_from_slice(&self.items.to_ne_bytes());
+        out.extend_from_slice(&(self.layers.len() as u32).to_ne_bytes());
+        // RedisBloom's option bits: no rounding, 64-bit words, and no
+        // scaling when the filter cannot grow.
+        let options = 1 | 4 | (u32::from(self.non_scaling) * 8);
+        out.extend_from_slice(&options.to_ne_bytes());
+        out.extend_from_slice(&self.growth.to_ne_bytes());
+        for layer in &self.layers {
+            out.extend_from_slice(&(layer.bitmap.len() as u64).to_ne_bytes());
+            out.extend_from_slice(&layer.bits.to_ne_bytes());
+            out.extend_from_slice(&layer.size.to_ne_bytes());
+            out.extend_from_slice(&layer.error.to_ne_bytes());
+            out.extend_from_slice(&layer.bits_per_item.to_ne_bytes());
+            out.extend_from_slice(&layer.hashes.to_ne_bytes());
+            out.extend_from_slice(&layer.capacity.to_ne_bytes());
+            out.push(0);
+        }
+        Bytes::from(out)
+    }
+
+    /// Rebuild a filter from a BF.SCANDUMP header. The chunk offsets
+    /// assume bitmaps laid out as 64-bit words, so that is required;
+    /// the recorded byte count is not (RedisBloom counts struct
+    /// overhead into it).
+    fn from_dump_header(data: &[u8]) -> BloomResult<Self> {
+        const LINK: usize = 53;
+        let bad = |_| BLOOM_BAD_DUMP;
+        if data.len() < 20 {
+            return Err(BLOOM_BAD_DUMP);
+        }
+        let items = u64::from_ne_bytes(data[0..8].try_into().expect("eight bytes"));
+        let layer_count = u32::from_ne_bytes(data[8..12].try_into().expect("four bytes"));
+        let options = u32::from_ne_bytes(data[12..16].try_into().expect("four bytes"));
+        let growth = u32::from_ne_bytes(data[16..20].try_into().expect("four bytes"));
+        let layer_count = layer_count as usize;
+        if layer_count == 0 || data.len() != 20 + LINK * layer_count || options & 4 == 0 {
+            return Err(BLOOM_BAD_DUMP);
+        }
+        let mut layers = Vec::new();
+        layers
+            .try_reserve_exact(layer_count)
+            .map_err(|_| BLOOM_BAD_DUMP)?;
+        for link in data[20..].chunks_exact(LINK) {
+            let read_u64 =
+                |at: usize| u64::from_ne_bytes(link[at..at + 8].try_into().expect("eight bytes"));
+            let read_f64 =
+                |at: usize| f64::from_ne_bytes(link[at..at + 8].try_into().expect("eight bytes"));
+            let bits = read_u64(8);
+            let size = read_u64(16);
+            let error = read_f64(24);
+            let bits_per_item = read_f64(32);
+            let hashes = u32::from_ne_bytes(link[40..44].try_into().expect("four bytes"));
+            let capacity = read_u64(44);
+            if bits == 0
+                || bits % 64 != 0
+                || hashes == 0
+                || !error.is_finite()
+                || error <= 0.0
+                || error >= 1.0
+                || !bits_per_item.is_finite()
+                || bits_per_item <= 0.0
+            {
+                return Err(BLOOM_BAD_DUMP);
+            }
+            let bytes = usize::try_from(bits / 8).map_err(bad)?;
+            let mut bitmap = Vec::new();
+            bitmap
+                .try_reserve_exact(bytes)
+                .map_err(|_| BLOOM_BAD_DUMP)?;
+            bitmap.resize(bytes, 0);
+            layers.push(BloomLayer {
+                bitmap,
+                capacity,
+                size,
+                error,
+                bits_per_item,
+                hashes,
+                bits,
+                hash: BloomHash::Murmur,
+            });
+        }
+        Ok(Self {
+            layers,
+            items,
+            growth,
+            non_scaling: options & 8 != 0,
+        })
+    }
+
+    /// One BF.SCANDUMP step: the header for iterator 0, then up to
+    /// `BLOOM_DUMP_CHUNK` bytes of the bitmaps per call. An iterator of
+    /// 0 with no data means the walk is over.
+    fn scan_dump(&self, iterator: i64) -> BloomResult<(i64, Bytes)> {
+        if iterator == 0 {
+            return Ok((1, self.dump_header()));
+        }
+        let Some(position) = iterator
+            .checked_sub(1)
+            .and_then(|position| usize::try_from(position).ok())
+        else {
+            return Ok((0, Bytes::new()));
+        };
+        let mut seek = 0_usize;
+        for layer in &self.layers {
+            // A layer filled with the older hash cannot round-trip
+            // through a format every reader interprets the RedisBloom way.
+            if layer.hash != BloomHash::Murmur {
+                return Err(BLOOM_BAD_DUMP);
+            }
+            let Some(end) = seek.checked_add(layer.bitmap.len()) else {
+                return Ok((0, Bytes::new()));
+            };
+            if position < end {
+                let offset = position - seek;
+                let stop = offset
+                    .saturating_add(BLOOM_DUMP_CHUNK)
+                    .min(layer.bitmap.len());
+                let next = i64::try_from(seek + stop)
+                    .ok()
+                    .and_then(|next| next.checked_add(1));
+                return match next {
+                    Some(next) => Ok((next, Bytes::copy_from_slice(&layer.bitmap[offset..stop]))),
+                    None => Ok((0, Bytes::new())),
+                };
+            }
+            seek = end;
+        }
+        Ok((0, Bytes::new()))
+    }
+
+    /// Write one BF.LOADCHUNK chunk. `iterator` is the position right
+    /// past the chunk.
+    fn load_dump_chunk(&mut self, iterator: i64, data: &[u8]) -> BloomResult<()> {
+        let data_len = i64::try_from(data.len()).map_err(|_| BLOOM_BAD_DUMP)?;
+        if iterator <= 0 || iterator < data_len {
+            return Err(BLOOM_BAD_DUMP);
+        }
+        // The iterator sits one past the chunk, as SCANDUMP hands it back.
+        let mut offset = usize::try_from(iterator - 1 - data_len).map_err(|_| BLOOM_BAD_OFFSET)?;
+        for layer in &mut self.layers {
+            let len = layer.bitmap.len();
+            if offset < len {
+                let end = offset
+                    .checked_add(data.len())
+                    .filter(|end| *end <= len)
+                    .ok_or(BLOOM_BIG_CHUNK)?;
+                layer.bitmap[offset..end].copy_from_slice(data);
+                return Ok(());
+            }
+            offset -= len;
+        }
+        Err(BLOOM_BAD_OFFSET)
+    }
+}
+
+impl BloomLayer {
+    fn new(capacity: u64, error: f64) -> BloomResult<Self> {
+        if capacity == 0 || !error.is_finite() || error <= 0.0 || error >= 1.0 {
+            return Err(BLOOM_CREATE_FAILED);
+        }
+        let (bits_per_item, hashes) = bloom_shape(error);
+        let raw_bits = (capacity as f64 * bits_per_item) as u64;
+        let words = raw_bits.max(1).div_ceil(64);
+        let bytes = usize::try_from(words.saturating_mul(8)).map_err(|_| BLOOM_CREATE_FAILED)?;
+        let mut bitmap = Vec::new();
+        bitmap
+            .try_reserve_exact(bytes)
+            .map_err(|_| BLOOM_CREATE_FAILED)?;
+        bitmap.resize(bytes, 0);
+        Ok(Self {
+            bits: (bytes * 8) as u64,
+            bitmap,
+            capacity,
+            size: 0,
+            error,
+            bits_per_item,
+            hashes,
+            hash: BloomHash::Murmur,
+        })
+    }
+
+    /// The bytes a layer of this shape takes, without allocating it.
+    fn shape_bytes(capacity: u64, error: f64) -> u64 {
+        let (bits_per_item, _) = bloom_shape(error);
+        ((capacity as f64 * bits_per_item) as u64)
+            .max(1)
+            .div_ceil(64)
+            .saturating_mul(8)
+    }
+
+    fn contains(&self, item: &[u8]) -> bool {
+        self.positions(item)
+            .all(|position| self.bit_is_set(position))
+    }
+
+    /// Set every bit of the item; `true` when any of them was still clear.
+    fn insert(&mut self, item: &[u8]) -> bool {
+        let (a, b) = self.hash_pair(item);
+        let mut changed = false;
+        for probe in 0..u64::from(self.hashes) {
+            let position = a.wrapping_add(probe.wrapping_mul(b)) % self.bits;
+            let (byte, mask) = bloom_locate(self.hash, position);
+            changed |= self.bitmap[byte] & mask == 0;
+            self.bitmap[byte] |= mask;
+        }
+        changed
+    }
+
+    fn bit_is_set(&self, position: u64) -> bool {
+        let (byte, mask) = bloom_locate(self.hash, position);
+        self.bitmap[byte] & mask != 0
+    }
+
+    /// The bits an item hashes to: `a + probe * b` modulo the bit count.
+    fn positions(&self, item: &[u8]) -> impl Iterator<Item = u64> + '_ {
+        let (a, b) = self.hash_pair(item);
+        (0..u64::from(self.hashes))
+            .map(move |probe| a.wrapping_add(probe.wrapping_mul(b)) % self.bits)
+    }
+
+    /// The two hash values behind an item's bit positions.
+    fn hash_pair(&self, item: &[u8]) -> (u64, u64) {
+        match self.hash {
+            BloomHash::Murmur => {
+                let a = murmur_hash64a(item, BLOOM_HASH_SEED);
+                (a, murmur_hash64a(item, a))
+            }
+            BloomHash::Legacy => legacy_bloom_pair(item, self.bits),
+        }
+    }
+}
+
+/// The byte and mask of one bit. RedisBloom numbers bits from the least
+/// significant one; the older layout counted from the top.
+fn bloom_locate(hash: BloomHash, position: u64) -> (usize, u8) {
+    match hash {
+        BloomHash::Murmur => ((position >> 3) as usize, 1 << (position & 7)),
+        BloomHash::Legacy => ((position / 8) as usize, 0x80 >> (position % 8)),
+    }
+}
+
+/// Bits per item and hash probes that give a layer its error rate.
+fn bloom_shape(error: f64) -> (f64, u32) {
+    let ln2 = std::f64::consts::LN_2;
+    let bits_per_item = -error.ln() / (ln2 * ln2);
+    let hashes = (ln2 * bits_per_item).ceil();
+    (
+        bits_per_item,
+        if hashes.is_finite() {
+            hashes.clamp(1.0, u32::MAX as f64) as u32
+        } else {
+            1
+        },
+    )
+}
+
+/// The older layout's hash pair: two FNV-1a 64 passes with different
+/// offsets, reduced to the bit count.
+fn legacy_bloom_pair(item: &[u8], bits: u64) -> (u64, u64) {
+    let mut a: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut b: u64 = 0x6c62_272e_07bb_0142;
+    for byte in item {
+        a ^= u64::from(*byte);
+        a = a.wrapping_mul(0x100_0000_01b3);
+        b ^= u64::from(*byte);
+        b = b.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    (a % bits, b % bits)
+}
+
+/// A filter in the older layout, carried over: its bitmap becomes a
+/// full layer, so the next new item opens a layer sized the RedisBloom
+/// way. Lookups keep using the hash the bits were set with.
+fn legacy_bloom(bits: Bytes, hash_count: u8, inserted: u64) -> ScalableBloom {
+    // Nothing was ever set: any layer works.
+    if bits.is_empty() {
+        let mut bloom = ScalableBloom::new(
+            DEFAULT_BLOOM_CAPACITY,
+            DEFAULT_BLOOM_ERROR,
+            DEFAULT_BLOOM_EXPANSION,
+            false,
+        )
+        .expect("the default filter is always valid");
+        bloom.items = inserted;
+        return bloom;
+    }
+    ScalableBloom {
+        layers: vec![BloomLayer {
+            bits: bits.len() as u64 * 8,
+            bitmap: bits.to_vec(),
+            capacity: 0,
+            size: 0,
+            error: DEFAULT_BLOOM_ERROR,
+            bits_per_item: 1.0,
+            hashes: u32::from(hash_count.max(1)),
+            hash: BloomHash::Legacy,
+        }],
+        items: inserted,
+        growth: DEFAULT_BLOOM_EXPANSION,
+        non_scaling: false,
+    }
+}
+
+/// RedisBloom's hash: MurmurHash64A over little-endian words.
+fn murmur_hash64a(data: &[u8], seed: u64) -> u64 {
+    const MULTIPLIER: u64 = 0xc6a4_a793_5bd1_e995;
+    const ROTATE: u32 = 47;
+    let mut hash = seed ^ (data.len() as u64).wrapping_mul(MULTIPLIER);
+    let mut chunks = data.chunks_exact(8);
+    for chunk in &mut chunks {
+        let mut value =
+            u64::from_le_bytes(chunk.try_into().expect("eight bytes")).wrapping_mul(MULTIPLIER);
+        value ^= value >> ROTATE;
+        value = value.wrapping_mul(MULTIPLIER);
+        hash ^= value;
+        hash = hash.wrapping_mul(MULTIPLIER);
+    }
+    let tail = chunks.remainder();
+    if !tail.is_empty() {
+        // The trailing bytes as one little-endian number.
+        let mut value = 0_u64;
+        for (index, byte) in tail.iter().enumerate() {
+            value |= u64::from(*byte) << (8 * index);
+        }
+        hash ^= value;
+        hash = hash.wrapping_mul(MULTIPLIER);
+    }
+    hash ^= hash >> ROTATE;
+    hash = hash.wrapping_mul(MULTIPLIER);
+    hash ^= hash >> ROTATE;
+    hash
+}
+
+impl BloomSpec {
+    fn for_missing() -> Self {
+        Self {
+            error_rate: DEFAULT_BLOOM_ERROR.to_bits(),
+            capacity: DEFAULT_BLOOM_CAPACITY,
+            expansion: DEFAULT_BLOOM_EXPANSION,
+            non_scaling: false,
+        }
+    }
+
+    /// The options of BF.RESERVE after the key: the rate and capacity,
+    /// then EXPANSION and NONSCALING in either order.
+    fn parse_reserve(options: &[Bytes]) -> Result<Self> {
+        let rate =
+            parse_bloom_rate(&options[0]).map_err(|()| Error::protocol("ERR bad error rate"))?;
+        if rate <= 0.0 || rate >= 1.0 {
+            return Err(Error::protocol(
+                "ERR error rate must be in the range (0.000000, 1.000000)",
+            ));
+        }
+        let mut spec = Self {
+            // A rate above the ceiling is sized as the ceiling.
+            error_rate: rate.min(BLOOM_ERROR_CAP).to_bits(),
+            capacity: {
+                let capacity = parse_bloom_capacity(&options[1], "ERR bad capacity")?;
+                if capacity == 0 || capacity > MAX_BLOOM_CAPACITY {
+                    return Err(Error::protocol(format!(
+                        "ERR capacity must be in the range [1, {MAX_BLOOM_CAPACITY}]"
+                    )));
+                }
+                capacity
+            },
+            expansion: DEFAULT_BLOOM_EXPANSION,
+            non_scaling: false,
+        };
+        let mut expansion_given = false;
+        let mut index = 2;
+        while let Some(option) = options.get(index) {
+            if option.eq_ignore_ascii_case(b"NONSCALING") {
+                if spec.non_scaling {
+                    return Err(syntax_error());
+                }
+                spec.non_scaling = true;
+                index += 1;
+            } else if option.eq_ignore_ascii_case(b"EXPANSION") {
+                if expansion_given {
+                    return Err(syntax_error());
+                }
+                let value = options
+                    .get(index + 1)
+                    .ok_or_else(|| Error::protocol("ERR no expansion"))?;
+                let expansion = parse_bloom_expansion(value, "ERR bad expansion")?;
+                if expansion > MAX_BLOOM_EXPANSION {
+                    return Err(Error::protocol(
+                        "ERR expansion must be in the range [0, 32768]",
+                    ));
+                }
+                spec.expansion = expansion;
+                expansion_given = true;
+                index += 2;
+            } else {
+                return Err(syntax_error());
+            }
+        }
+        // EXPANSION 0 means NONSCALING; a nonzero one contradicts it.
+        if spec.expansion == 0 {
+            spec.non_scaling = true;
+        } else if spec.non_scaling && expansion_given {
+            return Err(Error::protocol("ERR Nonscaling filters cannot expand"));
+        }
+        Ok(spec)
+    }
+}
+
+/// A finite error rate, whatever its range; the callers check it.
+fn parse_bloom_rate(value: &Bytes) -> std::result::Result<f64, ()> {
+    std::str::from_utf8(value)
+        .ok()
+        .and_then(|text| text.parse::<f64>().ok())
+        .filter(|rate| rate.is_finite())
+        .ok_or(())
+}
+
+/// A capacity as the bloom commands take it: digits only, so that
+/// `+1` and `01` are not one.
+fn parse_bloom_capacity(value: &Bytes, message: &'static str) -> Result<u64> {
+    let bad = || Error::protocol(message);
+    let text = std::str::from_utf8(value).map_err(|_| bad())?;
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(bad());
+    }
+    text.parse::<u64>().map_err(|_| bad())
+}
+
+/// An expansion factor as the bloom commands take it: digits only.
+fn parse_bloom_expansion(value: &Bytes, message: &'static str) -> Result<u32> {
+    let bad = || Error::protocol(message);
+    let text = std::str::from_utf8(value).map_err(|_| bad())?;
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(bad());
+    }
+    text.parse::<u32>().map_err(|_| bad())
+}
+
+/// The reply of a bloom lookup over a missing key: all zeros.
+fn empty_bloom_reply(value: i64, count: usize, many: bool) -> Frame {
+    if many {
+        Frame::Array(vec![Frame::Integer(value); count])
+    } else {
+        Frame::Integer(value)
+    }
+}
+
+fn oom_frame() -> Frame {
+    Frame::error("OOM command not allowed when used memory > 'maxmemory'")
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -758,6 +1415,9 @@ fn entry_size(key: &Bytes, entry: &Entry) -> u64 {
     let value_size = match &entry.value {
         Value::String(bytes) => bytes.len() as u64,
         Value::BloomFilter { bits, .. } => bits.len() as u64 + 8,
+        Value::ScalableBloom(bloom) => {
+            bloom.bitmap_bytes() as u64 + 8 + BLOOM_LAYER_BYTES * bloom.layers.len() as u64
+        }
         Value::Stream { entries, .. } => entries
             .values()
             .map(|fields| stream_entry_bytes(fields))
@@ -967,6 +1627,182 @@ impl StateMachine {
         let _ = self.apply_stream_trim(key, trim);
     }
 
+    /// The live entry of a key, expired ones counting as absent.
+    fn live_entry(&self, key: &Bytes) -> Option<&Entry> {
+        self.values.get(key).filter(|entry| !self.is_expired(entry))
+    }
+
+    /// The filter behind a bloom key, for reading. `None` when the key is
+    /// missing, `Err` for any other type. A filter in the older layout is
+    /// carried over on the fly.
+    fn bloom(&self, key: &Bytes) -> Result<Option<std::borrow::Cow<'_, ScalableBloom>>> {
+        match self.live_entry(key) {
+            None => Ok(None),
+            Some(entry) => match &entry.value {
+                Value::ScalableBloom(bloom) => Ok(Some(std::borrow::Cow::Borrowed(bloom))),
+                Value::BloomFilter {
+                    bits,
+                    hash_count,
+                    inserted,
+                } => Ok(Some(std::borrow::Cow::Owned(legacy_bloom(
+                    bits.clone(),
+                    *hash_count,
+                    *inserted,
+                )))),
+                _ => Err(Error::protocol(WRONG_TYPE)),
+            },
+        }
+    }
+
+    /// Whether `more` bytes would push the store past max_memory.
+    fn exceeds_memory(&self, more: u64) -> bool {
+        self.max_memory
+            .is_some_and(|limit| self.memory_bytes.saturating_add(more) > limit)
+    }
+
+    /// Create a filter at a key that must be free. `Err` is the reply.
+    fn create_bloom(
+        &mut self,
+        key: &Bytes,
+        capacity: u64,
+        error_rate: f64,
+        expansion: u32,
+        non_scaling: bool,
+    ) -> std::result::Result<Frame, Frame> {
+        match self.live_entry(key).map(|entry| &entry.value) {
+            None => {}
+            Some(Value::ScalableBloom(_) | Value::BloomFilter { .. }) => {
+                return Err(Frame::error("ERR item exists"));
+            }
+            Some(_) => return Err(wrong_type_frame()),
+        }
+        let first_error = if non_scaling || expansion == 0 {
+            error_rate
+        } else {
+            error_rate * BLOOM_TIGHTENING
+        };
+        if self.exceeds_memory(BloomLayer::shape_bytes(capacity, first_error)) {
+            return Err(oom_frame());
+        }
+        let bloom = ScalableBloom::new(capacity, error_rate, expansion, non_scaling)
+            .map_err(Frame::error)?;
+        self.insert_entry(
+            key.clone(),
+            Entry {
+                value: Value::ScalableBloom(Box::new(bloom)),
+                expire_at: None,
+                version: 0,
+            },
+        );
+        Ok(Frame::simple_string("OK"))
+    }
+
+    /// Bring a filter in the older layout up to the current one in
+    /// place, memory counter included. `Err` is the reply for a key that
+    /// holds something else.
+    fn upgrade_bloom(&mut self, key: &Bytes) -> std::result::Result<(), Frame> {
+        let Some(entry) = self.live_entry_mut(key) else {
+            return Ok(());
+        };
+        let carried = match &entry.value {
+            Value::ScalableBloom(_) => return Ok(()),
+            Value::BloomFilter {
+                bits,
+                hash_count,
+                inserted,
+            } => legacy_bloom(bits.clone(), *hash_count, *inserted),
+            _ => return Err(wrong_type_frame()),
+        };
+        let before = entry_size(key, entry);
+        entry.value = Value::ScalableBloom(Box::new(carried));
+        let after = entry_size(key, entry);
+        self.memory_bytes = self
+            .memory_bytes
+            .saturating_sub(before)
+            .saturating_add(after);
+        Ok(())
+    }
+
+    /// Add items to a filter, creating it from `create` when missing.
+    fn apply_bloom_add(
+        &mut self,
+        key: &Bytes,
+        items: Vec<Bytes>,
+        create: Option<BloomSpec>,
+        single: bool,
+    ) -> ApplyResult {
+        if self.live_entry(key).is_none() {
+            let Some(spec) = create else {
+                return ApplyResult::Response(Frame::error(NOT_FOUND));
+            };
+            let spec = BloomSpec {
+                non_scaling: spec.non_scaling || spec.expansion == 0,
+                ..spec
+            };
+            match self.create_bloom(
+                key,
+                spec.capacity,
+                f64::from_bits(spec.error_rate),
+                spec.expansion,
+                spec.non_scaling,
+            ) {
+                Ok(_) => {}
+                Err(response) => return ApplyResult::Response(response),
+            }
+        }
+        if let Err(response) = self.upgrade_bloom(key) {
+            return ApplyResult::Response(response);
+        }
+        // Read before the entry is borrowed for the whole loop.
+        let max_memory = self.max_memory;
+        let memory_before = self.memory_bytes;
+        let Some(entry) = self.live_entry_mut(key) else {
+            unreachable!("the filter was created or borrowed above");
+        };
+        let size_before = entry_size(key, entry);
+        let Value::ScalableBloom(bloom) = &mut entry.value else {
+            unreachable!("upgrade_bloom leaves a scalable filter");
+        };
+        // What the layers opened along the way will add.
+        let mut opening = 0_u64;
+        let mut results = Vec::with_capacity(items.len());
+        let mut failure = None;
+        for item in &items {
+            // The next layer is paid for before it is allocated.
+            if let Some(capacity) = bloom.next_capacity().filter(|_| bloom.is_full()) {
+                let last = bloom.layers.last().expect("a filter has a layer");
+                let layer_bytes = BloomLayer::shape_bytes(capacity, last.error * BLOOM_TIGHTENING)
+                    + BLOOM_LAYER_BYTES;
+                let used = memory_before.saturating_add(opening);
+                if max_memory.is_some_and(|limit| used.saturating_add(layer_bytes) > limit) {
+                    failure = Some(oom_frame());
+                    break;
+                }
+                opening = opening.saturating_add(layer_bytes);
+            }
+            match bloom.add(item) {
+                Ok(added) => results.push(Frame::Integer(i64::from(added))),
+                Err(message) => {
+                    failure = Some(Frame::error(message));
+                    break;
+                }
+            }
+        }
+        let size_after = entry_size(key, entry);
+        entry.version = entry.version.wrapping_add(1);
+        self.memory_bytes = memory_before
+            .saturating_sub(size_before)
+            .saturating_add(size_after);
+        if let Some(failure) = failure {
+            return ApplyResult::Response(failure);
+        }
+        ApplyResult::Response(if single {
+            results[0].clone()
+        } else {
+            Frame::Array(results)
+        })
+    }
+
     /// Run one queued transaction command at its log position. A command
     /// that fails is one error element; the rest of the transaction still
     /// runs, as in Redis.
@@ -1017,6 +1853,9 @@ impl StateMachine {
             | Operation::BitmapOp { .. }
             | Operation::BloomReserve { .. }
             | Operation::BloomAdd { .. }
+            | Operation::BloomCreate { .. }
+            | Operation::BloomAddMany { .. }
+            | Operation::BloomLoadChunk { .. }
             | Operation::StreamAdd { .. }
             | Operation::StreamDelete { .. }
             | Operation::StreamTrim { .. }
@@ -2087,102 +2926,79 @@ impl StateMachine {
                 error_rate_numerator,
                 capacity,
             } => {
-                if self
-                    .values
-                    .get(&key)
-                    .is_some_and(|entry| !self.is_expired(entry))
+                // Entries written before the scalable layout: a filter
+                // sized for the given error rate, 1024 items by default.
+                let error_rate = (error_rate_numerator.clamp(1, 500) as f64) / 1_000.0;
+                match self.create_bloom(&key, capacity, error_rate, DEFAULT_BLOOM_EXPANSION, false)
                 {
-                    return ApplyResult::Response(Frame::error("ERR item exists"));
+                    Ok(response) => ApplyResult::Response(response),
+                    Err(response) => ApplyResult::Response(response),
                 }
-                // Bits sized for the declared capacity at the declared error
-                // rate using the deterministic double-hash layout below.
-                let bits_needed = bloom_bit_count(capacity, error_rate_numerator);
-                let hash_count = bloom_hash_count(error_rate_numerator);
-                let entry = Entry {
-                    value: Value::BloomFilter {
-                        bits: Bytes::from(vec![0_u8; bits_needed.div_ceil(8) as usize]),
-                        hash_count,
-                        inserted: 0,
-                    },
-                    expire_at: None,
-                    version: 0,
-                };
-                self.insert_entry(key, entry);
-                ApplyResult::Response(Frame::simple_string("OK"))
             }
             Operation::BloomAdd { key, item } => {
-                // In place: the filter bitmap flips bits through
-                // try_into_mut (zero copy when uniquely owned), and a
-                // duplicate add that changes no bits still bumps nothing —
-                // matching the old conditional re-insert.
-                let existing = self
-                    .values
-                    .get(&key)
-                    .filter(|entry| !self.is_expired(entry));
-                let default_bits =
-                    bloom_bit_count(DEFAULT_BF_CAPACITY, DEFAULT_BF_ERROR_NUMERATOR).div_ceil(8);
-                let flip_bits = |bits: &mut BytesMut, hash_count: u8, item: &Bytes| -> bool {
-                    let m = bits.len() as u64 * 8;
-                    let (h1, h2) = bloom_hash(item, m);
-                    let mut changed = false;
-                    for index in 0..hash_count as u64 {
-                        let bit_index = (h1 + index.wrapping_mul(h2)) % m;
-                        let byte = (bit_index / 8) as usize;
-                        let mask = 0x80 >> (bit_index % 8);
-                        if bits[byte] & mask == 0 {
-                            bits[byte] |= mask;
-                            changed = true;
-                        }
-                    }
-                    changed
-                };
-                match existing {
-                    None => {
-                        let hash_count = bloom_hash_count(DEFAULT_BF_ERROR_NUMERATOR);
-                        let mut bits = BytesMut::from(&vec![0_u8; default_bits as usize][..]);
-                        let _ = flip_bits(&mut bits, hash_count, &item);
-                        self.insert_entry(
-                            key,
-                            Entry {
-                                value: Value::BloomFilter {
-                                    bits: bits.freeze(),
-                                    hash_count,
-                                    inserted: 1,
-                                },
-                                expire_at: None,
-                                version: 0,
-                            },
-                        );
-                    }
-                    Some(entry) => {
-                        if !matches!(entry.value, Value::BloomFilter { .. }) {
-                            return ApplyResult::Response(wrong_type_frame());
-                        }
-                        let entry = self.values.get_mut(&key).expect("verified live above");
-                        let Value::BloomFilter {
-                            bits,
-                            hash_count,
-                            inserted,
-                        } = &mut entry.value
-                        else {
-                            unreachable!("type verified above");
-                        };
-                        let owned = std::mem::take(bits);
-                        let mut buffer = match owned.try_into_mut() {
-                            Ok(buffer) => buffer,
-                            Err(shared) => BytesMut::from(&shared[..]),
-                        };
-                        let changed = flip_bits(&mut buffer, *hash_count, &item);
-                        *bits = buffer.freeze();
-                        if changed {
-                            *inserted += 1;
-                            // Old path re-inserted only when bits moved or
-                            // the filter was new.
-                            entry.version = entry.version.wrapping_add(1);
-                        }
-                    }
+                // The older single-item add, with the default filter.
+                let items = vec![item];
+                self.apply_bloom_add(&key, items, Some(BloomSpec::for_missing()), true)
+            }
+            Operation::BloomCreate { key, spec } => {
+                let rate = f64::from_bits(spec.error_rate);
+                match self.create_bloom(&key, spec.capacity, rate, spec.expansion, spec.non_scaling)
+                {
+                    Ok(response) => ApplyResult::Response(response),
+                    Err(response) => ApplyResult::Response(response),
                 }
-                ApplyResult::Response(Frame::Integer(1))
+            }
+            Operation::BloomAddMany {
+                key,
+                items,
+                create,
+                single,
+            } => self.apply_bloom_add(&key, items, create, single),
+            Operation::BloomLoadChunk {
+                key,
+                iterator,
+                data,
+            } => {
+                // The header chunk (iterator 1) may create the filter;
+                // any other chunk needs one to write into.
+                let creating = self.live_entry_mut(&key).is_none();
+                if creating {
+                    if iterator != 1 {
+                        return ApplyResult::Response(Frame::error(NOT_FOUND));
+                    }
+                    let bloom = match ScalableBloom::from_dump_header(&data) {
+                        Ok(bloom) => bloom,
+                        Err(message) => return ApplyResult::Response(Frame::error(message)),
+                    };
+                    if self.exceeds_memory(bloom.bitmap_bytes() as u64) {
+                        return ApplyResult::Response(oom_frame());
+                    }
+                    self.insert_entry(
+                        key,
+                        Entry {
+                            value: Value::ScalableBloom(Box::new(bloom)),
+                            expire_at: None,
+                            version: 0,
+                        },
+                    );
+                    return ApplyResult::Response(Frame::simple_string("OK"));
+                }
+                if let Err(response) = self.upgrade_bloom(&key) {
+                    return ApplyResult::Response(response);
+                }
+                let Some(entry) = self.live_entry_mut(&key) else {
+                    unreachable!("the filter was just borrowed");
+                };
+                let Value::ScalableBloom(bloom) = &mut entry.value else {
+                    unreachable!("upgrade_bloom leaves a scalable filter");
+                };
+                match bloom.load_dump_chunk(iterator, &data) {
+                    Ok(()) => {
+                        entry.version = entry.version.wrapping_add(1);
+                        ApplyResult::Response(Frame::simple_string("OK"))
+                    }
+                    Err(message) => ApplyResult::Response(Frame::error(message)),
+                }
             }
             Operation::StreamAdd { key, id, fields } => {
                 // Entries written before XADD had options: an explicit ID
@@ -2546,13 +3362,31 @@ impl StateMachine {
             return self.execute_bloom_reserve(arguments);
         }
         if command.eq_ignore_ascii_case(b"BF.ADD") {
-            return self.prepare_bloom_add(arguments);
+            return self.prepare_bloom_add(arguments, false);
+        }
+        if command.eq_ignore_ascii_case(b"BF.MADD") {
+            return self.prepare_bloom_add(arguments, true);
+        }
+        if command.eq_ignore_ascii_case(b"BF.INSERT") {
+            return self.execute_bloom_insert(arguments);
         }
         if command.eq_ignore_ascii_case(b"BF.EXISTS") {
-            return self.execute_bloom_exists(arguments);
+            return self.execute_bloom_exists(arguments, false);
+        }
+        if command.eq_ignore_ascii_case(b"BF.MEXISTS") {
+            return self.execute_bloom_exists(arguments, true);
         }
         if command.eq_ignore_ascii_case(b"BF.INFO") {
             return self.execute_bloom_info(arguments);
+        }
+        if command.eq_ignore_ascii_case(b"BF.CARD") {
+            return self.execute_bloom_card(arguments);
+        }
+        if command.eq_ignore_ascii_case(b"BF.SCANDUMP") {
+            return self.execute_bloom_scandump(arguments);
+        }
+        if command.eq_ignore_ascii_case(b"BF.LOADCHUNK") {
+            return self.prepare_bloom_load_chunk(arguments);
         }
         if command.eq_ignore_ascii_case(b"XADD") {
             return self.execute_xadd(arguments);
@@ -3032,6 +3866,25 @@ impl StateMachine {
             return Ok(());
         };
         let incoming = match operation {
+            // The filter is allocated in full when the key is missing.
+            Operation::BloomCreate { key, spec } if self.live_entry(key).is_none() => {
+                let rate = f64::from_bits(spec.error_rate);
+                BloomLayer::shape_bytes(
+                    spec.capacity,
+                    if spec.non_scaling || spec.expansion == 0 {
+                        rate
+                    } else {
+                        rate * BLOOM_TIGHTENING
+                    },
+                )
+            }
+            Operation::BloomLoadChunk {
+                key,
+                iterator,
+                data,
+            } if self.live_entry(key).is_none() && *iterator == 1 => {
+                ScalableBloom::from_dump_header(data).map_or(0, |bloom| bloom.bitmap_bytes() as u64)
+            }
             // A bit past the end grows the string; anything else flips in
             // place.
             Operation::BitmapSet { key, offset, .. } => {
@@ -3439,113 +4292,227 @@ impl StateMachine {
         ApplyResult::Response(Frame::Integer(length))
     }
 
+    /// BF.RESERVE key error_rate capacity [EXPANSION n] [NONSCALING]
     fn execute_bloom_reserve(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
-        expect_arity("BF.RESERVE", &arguments, 4)?;
         let key = arguments[1].clone();
-        let error_rate_numerator = match std::str::from_utf8(&arguments[2])
-            .map_err(|_| Error::protocol("ERR error rate is not a valid number"))?
-            .parse::<f64>()
-        {
-            Ok(rate) if rate > 0.0 && rate < 1.0 => (rate * 1_000.0).round() as u32,
-            _ => {
-                return Err(Error::protocol("ERR error rate must be between 0 and 1"));
-            }
-        };
-        let capacity = parse_bit_offset(&arguments[3])?;
-        if capacity == 0 {
-            return Err(Error::protocol("ERR capacity must be positive"));
-        }
-        if capacity > MAX_BLOOM_CAPACITY {
-            return Err(Error::protocol(
-                "ERR capacity must be not greater than 100000000",
-            ));
-        }
-        if self
-            .values
-            .get(&key)
-            .is_some_and(|entry| !self.is_expired(entry))
-        {
-            return Err(Error::protocol("ERR item exists"));
+        let spec = BloomSpec::parse_reserve(&arguments[2..])?;
+        if let Some(entry) = self.live_entry(&key) {
+            return Err(Error::protocol(match entry.value {
+                Value::ScalableBloom(_) | Value::BloomFilter { .. } => "ERR item exists",
+                _ => WRONG_TYPE,
+            }));
         }
         Ok((
-            Some(Operation::BloomReserve {
-                key,
-                error_rate_numerator,
-                capacity,
-            }),
+            Some(Operation::BloomCreate { key, spec }),
             Frame::simple_string("OK"),
         ))
     }
 
-    fn prepare_bloom_add(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
-        expect_arity("BF.ADD", &arguments, 3)?;
+    /// BF.ADD key item and BF.MADD key item [item ...]
+    fn prepare_bloom_add(
+        &self,
+        arguments: Vec<Bytes>,
+        many: bool,
+    ) -> Result<(Option<Operation>, Frame)> {
         let key = arguments[1].clone();
-        self.bloom_bits(&key)?;
+        self.bloom(&key)?;
+        let items = arguments[2..].to_vec();
+        let added = Frame::Integer(1);
+        let preview = if many {
+            Frame::Array(vec![added; items.len()])
+        } else {
+            added
+        };
         Ok((
-            Some(Operation::BloomAdd {
+            Some(Operation::BloomAddMany {
                 key,
-                item: arguments[2].clone(),
+                items,
+                create: Some(BloomSpec::for_missing()),
+                single: !many,
             }),
-            Frame::Integer(1),
+            preview,
         ))
     }
 
-    /// Current bit vector of a bloom filter key; an absent key is an
-    /// implicit default filter, other types are WRONGTYPE.
-    fn bloom_bits(&self, key: &Bytes) -> Result<Option<(Bytes, u8)>> {
-        match self.values.get(key) {
-            Some(entry) if !self.is_expired(entry) => match &entry.value {
-                Value::BloomFilter {
-                    bits, hash_count, ..
-                } => Ok(Some((bits.clone(), *hash_count))),
-                _ => Err(Error::protocol(WRONG_TYPE)),
-            },
-            _ => Ok(None),
+    /// BF.INSERT key [CAPACITY n] [ERROR n] [EXPANSION n] [NONSCALING]
+    ///           [NOCREATE] ITEMS item [item ...]
+    fn execute_bloom_insert(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
+        let key = arguments[1].clone();
+        let mut spec = BloomSpec::for_missing();
+        let mut create = true;
+        let mut index = 2;
+        let items_at = loop {
+            let Some(option) = arguments.get(index) else {
+                return Err(Error::protocol(
+                    "ERR wrong number of arguments for 'bf.insert' command",
+                ));
+            };
+            if option.eq_ignore_ascii_case(b"ITEMS") {
+                break index + 1;
+            }
+            if option.eq_ignore_ascii_case(b"NOCREATE") {
+                create = false;
+                index += 1;
+                continue;
+            }
+            if option.eq_ignore_ascii_case(b"NONSCALING") {
+                spec.non_scaling = true;
+                index += 1;
+                continue;
+            }
+            let value = arguments.get(index + 1).ok_or_else(|| {
+                Error::protocol("ERR wrong number of arguments for 'bf.insert' command")
+            })?;
+            if option.eq_ignore_ascii_case(b"CAPACITY") {
+                spec.capacity = parse_bloom_capacity(value, "ERR Bad capacity")?;
+                if spec.capacity == 0 || spec.capacity > MAX_BLOOM_CAPACITY {
+                    return Err(Error::protocol("ERR Bad capacity"));
+                }
+            } else if option.eq_ignore_ascii_case(b"ERROR") {
+                let rate =
+                    parse_bloom_rate(value).map_err(|()| Error::protocol("ERR Bad error rate"))?;
+                if rate <= 0.0 || rate >= 1.0 {
+                    return Err(Error::protocol("ERR Bad error rate"));
+                }
+                spec.error_rate = rate.min(BLOOM_ERROR_CAP).to_bits();
+            } else if option.eq_ignore_ascii_case(b"EXPANSION") {
+                spec.expansion = parse_bloom_expansion(value, "ERR Bad expansion")?;
+                if spec.expansion > MAX_BLOOM_EXPANSION {
+                    return Err(Error::protocol("ERR Bad expansion"));
+                }
+            } else {
+                return Err(Error::protocol("ERR Unknown argument received"));
+            }
+            index += 2;
+        };
+        if items_at >= arguments.len() {
+            return Err(Error::protocol(
+                "ERR wrong number of arguments for 'bf.insert' command",
+            ));
+        }
+        if !create && self.live_entry(&key).is_none() {
+            return Err(Error::protocol(NOT_FOUND));
+        }
+        self.bloom(&key)?;
+        let items = arguments[items_at..].to_vec();
+        Ok((
+            Some(Operation::BloomAddMany {
+                key,
+                items,
+                create: create.then_some(spec),
+                single: false,
+            }),
+            Frame::Array(vec![]),
+        ))
+    }
+
+    fn execute_bloom_exists(
+        &self,
+        arguments: Vec<Bytes>,
+        many: bool,
+    ) -> Result<(Option<Operation>, Frame)> {
+        let Some(bloom) = self.bloom(&arguments[1])? else {
+            return Ok((None, empty_bloom_reply(0, arguments.len() - 2, many)));
+        };
+        let found: Vec<Frame> = arguments[2..]
+            .iter()
+            .map(|item| Frame::Integer(i64::from(bloom.contains(item))))
+            .collect();
+        let response = if many {
+            Frame::Array(found)
+        } else {
+            found[0].clone()
+        };
+        Ok((None, response))
+    }
+
+    /// BF.INFO key [CAPACITY|SIZE|FILTERS|ITEMS|EXPANSION]
+    fn execute_bloom_info(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
+        const INVALID: &str = "Invalid information value";
+        let wanted = match arguments.get(2) {
+            None => None,
+            Some(value) if value.eq_ignore_ascii_case(b"CAPACITY") => Some(0),
+            Some(value) if value.eq_ignore_ascii_case(b"SIZE") => Some(1),
+            Some(value) if value.eq_ignore_ascii_case(b"FILTERS") => Some(2),
+            Some(value) if value.eq_ignore_ascii_case(b"ITEMS") => Some(3),
+            Some(value) if value.eq_ignore_ascii_case(b"EXPANSION") => Some(4),
+            Some(_) => return Err(Error::protocol(INVALID)),
+        };
+        let Some(bloom) = self.bloom(&arguments[1])? else {
+            return Err(Error::protocol(NOT_FOUND));
+        };
+        let size = (std::mem::size_of::<ScalableBloom>()
+            + bloom.layers.len() * std::mem::size_of::<BloomLayer>()
+            + bloom.bitmap_bytes()) as i64;
+        let mut fields = vec![
+            (
+                Frame::simple_string("Capacity"),
+                Frame::Integer(bloom.capacity() as i64),
+            ),
+            (Frame::simple_string("Size"), Frame::Integer(size)),
+            (
+                Frame::simple_string("Number of filters"),
+                Frame::Integer(bloom.layers.len() as i64),
+            ),
+            (
+                Frame::simple_string("Number of items inserted"),
+                Frame::Integer(bloom.items as i64),
+            ),
+            (
+                Frame::simple_string("Expansion rate"),
+                match bloom.non_scaling {
+                    true => Frame::Null,
+                    false => Frame::Integer(i64::from(bloom.growth)),
+                },
+            ),
+        ];
+        if let Some(wanted) = wanted {
+            fields = vec![fields.swap_remove(wanted)];
+        }
+        Ok((None, Frame::Map(fields)))
+    }
+
+    /// BF.CARD key
+    fn execute_bloom_card(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
+        let items = self
+            .bloom(&arguments[1])?
+            .map_or(0, |bloom| bloom.items.min(i64::MAX as u64) as i64);
+        Ok((None, Frame::Integer(items)))
+    }
+
+    /// BF.SCANDUMP key iterator
+    fn execute_bloom_scandump(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
+        let iterator = parse_canonical_i64(&arguments[2], "ERR Second argument must be numeric")?;
+        let Some(bloom) = self.bloom(&arguments[1])? else {
+            return Err(Error::protocol(NOT_FOUND));
+        };
+        match bloom.scan_dump(iterator) {
+            Ok((iterator, data)) => Ok((
+                None,
+                Frame::Array(vec![Frame::Integer(iterator), Frame::BulkString(data)]),
+            )),
+            Err(message) => Err(Error::protocol(message)),
         }
     }
 
-    fn execute_bloom_exists(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
-        expect_arity("BF.EXISTS", &arguments, 3)?;
-        let key = arguments[1].clone();
-        let Some((bits, hash_count)) = self.bloom_bits(&key)? else {
-            return Ok((None, Frame::Integer(0)));
-        };
-        let m = bits.len() as u64 * 8;
-        let (h1, h2) = bloom_hash(&arguments[2], m);
-        let present = (0..hash_count as u64).all(|index| {
-            let bit_index = (h1 + index.wrapping_mul(h2)) % m;
-            bits[(bit_index / 8) as usize] & (0x80 >> (bit_index % 8)) != 0
-        });
-        Ok((None, Frame::Integer(present as i64)))
-    }
-
-    fn execute_bloom_info(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
-        expect_arity("BF.INFO", &arguments, 2)?;
-        let key = arguments[1].clone();
-        let Some((bits, hash_count)) = self.bloom_bits(&key)? else {
-            return Err(Error::protocol("ERR not found"));
-        };
-        let inserted = match self.values.get(&key) {
-            Some(entry) => match &entry.value {
-                Value::BloomFilter { inserted, .. } => *inserted,
-                _ => 0,
-            },
-            None => 0,
-        };
-        let mut output = String::new();
-        let capacity = DEFAULT_BF_CAPACITY;
-        let _ = writeln!(output, "Capacity:{capacity}");
-        let _ = writeln!(output, "Size:{}", bits.len());
-        let _ = writeln!(output, "Number of filters:1");
-        let _ = writeln!(output, "Number of items inserted:{inserted}");
-        let _ = writeln!(output, "Number of hash functions:{hash_count}");
-        let _ = writeln!(output, "Hash function:fnv1a-double");
+    /// BF.LOADCHUNK key iterator data
+    fn prepare_bloom_load_chunk(
+        &self,
+        arguments: Vec<Bytes>,
+    ) -> Result<(Option<Operation>, Frame)> {
+        let iterator = parse_canonical_i64(&arguments[2], "ERR Second argument must be numeric")?;
+        // Only the header chunk can bring a filter into being.
+        if self.live_entry(&arguments[1]).is_none() && iterator != 1 {
+            return Err(Error::protocol(NOT_FOUND));
+        }
+        self.bloom(&arguments[1])?;
         Ok((
-            None,
-            Frame::VerbatimString {
-                format: Bytes::from_static(b"txt"),
-                data: Bytes::from(output),
-            },
+            Some(Operation::BloomLoadChunk {
+                key: arguments[1].clone(),
+                iterator,
+                data: arguments[3].clone(),
+            }),
+            Frame::simple_string("OK"),
         ))
     }
 
@@ -4052,7 +5019,7 @@ impl StateMachine {
         let value = match self.values.get(&arguments[1]) {
             Some(entry) if !self.is_expired(entry) => match entry.value {
                 Value::String(_) => "string",
-                Value::BloomFilter { .. } => "MBbloom--",
+                Value::BloomFilter { .. } | Value::ScalableBloom(_) => "MBbloom--",
                 Value::Stream { .. } => "stream",
                 Value::Hash(_) => "hash",
                 Value::List(_) => "list",
@@ -4142,7 +5109,7 @@ impl StateMachine {
                     }
                     set.iter().cloned().collect()
                 }
-                Value::BloomFilter { .. } | Value::Stream { .. } => {
+                Value::BloomFilter { .. } | Value::ScalableBloom(_) | Value::Stream { .. } => {
                     return Err(Error::protocol(WRONG_TYPE.to_string()));
                 }
                 Value::SortedSet(sorted_set) => {
@@ -6131,6 +7098,9 @@ mod tests {
     /// an operation.
     const WRITE_PROBES: &[&[&[u8]]] = &[
         &[b"BF.RESERVE", b"probe-bloom", b"0.01", b"100"],
+        &[b"BF.MADD", b"probe-bloom", b"x"],
+        &[b"BF.INSERT", b"probe-bloom", b"ITEMS", b"x"],
+        &[b"BF.LOADCHUNK", b"probe-bloom", b"1", b"x"],
         &[b"BITOP", b"AND", b"probe-dest", b"probe-a", b"probe-b"],
         &[b"LREM", b"probe-list", b"1", b"a"],
         &[b"XTRIM", b"probe-stream", b"MAXLEN", b"1"],
@@ -6809,140 +7779,636 @@ mod tests {
         assert_eq!(restored.memory_usage(), state.memory_usage());
     }
 
-    /// Compatibility matrix for every SET option combination and the
-    /// EXPIRE/PEXPIRE protocol boundary, driven by an explicit table so the
-    /// supported surface is readable in one place.
+    /// Run a command the way the raft path does: prepare, then apply. The
+    /// reply is whatever apply said, for writes whose outcome only apply
+    /// knows, such as whether a filter already had an item.
+    fn commit(state: &mut StateMachine, parts: &[&[u8]]) -> std::result::Result<Frame, Frame> {
+        let (operation, preview) = match state.prepare_request(command(parts)) {
+            Ok(prepared) => prepared,
+            Err(error) => return Err(crate::protocol::error_frame(error)),
+        };
+        match operation {
+            None => Ok(preview),
+            Some(operation) => match state.apply(operation) {
+                ApplyResult::Response(response) => Ok(response),
+                other => panic!("a client command must answer, got {other:?}"),
+            },
+        }
+    }
+
+    fn committed(state: &mut StateMachine, parts: &[&[u8]]) -> Frame {
+        match commit(state, parts) {
+            Ok(response) => response,
+            Err(error) => error,
+        }
+    }
+
+    /// The error a command answers with, whichever stage produced it.
+    fn committed_error(state: &mut StateMachine, parts: &[&[u8]]) -> String {
+        let response = match commit(state, parts) {
+            Ok(response) => response,
+            Err(error) => error,
+        };
+        match response {
+            Frame::Error(message) => String::from_utf8(message.to_vec()).unwrap(),
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    /// One BF.SCANDUMP step: the next iterator and the chunk.
+    fn scan_bloom(state: &mut StateMachine, key: &[u8], iterator: i64) -> (i64, Vec<u8>) {
+        match committed(
+            state,
+            &[b"BF.SCANDUMP", key, iterator.to_string().as_bytes()],
+        ) {
+            Frame::Array(parts) => match &parts[..] {
+                [Frame::Integer(next), Frame::BulkString(data)] => (*next, data.to_vec()),
+                other => panic!("unexpected SCANDUMP reply {other:?}"),
+            },
+            other => panic!("unexpected SCANDUMP reply {other:?}"),
+        }
+    }
 
     #[test]
-    fn bloom_filter_adds_queries_and_replays_deterministically() {
+    fn bloom_filters_scale_and_answer_like_redisbloom() {
         let mut state = StateMachine::default();
+        let int = Frame::Integer;
+        let text = Frame::simple_string;
+        let own_bytes =
+            (std::mem::size_of::<ScalableBloom>() + std::mem::size_of::<BloomLayer>()) as i64;
+        // The default filter holds 100 items. Its first layer is sized for
+        // half the requested error rate, the rest paying for the layers to
+        // come: 144 bytes and 8 hashes, RedisBloom's own layout.
+        assert_eq!(committed(&mut state, &[b"BF.ADD", b"bf", b"alpha"]), int(1));
+        assert_eq!(committed(&mut state, &[b"BF.ADD", b"bf", b"alpha"]), int(0));
         assert_eq!(
-            state
-                .execute_request(command(&[b"BF.RESERVE", b"bf", b"0.01", b"1000"]))
-                .unwrap()
-                .1,
-            Frame::simple_string("OK")
+            committed(&mut state, &[b"BF.EXISTS", b"bf", b"alpha"]),
+            int(1)
         );
-        // Double reserve fails like RedisBloom.
-        let duplicate = state
-            .execute_request(command(&[b"BF.RESERVE", b"bf", b"0.01", b"1000"]))
-            .unwrap_err()
-            .to_string();
-        assert!(duplicate.contains("item exists"));
+        assert_eq!(
+            committed(&mut state, &[b"BF.EXISTS", b"bf", b"omega"]),
+            int(0)
+        );
+        assert_eq!(
+            committed(&mut state, &[b"BF.INFO", b"bf"]),
+            Frame::Map(vec![
+                (text("Capacity"), int(100)),
+                (text("Size"), int(own_bytes + 144)),
+                (text("Number of filters"), int(1)),
+                (text("Number of items inserted"), int(1)),
+                (text("Expansion rate"), int(2)),
+            ])
+        );
+        assert_eq!(
+            committed(&mut state, &[b"BF.INFO", b"bf", b"CAPACITY"]),
+            Frame::Map(vec![(text("Capacity"), int(100))])
+        );
+        assert_eq!(committed(&mut state, &[b"BF.CARD", b"bf"]), int(1));
 
-        // ADD always returns 1 in this implementation (we do not track
-        // may-exist-vs-new).
-        assert_eq!(
-            state
-                .execute_request(command(&[b"BF.ADD", b"bf", b"alpha"]))
-                .unwrap()
-                .1,
-            Frame::Integer(1)
-        );
-        assert_eq!(
-            state
-                .execute_request(command(&[b"BF.EXISTS", b"bf", b"alpha"]))
-                .unwrap()
-                .1,
-            Frame::Integer(1)
-        );
-        assert_eq!(
-            state
-                .execute_request(command(&[b"BF.EXISTS", b"bf", b"not-added"]))
-                .unwrap()
-                .1,
-            Frame::Integer(0)
-        );
-
-        // Replay determinism: a fresh replica applying the same operations
-        // reports identical membership, including the false-positive
-        // boundary.
-        let (reserve, _) = state
-            .prepare_request(command(&[b"BF.RESERVE", b"bf2", b"0.01", b"1000"]))
-            .unwrap();
-        let (add, _) = state
-            .prepare_request(command(&[b"BF.ADD", b"bf2", b"alpha"]))
-            .unwrap();
-        let mut replay = StateMachine::default();
-        replay.apply(reserve.expect("reserve must replicate"));
-        replay.apply(add.expect("add must replicate"));
-        assert_eq!(
-            replay
-                .execute_request(command(&[b"BF.EXISTS", b"bf2", b"alpha"]))
-                .unwrap()
-                .1,
-            Frame::Integer(1)
-        );
-        assert_eq!(
-            replay
-                .execute_request(command(&[b"BF.EXISTS", b"bf2", b"not-added"]))
-                .unwrap()
-                .1,
-            state
-                .execute_request(command(&[b"BF.EXISTS", b"bf", b"not-added"]))
-                .unwrap()
-                .1,
-            "identical hash inputs must give identical not-added behavior"
-        );
-
-        // Implicit filter via BF.ADD without reserve.
-        assert_eq!(
-            state
-                .execute_request(command(&[b"BF.ADD", b"implicit", b"x"]))
-                .unwrap()
-                .1,
-            Frame::Integer(1)
-        );
-        assert_eq!(
-            state
-                .execute_request(command(&[b"BF.EXISTS", b"implicit", b"x"]))
-                .unwrap()
-                .1,
-            Frame::Integer(1)
-        );
-
-        // Errors: bad error rate, zero capacity, wrong type.
-        assert!(
-            state
-                .execute_request(command(&[b"BF.RESERVE", b"bad", b"1.5", b"100"]))
-                .is_err()
-        );
-        assert!(
-            state
-                .execute_request(command(&[b"BF.RESERVE", b"bad", b"0.01", b"0"]))
-                .is_err()
-        );
-        state
-            .execute_request(command(&[b"SET", b"text", b"plain"]))
-            .unwrap();
-        let wrong_type = state
-            .execute_request(command(&[b"BF.ADD", b"text", b"x"]))
-            .unwrap_err()
-            .to_string();
-        assert!(wrong_type.contains("WRONGTYPE"));
-
-        // TYPE reports the RedisBloom-style type string.
-        assert_eq!(
-            state.execute_request(command(&[b"TYPE", b"bf"])).unwrap().1,
-            Frame::simple_string("MBbloom--")
-        );
-
-        // False-positive smoke: at 1 percent over 1000 items, querying
-        // 1000 never-inserted items must misfire well under 5 percent.
-        let mut false_positives = 0;
-        for index in 0..1_000_u64 {
-            let item = Bytes::from(format!("probe-{index}"));
-            if let Frame::Integer(1) = state
-                .execute_request(command(&[b"BF.EXISTS", b"bf", &item]))
-                .unwrap()
-                .1
-            {
-                false_positives += 1;
+        // A full layer stays behind and a larger one opens: at 100 items
+        // the second layer opens, at 300 the third. A new item sometimes
+        // hashes to bits that are all set, and the filter then takes it for
+        // one it already has, as any bloom filter does. Whatever was added
+        // is always found back.
+        let layers_at = |items: u64| 1 + u64::from(items > 100) + u64::from(items > 300);
+        let mut items = 1;
+        for index in 0..300_u64 {
+            let item = Bytes::from(format!("item-{index}"));
+            if committed(&mut state, &[b"BF.ADD", b"bf", &item]) == int(1) {
+                items += 1;
             }
+            assert_eq!(
+                committed(&mut state, &[b"BF.INFO", b"bf", b"ITEMS"]),
+                Frame::Map(vec![(text("Number of items inserted"), int(items as i64))]),
+                "item {index}"
+            );
+            assert_eq!(
+                committed(&mut state, &[b"BF.INFO", b"bf", b"FILTERS"]),
+                Frame::Map(vec![(
+                    text("Number of filters"),
+                    int(layers_at(items) as i64)
+                )]),
+                "item {index}"
+            );
         }
+        assert!(items >= 290, "only {items} of 301 items were added");
+        for index in 0..300_u64 {
+            let item = Bytes::from(format!("item-{index}"));
+            assert_eq!(committed(&mut state, &[b"BF.EXISTS", b"bf", &item]), int(1));
+        }
+        assert_eq!(
+            committed(&mut state, &[b"BF.INFO", b"bf", b"CAPACITY"]),
+            Frame::Map(vec![(
+                text("Capacity"),
+                int([100, 300, 700][(layers_at(items) - 1) as usize])
+            )])
+        );
+        assert_eq!(
+            committed(&mut state, &[b"BF.CARD", b"bf"]),
+            int(items as i64)
+        );
+        // Past 300 items the third layer opens, wide enough for all three.
+        for index in 0.. {
+            let filters = Frame::Map(vec![(text("Number of filters"), int(3))]);
+            if committed(&mut state, &[b"BF.INFO", b"bf", b"FILTERS"]) == filters {
+                break;
+            }
+            assert_ne!(index, 100, "the third layer never opened");
+            let item = Bytes::from(format!("fill-{index}"));
+            committed(&mut state, &[b"BF.ADD", b"bf", &item]);
+        }
+        assert_eq!(
+            committed(&mut state, &[b"BF.INFO", b"bf", b"CAPACITY"]),
+            Frame::Map(vec![(text("Capacity"), int(700))])
+        );
+        // The counter followed every layer.
+        let mut recount = state.clone();
+        recount.recompute_memory();
+        assert_eq!(recount.memory_usage(), state.memory_usage());
+        // Layers at their design load misfire on unseen items well under
+        // two percent of the time.
+        let false_positives = (0..2_000_u64)
+            .filter(|index| {
+                let item = Bytes::from(format!("absent-{index}"));
+                committed(&mut state, &[b"BF.EXISTS", b"bf", &item]) == int(1)
+            })
+            .count();
         assert!(
-            false_positives < 50,
-            "false-positive rate must stay below 5 percent, got {false_positives}/1000"
+            false_positives < 40,
+            "false-positive rate too high: {false_positives}/2000"
+        );
+
+        // Many items at once.
+        assert_eq!(
+            committed(&mut state, &[b"BF.MADD", b"m", b"a", b"b", b"a"]),
+            Frame::Array(vec![int(1), int(1), int(0)])
+        );
+        assert_eq!(
+            committed(&mut state, &[b"BF.MEXISTS", b"m", b"a", b"b", b"c"]),
+            Frame::Array(vec![int(1), int(1), int(0)])
+        );
+        // A missing key is an empty filter to lookups.
+        assert_eq!(
+            committed(&mut state, &[b"BF.MEXISTS", b"missing", b"a", b"b"]),
+            Frame::Array(vec![int(0), int(0)])
+        );
+        assert_eq!(
+            committed(&mut state, &[b"BF.EXISTS", b"missing", b"a"]),
+            int(0)
+        );
+        assert_eq!(committed(&mut state, &[b"BF.CARD", b"missing"]), int(0));
+        assert_eq!(committed(&mut state, &[b"EXISTS", b"missing"]), int(0));
+
+        // BF.INSERT shapes the filter it creates, or leaves a missing key
+        // alone under NOCREATE.
+        assert_eq!(
+            committed(
+                &mut state,
+                &[
+                    b"BF.INSERT",
+                    b"ins",
+                    b"CAPACITY",
+                    b"1000",
+                    b"ERROR",
+                    b"0.001",
+                    b"ITEMS",
+                    b"a",
+                    b"b",
+                ]
+            ),
+            Frame::Array(vec![int(1), int(1)])
+        );
+        assert_eq!(
+            committed(
+                &mut state,
+                &[b"BF.INSERT", b"ins", b"NOCREATE", b"ITEMS", b"b", b"c"]
+            ),
+            Frame::Array(vec![int(0), int(1)])
+        );
+        assert_eq!(
+            committed(&mut state, &[b"BF.INFO", b"ins", b"CAPACITY"]),
+            Frame::Map(vec![(text("Capacity"), int(1000))])
+        );
+        assert_eq!(
+            committed(&mut state, &[b"BF.INFO", b"ins", b"EXPANSION"]),
+            Frame::Map(vec![(text("Expansion rate"), int(2))])
+        );
+        assert_eq!(
+            committed_error(
+                &mut state,
+                &[b"BF.INSERT", b"missing", b"NOCREATE", b"ITEMS", b"x"]
+            ),
+            "ERR not found"
+        );
+
+        // A filter that cannot grow answers "full" for a new item, but
+        // still recognizes one it already has.
+        assert_eq!(
+            committed(
+                &mut state,
+                &[b"BF.RESERVE", b"ns", b"0.01", b"10", b"NONSCALING"]
+            ),
+            text("OK")
+        );
+        for index in 0..10_u64 {
+            let item = Bytes::from(format!("n{index}"));
+            assert_eq!(committed(&mut state, &[b"BF.ADD", b"ns", &item]), int(1));
+        }
+        assert_eq!(committed(&mut state, &[b"BF.ADD", b"ns", b"n0"]), int(0));
+        assert_eq!(
+            committed_error(&mut state, &[b"BF.ADD", b"ns", b"extra"]),
+            "ERR non scaling filter is full"
+        );
+        assert_eq!(
+            committed(&mut state, &[b"BF.INFO", b"ns", b"EXPANSION"]),
+            Frame::Map(vec![(text("Expansion rate"), Frame::Null)])
+        );
+        assert_eq!(
+            committed(&mut state, &[b"BF.INFO", b"ns", b"SIZE"]),
+            Frame::Map(vec![(text("Size"), int(own_bytes + 16))])
+        );
+        // EXPANSION 0 says the same thing.
+        assert_eq!(
+            committed(
+                &mut state,
+                &[b"BF.RESERVE", b"zero", b"0.01", b"10", b"EXPANSION", b"0"]
+            ),
+            text("OK")
+        );
+        assert_eq!(
+            committed(&mut state, &[b"BF.INFO", b"zero", b"EXPANSION"]),
+            Frame::Map(vec![(text("Expansion rate"), Frame::Null)])
+        );
+        // A rate above the ceiling is sized as the ceiling.
+        for (key, rate) in [(b"capped".as_slice(), "0.9"), (b"ceiling", "0.25")] {
+            assert_eq!(
+                committed(
+                    &mut state,
+                    &[b"BF.RESERVE", key, rate.as_bytes(), b"1000", b"NONSCALING"]
+                ),
+                text("OK")
+            );
+        }
+        assert_eq!(
+            committed(&mut state, &[b"BF.INFO", b"capped", b"SIZE"]),
+            committed(&mut state, &[b"BF.INFO", b"ceiling", b"SIZE"])
+        );
+
+        // Rejections, each with the text RedisBloom answers with.
+        let out_of_range = "ERR error rate must be in the range (0.000000, 1.000000)";
+        let not_enough = "ERR wrong number of arguments for 'bf.insert' command";
+        let invalid: &[(&[&[u8]], &str)] = &[
+            (
+                &[b"BF.RESERVE", b"bad", b"abc", b"100"],
+                "ERR bad error rate",
+            ),
+            (&[b"BF.RESERVE", b"bad", b"0", b"100"], out_of_range),
+            (&[b"BF.RESERVE", b"bad", b"1", b"100"], out_of_range),
+            (&[b"BF.RESERVE", b"bad", b"-0.01", b"100"], out_of_range),
+            (
+                &[b"BF.RESERVE", b"bad", b"nan", b"100"],
+                "ERR bad error rate",
+            ),
+            (
+                &[b"BF.RESERVE", b"bad", b"0.01", b"abc"],
+                "ERR bad capacity",
+            ),
+            (
+                &[b"BF.RESERVE", b"bad", b"0.01", b"0"],
+                "ERR capacity must be in the range [1, 1073741824]",
+            ),
+            (
+                &[b"BF.RESERVE", b"bad", b"0.01", b"1073741825"],
+                "ERR capacity must be in the range [1, 1073741824]",
+            ),
+            (&[b"BF.RESERVE", b"bad", b"0.01", b"-1"], "ERR bad capacity"),
+            (
+                &[b"BF.RESERVE", b"bad", b"0.01", b"10", b"EXPANSION", b"x"],
+                "ERR bad expansion",
+            ),
+            (
+                &[
+                    b"BF.RESERVE",
+                    b"bad",
+                    b"0.01",
+                    b"10",
+                    b"EXPANSION",
+                    b"40000",
+                ],
+                "ERR expansion must be in the range [0, 32768]",
+            ),
+            (
+                &[b"BF.RESERVE", b"bad", b"0.01", b"10", b"EXPANSION", b"-1"],
+                "ERR bad expansion",
+            ),
+            (
+                &[b"BF.RESERVE", b"bad", b"0.01", b"10", b"EXPANSION"],
+                "ERR no expansion",
+            ),
+            (
+                &[
+                    b"BF.RESERVE",
+                    b"bad",
+                    b"0.01",
+                    b"10",
+                    b"EXPANSION",
+                    b"2",
+                    b"NONSCALING",
+                ],
+                "ERR Nonscaling filters cannot expand",
+            ),
+            (
+                &[b"BF.RESERVE", b"bad", b"0.01", b"10", b"FOO"],
+                "ERR syntax error",
+            ),
+            (
+                &[
+                    b"BF.RESERVE",
+                    b"bad",
+                    b"0.01",
+                    b"10",
+                    b"NONSCALING",
+                    b"NONSCALING",
+                ],
+                "ERR syntax error",
+            ),
+            (
+                &[
+                    b"BF.RESERVE",
+                    b"bad",
+                    b"0.01",
+                    b"10",
+                    b"EXPANSION",
+                    b"2",
+                    b"EXPANSION",
+                    b"2",
+                ],
+                "ERR wrong number of arguments for 'bf.reserve' command",
+            ),
+            (&[b"BF.RESERVE", b"bf", b"0.01", b"10"], "ERR item exists"),
+            (
+                &[b"BF.RESERVE", b"bad", b"0.01"],
+                "ERR wrong number of arguments for 'bf.reserve' command",
+            ),
+            (&[b"BF.INSERT", b"ins", b"ITEMS"], not_enough),
+            (&[b"BF.INSERT", b"ins", b"CAPACITY", b"1000"], not_enough),
+            (&[b"BF.INSERT", b"ins"], not_enough),
+            (
+                &[b"BF.INSERT", b"ins", b"FOO", b"ITEMS", b"x"],
+                "ERR Unknown argument received",
+            ),
+            (
+                &[b"BF.INSERT", b"ins", b"ERROR", b"5", b"ITEMS", b"x"],
+                "ERR Bad error rate",
+            ),
+            (
+                &[b"BF.INSERT", b"ins", b"CAPACITY", b"x", b"ITEMS", b"x"],
+                "ERR Bad capacity",
+            ),
+            (
+                &[
+                    b"BF.INSERT",
+                    b"ins",
+                    b"CAPACITY",
+                    b"1073741825",
+                    b"ITEMS",
+                    b"x",
+                ],
+                "ERR Bad capacity",
+            ),
+            (
+                &[b"BF.INSERT", b"ins", b"EXPANSION", b"x", b"ITEMS", b"x"],
+                "ERR Bad expansion",
+            ),
+            (
+                &[b"BF.INSERT", b"ins", b"EXPANSION", b"40000", b"ITEMS", b"x"],
+                "ERR Bad expansion",
+            ),
+            (
+                &[b"BF.INSERT", b"ins", b"CAPACITY", b"0", b"ITEMS", b"x"],
+                "ERR Bad capacity",
+            ),
+            (
+                &[b"BF.INFO", b"bf", b"FOO"],
+                "ERR Invalid information value",
+            ),
+            (
+                &[b"BF.SCANDUMP", b"bf", b"x"],
+                "ERR Second argument must be numeric",
+            ),
+            (&[b"BF.LOADCHUNK", b"missing", b"2", b"x"], "ERR not found"),
+            (&[b"BF.INFO", b"missing"], "ERR not found"),
+            (&[b"BF.SCANDUMP", b"missing", b"0"], "ERR not found"),
+        ];
+        for (parts, expected) in invalid {
+            let response = match commit(&mut state, parts) {
+                Ok(response) => response,
+                Err(error) => error,
+            };
+            assert_eq!(response, Frame::error(*expected), "{parts:?}");
+        }
+        assert_eq!(committed(&mut state, &[b"EXISTS", b"bad"]), int(0));
+        assert_eq!(committed(&mut state, &[b"EXISTS", b"missing"]), int(0));
+
+        // Only bloom keys answer bloom commands.
+        committed(&mut state, &[b"SET", b"text", b"v"]);
+        let not_a_filter: &[&[&[u8]]] = &[
+            &[b"BF.ADD", b"text", b"x"],
+            &[b"BF.MADD", b"text", b"x"],
+            &[b"BF.INSERT", b"text", b"ITEMS", b"x"],
+            &[b"BF.RESERVE", b"text", b"0.01", b"10"],
+            &[b"BF.EXISTS", b"text", b"x"],
+            &[b"BF.MEXISTS", b"text", b"x"],
+            &[b"BF.INFO", b"text"],
+            &[b"BF.CARD", b"text"],
+            &[b"BF.SCANDUMP", b"text", b"0"],
+            &[b"BF.LOADCHUNK", b"text", b"2", b"x"],
+        ];
+        for parts in not_a_filter {
+            assert_eq!(committed_error(&mut state, parts), WRONG_TYPE, "{parts:?}");
+        }
+        assert_eq!(
+            committed(&mut state, &[b"GET", b"text"]),
+            Frame::bulk_string("v")
+        );
+        assert_eq!(committed(&mut state, &[b"TYPE", b"bf"]), text("MBbloom--"));
+
+        // A dump reloads into the same filter: the header first, then
+        // every chunk with the iterator it came with.
+        let (next, header) = scan_bloom(&mut state, b"bf", 0);
+        assert_eq!((next, header.len()), (1, 20 + 53 * 3));
+        assert_eq!(
+            committed(
+                &mut state,
+                &[b"BF.LOADCHUNK", b"copy", b"1", header.as_slice()]
+            ),
+            text("OK")
+        );
+        let mut chunks = Vec::new();
+        let mut iterator = 1;
+        loop {
+            let (next, data) = scan_bloom(&mut state, b"bf", iterator);
+            if next == 0 {
+                assert!(data.is_empty());
+                break;
+            }
+            iterator = next;
+            chunks.push((iterator, data));
+        }
+        let sizes: Vec<usize> = chunks.iter().map(|(_, data)| data.len()).collect();
+        assert_eq!(sizes, vec![144, 312, 696]);
+        for (iterator, data) in chunks {
+            let iterator = iterator.to_string();
+            assert_eq!(
+                committed(
+                    &mut state,
+                    &[
+                        b"BF.LOADCHUNK",
+                        b"copy",
+                        iterator.as_bytes(),
+                        data.as_slice()
+                    ]
+                ),
+                text("OK"),
+                "chunk {iterator}"
+            );
+        }
+        assert_eq!(
+            committed(&mut state, &[b"BF.INFO", b"copy"]),
+            committed(&mut state, &[b"BF.INFO", b"bf"])
+        );
+        for index in (0..3_u64).chain(280..302) {
+            let item = Bytes::from(format!("item-{index}"));
+            assert_eq!(
+                committed(&mut state, &[b"BF.EXISTS", b"copy", &item]),
+                committed(&mut state, &[b"BF.EXISTS", b"bf", &item]),
+                "item {index}"
+            );
+        }
+        assert_eq!(
+            committed(&mut state, &[b"BF.ADD", b"copy", b"item-5"]),
+            int(0)
+        );
+        // What LOADCHUNK refuses.
+        let junk = [0_u8; 21];
+        assert_eq!(
+            committed_error(
+                &mut state,
+                &[b"BF.LOADCHUNK", b"fresh", b"1", junk.as_slice()]
+            ),
+            "ERR received bad data"
+        );
+        assert_eq!(committed(&mut state, &[b"EXISTS", b"fresh"]), int(0));
+        assert_eq!(
+            committed_error(
+                &mut state,
+                &[b"BF.LOADCHUNK", b"copy", b"5000", junk.as_slice()]
+            ),
+            "ERR invalid offset - no link found"
+        );
+        let long = [7_u8; 100];
+        assert_eq!(
+            committed_error(
+                &mut state,
+                &[b"BF.LOADCHUNK", b"copy", b"200", long.as_slice()]
+            ),
+            "ERR invalid chunk - Too big for current filter"
+        );
+        assert_eq!(
+            committed_error(
+                &mut state,
+                &[b"BF.LOADCHUNK", b"copy", b"20", long.as_slice()]
+            ),
+            "ERR received bad data"
+        );
+
+        // The memory gate sees a filter's whole first layer before it is
+        // allocated.
+        let mut capped = StateMachine::default();
+        capped.set_max_memory(Some(100));
+        assert_eq!(
+            committed_error(&mut capped, &[b"BF.RESERVE", b"big", b"0.01", b"1000"]),
+            "OOM command not allowed when used memory > 'maxmemory'"
+        );
+        assert_eq!(committed(&mut capped, &[b"EXISTS", b"big"]), int(0));
+        assert_eq!(
+            committed(&mut capped, &[b"BF.RESERVE", b"small", b"0.01", b"2"]),
+            text("OK")
+        );
+    }
+
+    #[test]
+    fn filters_written_in_the_old_layout_keep_their_items() {
+        let int = Frame::Integer;
+        let text = Frame::simple_string;
+        // One item in the layout from before the scalable filter: an FNV
+        // hash into a 16-byte bitmap, most significant bit first.
+        let (a, _) = legacy_bloom_pair(b"kept", 128);
+        let mut bitmap = vec![0_u8; 16];
+        bitmap[(a / 8) as usize] |= 0x80 >> (a % 8);
+        let mut old = StateMachine::default();
+        old.values.insert(
+            Bytes::from_static(b"old"),
+            Entry {
+                value: Value::BloomFilter {
+                    bits: Bytes::from(bitmap),
+                    hash_count: 1,
+                    inserted: 1,
+                },
+                expire_at: None,
+                version: 1,
+            },
+        );
+        old.recompute_memory();
+
+        // Reads answer with the hash the bits were set with.
+        assert_eq!(
+            committed(&mut old, &[b"BF.EXISTS", b"old", b"kept"]),
+            int(1)
+        );
+        assert_eq!(
+            committed(&mut old, &[b"BF.EXISTS", b"old", b"gone"]),
+            int(0)
+        );
+        assert_eq!(committed(&mut old, &[b"BF.CARD", b"old"]), int(1));
+        assert_eq!(committed(&mut old, &[b"TYPE", b"old"]), text("MBbloom--"));
+        // A write carries the filter over: the item is still found, and
+        // the next new one opens a layer sized the new way.
+        assert_eq!(committed(&mut old, &[b"BF.ADD", b"old", b"kept"]), int(0));
+        assert_eq!(committed(&mut old, &[b"BF.ADD", b"old", b"fresh"]), int(1));
+        assert_eq!(
+            committed(&mut old, &[b"BF.EXISTS", b"old", b"kept"]),
+            int(1)
+        );
+        assert_eq!(
+            committed(&mut old, &[b"BF.EXISTS", b"old", b"fresh"]),
+            int(1)
+        );
+        assert_eq!(
+            committed(&mut old, &[b"BF.INFO", b"old", b"FILTERS"]),
+            Frame::Map(vec![(text("Number of filters"), int(2))])
+        );
+        assert_eq!(
+            committed(&mut old, &[b"BF.INFO", b"old", b"CAPACITY"]),
+            Frame::Map(vec![(text("Capacity"), int(100))])
+        );
+        assert_eq!(committed(&mut old, &[b"BF.CARD", b"old"]), int(2));
+        let mut recount = old.clone();
+        recount.recompute_memory();
+        assert_eq!(recount.memory_usage(), old.memory_usage());
+        // Its bits cannot be read the RedisBloom way, so no dump of it
+        // is handed out.
+        assert_eq!(
+            committed_error(&mut old, &[b"BF.SCANDUMP", b"old", b"1"]),
+            "ERR received bad data"
+        );
+        // And it survives a snapshot like any other value.
+        let mut restored: StateMachine =
+            bincode::deserialize(&bincode::serialize(&old).unwrap()).unwrap();
+        assert_eq!(restored, old);
+        assert_eq!(
+            committed(&mut restored, &[b"BF.EXISTS", b"old", b"kept"]),
+            int(1)
         );
     }
 
@@ -8228,6 +9694,10 @@ mod tests {
         assert_eq!(reply(&mut state, &[b"EXISTS", b"k"]), Frame::Integer(1));
         assert_eq!(reply(&mut state, &[b"STRLEN", b"k"]), Frame::Integer(1));
     }
+
+    /// Compatibility matrix for every SET option combination and the
+    /// EXPIRE/PEXPIRE protocol boundary, driven by an explicit table so the
+    /// supported surface is readable in one place.
 
     #[test]
     fn set_option_matrix_and_expire_boundaries() {
@@ -10903,14 +12373,14 @@ mod tests {
         }
         assert_eq!(
             state
-                .prepare_request_inner(command(&[b"BF.RESERVE", b"k", b"0.01", b"100000001"]))
+                .prepare_request_inner(command(&[b"BF.RESERVE", b"k", b"0.01", b"1073741825"]))
                 .unwrap_err()
                 .to_string(),
-            "ERR capacity must be not greater than 100000000"
+            "ERR capacity must be in the range [1, 1073741824]"
         );
         assert!(
             state
-                .prepare_request_inner(command(&[b"BF.RESERVE", b"k", b"0.01", b"100000000"]))
+                .prepare_request_inner(command(&[b"BF.RESERVE", b"k", b"0.01", b"1073741824"]))
                 .is_ok()
         );
         for request in [
