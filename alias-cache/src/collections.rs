@@ -355,14 +355,16 @@ where
     }
 }
 
-/// A finite f64 that orders by value, matching Redis: scores are rejected
-/// at parse/apply unless finite, so total_cmp is a total order here.
+/// An f64 that orders by value, the way Redis orders scores: the
+/// infinities are ordinary values at both ends, and the two zeros are one
+/// score, so members with 0 and -0 sort by name. NaN never gets in: every
+/// score is checked before it is stored.
 #[derive(Clone, Copy, Debug)]
 pub struct OrderedScore(pub f64);
 
 impl PartialEq for OrderedScore {
     fn eq(&self, other: &Self) -> bool {
-        self.0.total_cmp(&other.0) == std::cmp::Ordering::Equal
+        self.cmp(other) == std::cmp::Ordering::Equal
     }
 }
 impl Eq for OrderedScore {}
@@ -373,8 +375,111 @@ impl PartialOrd for OrderedScore {
 }
 impl Ord for OrderedScore {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.total_cmp(&other.0)
+        if self.0 == 0.0 && other.0 == 0.0 {
+            std::cmp::Ordering::Equal
+        } else {
+            self.0.total_cmp(&other.0)
+        }
     }
+}
+
+/// One end of a score range. The infinities are ordinary values here.
+#[derive(Clone, Copy, Debug)]
+pub struct ScoreBound {
+    pub score: f64,
+    pub excluded: bool,
+}
+
+impl ScoreBound {
+    /// Whether a score is inside at this end. `low` tells which end.
+    pub fn includes(self, score: f64, low: bool) -> bool {
+        match (low, self.excluded) {
+            (true, false) => score >= self.score,
+            (true, true) => score > self.score,
+            (false, false) => score <= self.score,
+            (false, true) => score < self.score,
+        }
+    }
+}
+
+/// One end of a byte range for BYLEX: `-` and `+` are the open ends,
+/// `[name` includes the member and `(name` leaves it out. The two open ends
+/// are not the same thing: as a ceiling `-` lets nothing through.
+#[derive(Clone, Copy, Debug)]
+pub enum LexBound<'a> {
+    Lowest,
+    Member { name: &'a [u8], excluded: bool },
+    Highest,
+}
+
+impl<'a> LexBound<'a> {
+    /// Whether a member is inside at this end, `low` being the end the
+    /// walk starts from.
+    pub fn includes(self, member: &[u8], low: bool) -> bool {
+        match self {
+            Self::Lowest => low,
+            Self::Highest => !low,
+            Self::Member { name, excluded } => match (low, excluded) {
+                (true, false) => member >= name,
+                (true, true) => member > name,
+                (false, false) => member <= name,
+                (false, true) => member < name,
+            },
+        }
+    }
+
+    /// The member this end is tied to, and whether it is left out.
+    fn named(self) -> Option<(&'a [u8], bool)> {
+        match self {
+            Self::Member { name, excluded } => Some((name, excluded)),
+            _ => None,
+        }
+    }
+}
+
+/// What ZADD does with each member's score.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ScoreChange {
+    Always,
+    /// NX: a member that is there keeps its score.
+    Never,
+    /// GT: only a greater score replaces the old one.
+    IfGreater,
+    /// LT: only a lesser one.
+    IfLesser,
+}
+
+/// The flags of one ZADD.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SortedSetMode {
+    /// XX leaves members that are missing out.
+    pub add_missing: bool,
+    pub change: ScoreChange,
+}
+
+/// Whether an upsert sets this score.
+fn upsert_takes(previous: Option<i64>, score: i64, mode: &SortedSetMode) -> bool {
+    match previous {
+        None => mode.add_missing,
+        Some(old) => match mode.change {
+            ScoreChange::Never => false,
+            ScoreChange::Always => true,
+            ScoreChange::IfGreater => score_as_f64(score) > score_as_f64(old),
+            ScoreChange::IfLesser => score_as_f64(score) < score_as_f64(old),
+        },
+    }
+}
+
+fn score_as_f64(score: i64) -> f64 {
+    f64::from_bits(score as u64)
+}
+
+/// How a `*STORE` command folds its sources into the destination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SetCombine {
+    Union,
+    Intersection,
+    Difference,
 }
 
 /// Sorted set with a score-ordered rank index, the layout used by Redis:
@@ -479,6 +584,133 @@ impl SortedSet {
         let score = self.scores.get(member).copied()?;
         let ordered = OrderedScore(f64::from_bits(score as u64));
         Some(self.index.range(..&(ordered, member.clone())).count())
+    }
+
+    /// Set scores under a ZADD mode, member by member in order. Returns how
+    /// many members were added, how many scores moved (the two zeros are one
+    /// score), and the bytes the new members take.
+    pub fn upsert(
+        &mut self,
+        entries: Vec<(Bytes, i64)>,
+        mode: &SortedSetMode,
+    ) -> (usize, usize, usize) {
+        let (mut added, mut moved, mut bytes) = (0, 0, 0);
+        for (member, score) in entries {
+            let previous = self.scores.get(&member).copied();
+            if !upsert_takes(previous, score, mode) {
+                continue;
+            }
+            match previous {
+                None => {
+                    added += 1;
+                    bytes += member.len() + 8;
+                }
+                // Compared as numbers, not bit patterns: -0 does not move 0.
+                Some(old) if score_as_f64(old) != score_as_f64(score) => moved += 1,
+                Some(_) => {}
+            }
+            self.insert(member, score);
+        }
+        (added, moved, bytes)
+    }
+
+    /// What an upsert would reply, read only. A member named twice in one
+    /// command is judged against the score the first naming gave it.
+    pub fn tally(&self, entries: &[(Bytes, i64)], mode: &SortedSetMode) -> (usize, usize) {
+        let (mut added, mut moved) = (0, 0);
+        let mut pending: HashMap<&Bytes, i64> = HashMap::new();
+        for (member, score) in entries {
+            let previous = match pending.get(member) {
+                Some(score) => Some(*score),
+                None => self.scores.get(member).copied(),
+            };
+            if !upsert_takes(previous, *score, mode) {
+                continue;
+            }
+            match previous {
+                None => added += 1,
+                Some(old) if score_as_f64(old) != score_as_f64(*score) => moved += 1,
+                Some(_) => {}
+            }
+            pending.insert(member, *score);
+        }
+        (added, moved)
+    }
+
+    /// Members with scores from `min` to `max`, lowest first: a tree range
+    /// from the lowest score that may be in.
+    pub fn by_score(
+        &self,
+        min: ScoreBound,
+        max: ScoreBound,
+    ) -> impl Iterator<Item = (&Bytes, i64)> + '_ {
+        let start = std::ops::Bound::Included((OrderedScore(min.score), Bytes::new()));
+        self.index
+            .range((start, std::ops::Bound::Unbounded))
+            .filter(move |(score, _)| min.includes(score.0, true))
+            .take_while(move |(score, _)| max.includes(score.0, false))
+            .map(|(score, member)| (member, score.0.to_bits() as i64))
+    }
+
+    /// Members between two byte bounds, as BYLEX reads them: the walk is in
+    /// sorted-set order, passing over every member below `min` and stopping
+    /// at the first past `max`, from the top down when `reverse`. With every
+    /// score equal (the way it is meant to be used) that is a tree range.
+    pub fn by_lex<'a>(
+        &'a self,
+        min: LexBound<'a>,
+        max: LexBound<'a>,
+        reverse: bool,
+    ) -> Vec<&'a Bytes> {
+        // The caller hands the floor and the ceiling whatever way the walk
+        // goes, so a range that crosses over, like `[b` under `[a`, is
+        // empty in both directions.
+        let (low, high) = (min, max);
+        if let Some((first, last)) = self.index.first().zip(self.index.last())
+            && first.0 == last.0
+        {
+            let crossed = match (low.named(), high.named()) {
+                (Some((a, a_out)), Some((b, b_out))) => a > b || (a == b && (a_out || b_out)),
+                _ => matches!(low, LexBound::Highest) || matches!(high, LexBound::Lowest),
+            };
+            if crossed {
+                return Vec::new();
+            }
+            let score = first.0;
+            let bound = |name: &'a [u8], excluded: bool| {
+                let key = (score, Bytes::copy_from_slice(name));
+                if excluded {
+                    std::ops::Bound::Excluded(key)
+                } else {
+                    std::ops::Bound::Included(key)
+                }
+            };
+            let start = low
+                .named()
+                .map_or(std::ops::Bound::Unbounded, |(name, excluded)| {
+                    bound(name, excluded)
+                });
+            let end = high
+                .named()
+                .map_or(std::ops::Bound::Unbounded, |(name, excluded)| {
+                    bound(name, excluded)
+                });
+            let range = self.index.range((start, end)).map(|(_, member)| member);
+            return if reverse {
+                range.rev().collect()
+            } else {
+                range.collect()
+            };
+        }
+        // Mixed scores: the walk Redis itself makes. It starts past the
+        // bound nearest the end it begins at, and stops at the other.
+        let (start, start_low) = if reverse { (max, false) } else { (min, true) };
+        let (stop, stop_low) = if reverse { (min, true) } else { (max, false) };
+        self.score_order(reverse)
+            .map(|(member, _)| member)
+            .skip_while(move |member| !start.includes(member, start_low))
+            .take_while(move |member| stop.includes(member, stop_low))
+            .collect()
     }
 }
 
@@ -798,11 +1030,11 @@ mod tests {
             .score_order(false)
             .map(|(member, _)| String::from_utf8_lossy(member).into_owned())
             .collect();
-        // score ascending (total_cmp puts -0.0 before 0.0), member
-        // ascending within a tie — exactly what the old per-call sort did.
+        // Score ascending, member ascending within a tie. The two zeros
+        // are one score, as in Redis, so they sort by name.
         assert_eq!(
             forward,
-            vec!["z", "neg-zero", "m", "pos-zero", "tiny", "a", "b", "top"]
+            vec!["z", "m", "neg-zero", "pos-zero", "tiny", "a", "b", "top"]
         );
         let reverse: Vec<String> = set
             .score_order(true)
@@ -824,7 +1056,7 @@ mod tests {
             set.score_order(false)
                 .next()
                 .map(|(member, _)| member.clone()),
-            Some(Bytes::from("neg-zero"))
+            Some(Bytes::from("m"))
         );
         // removals keep the index in step
         assert!(set.remove(&Bytes::from("top")));

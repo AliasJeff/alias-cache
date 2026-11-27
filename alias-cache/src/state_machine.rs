@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 
-use crate::collections::{ArrayHash, ArraySet, DeterministicRng, SortedSet};
+use crate::collections::{
+    ArrayHash, ArraySet, DeterministicRng, LexBound, ScoreBound, ScoreChange, SetCombine,
+    SortedSet, SortedSetMode,
+};
 use crate::error::{Error, Result};
 use crate::protocol::{Frame, Request, format_double};
 
@@ -16,6 +19,7 @@ const CLIENT_RESULT_CACHE_CAPACITY: usize = 4_096;
 const WRONG_TYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
 
 const OVERFLOW: &str = "ERR increment or decrement would overflow";
+const NOT_A_NUMBER: &str = "ERR resulting score is not a number (NaN)";
 
 /// The fields of one stream entry, in the order XADD gave them.
 type StreamFields = Vec<(Bytes, Bytes)>;
@@ -187,12 +191,20 @@ const COMMANDS: &[(&[u8], usize, usize, bool)] = &[
     (b"SDIFF", 3, ANY_ARGS, false),
     (b"SINTER", 3, ANY_ARGS, false),
     (b"SUNION", 3, ANY_ARGS, false),
+    (b"SINTERSTORE", 3, ANY_ARGS, true),
+    (b"SUNIONSTORE", 3, ANY_ARGS, true),
+    (b"SDIFFSTORE", 3, ANY_ARGS, true),
     (b"ZADD", 4, ANY_ARGS, true),
     (b"ZINCRBY", 4, 4, true),
     (b"ZREM", 3, ANY_ARGS, true),
     (b"ZSCORE", 3, 3, false),
     (b"ZCARD", 2, 2, false),
-    (b"ZRANGE", 4, 5, false),
+    (b"ZRANGE", 4, ANY_ARGS, false),
+    (b"ZRANGEBYSCORE", 4, ANY_ARGS, false),
+    (b"ZREVRANGEBYSCORE", 4, ANY_ARGS, false),
+    (b"ZCOUNT", 4, 4, false),
+    (b"ZPOPMIN", 2, 3, true),
+    (b"ZPOPMAX", 2, 3, true),
     (b"ZREVRANGE", 4, 5, false),
     (b"ZRANK", 3, 3, false),
     (b"ZREVRANK", 3, 3, false),
@@ -486,6 +498,27 @@ pub enum Operation {
     },
     /// FLUSHALL and FLUSHDB: there is one keyspace here, so both drop it.
     Flush,
+    /// ZADD with NX, XX, GT, LT or CH. `SortedSetAdd` stays for entries
+    /// written before the flags.
+    SortedSetUpsert {
+        key: Bytes,
+        entries: Vec<(Bytes, i64)>,
+        mode: SortedSetMode,
+        /// CH: the reply counts the scores that moved too.
+        count_changes: bool,
+    },
+    /// ZPOPMIN and ZPOPMAX: the `greatest` scored members go.
+    SortedSetPop {
+        key: Bytes,
+        count: Option<u64>,
+        greatest: bool,
+    },
+    /// SDIFFSTORE, SINTERSTORE and SUNIONSTORE, combined at apply.
+    SetStore {
+        dest: Bytes,
+        sources: Vec<Bytes>,
+        combine: SetCombine,
+    },
 }
 
 /// The filter to create when a bloom key is missing.
@@ -560,7 +593,10 @@ impl Operation {
             | Self::SetIfMissing { .. }
             | Self::GetSet { .. }
             | Self::Rename { .. }
-            | Self::Flush => 0,
+            | Self::Flush
+            | Self::SortedSetUpsert { .. }
+            | Self::SortedSetPop { .. }
+            | Self::SetStore { .. } => 0,
             Self::AdvanceTime { write_time } => *write_time,
             Self::Transaction { write_time, .. } => *write_time,
             Self::Request { .. } => 0,
@@ -614,6 +650,9 @@ impl Operation {
             | Self::GetSet { .. }
             | Self::Rename { .. }
             | Self::Flush
+            | Self::SortedSetUpsert { .. }
+            | Self::SortedSetPop { .. }
+            | Self::SetStore { .. }
             | Self::Request { .. } => &[],
         }
     }
@@ -1845,6 +1884,42 @@ impl StateMachine {
                 }
                 _ => 0,
             },
+            Operation::SortedSetUpsert {
+                key, entries, mode, ..
+            } => {
+                let sorted_set = self.sorted_set_for_key(key).ok().flatten();
+                let incoming = entries
+                    .iter()
+                    .filter(|(member, _)| sorted_set.is_none_or(|set| set.score(member).is_none()))
+                    .map(|(member, _)| member.len() as u64 + 8)
+                    .sum();
+                // XX cannot add a member.
+                self.collection_growth(key, if mode.add_missing { incoming } else { 0 }, |value| {
+                    matches!(value, Value::SortedSet(_))
+                })
+            }
+            Operation::SetStore {
+                dest,
+                sources,
+                combine,
+            } => {
+                let bytes =
+                    |set: &ArraySet| set.iter().map(|member| member.len() as u64).sum::<u64>();
+                // A union is at most the sources together, anything else at
+                // most the first one.
+                let bound = match combine {
+                    SetCombine::Union => sources
+                        .iter()
+                        .filter_map(|key| self.set_for_key(key).ok().flatten())
+                        .map(bytes)
+                        .sum(),
+                    _ => sources
+                        .first()
+                        .and_then(|key| self.set_for_key(key).ok().flatten())
+                        .map_or(0, bytes),
+                };
+                (dest.len() as u64 + bound).saturating_sub(self.live_size(dest))
+            }
             // Everything else frees, rewrites in place, or is gated where
             // its size becomes known.
             _ => 0,
@@ -2062,7 +2137,10 @@ impl StateMachine {
             | Operation::SetIfMissing { .. }
             | Operation::GetSet { .. }
             | Operation::Rename { .. }
-            | Operation::Flush => None,
+            | Operation::Flush
+            | Operation::SortedSetUpsert { .. }
+            | Operation::SortedSetPop { .. }
+            | Operation::SetStore { .. } => None,
             Operation::AdvanceTime { write_time } => Some(*write_time),
             Operation::Transaction { write_time, .. } => Some(*write_time),
             Operation::Request { .. } => None,
@@ -2433,9 +2511,12 @@ impl StateMachine {
                     },
                 };
                 let total = score_as_f64(current) + score_as_f64(increment);
-                if !total.is_finite() {
-                    return ApplyResult::Response(Frame::error(OVERFLOW));
+                // The two infinities do not add up to a score.
+                if total.is_nan() {
+                    return ApplyResult::Response(Frame::error(NOT_A_NUMBER));
                 }
+                let member_bytes = member.len() as u64 + 8;
+                let mut added_bytes = 0_u64;
                 match existing {
                     None => {
                         let mut sorted_set = SortedSet::new();
@@ -2454,13 +2535,15 @@ impl StateMachine {
                         let Value::SortedSet(sorted_set) = &mut entry.value else {
                             unreachable!("type verified above");
                         };
+                        // A score change never moves memory; a member that
+                        // is new does, and used to go uncounted.
+                        added_bytes = u64::from(sorted_set.score(&member).is_none()) * member_bytes;
                         sorted_set.insert(member, total.to_bits() as i64);
                         // The old path always re-inserted on success.
                         entry.version = entry.version.wrapping_add(1);
-                        // A score change never moves memory: entry_size
-                        // counts member.len + 8 per member.
                     }
                 }
+                self.memory_bytes = self.memory_bytes.saturating_add(added_bytes);
                 ApplyResult::Response(score_frame(total))
             }
             Operation::ListPush {
@@ -3325,6 +3408,75 @@ impl StateMachine {
                 self.expiry_wheel.reset(self.logical_time);
                 ApplyResult::Response(Frame::simple_string("OK"))
             }
+            Operation::SortedSetUpsert {
+                key,
+                entries,
+                mode,
+                count_changes,
+            } => self.apply_sorted_set_upsert(key, entries, mode, count_changes),
+            Operation::SortedSetPop {
+                key,
+                count,
+                greatest,
+            } => {
+                let popped = sorted_set_head(&key, count, greatest, self);
+                if popped.is_empty() {
+                    return ApplyResult::Response(Frame::Array(Vec::new()));
+                }
+                let mut reply = Vec::with_capacity(popped.len() * 2);
+                let mut removed_bytes = 0_u64;
+                let drained = {
+                    let entry = self.live_entry_mut(&key).expect("a live sorted set above");
+                    let Value::SortedSet(sorted_set) = &mut entry.value else {
+                        unreachable!("a sorted set above");
+                    };
+                    for (member, score) in &popped {
+                        sorted_set.remove(member);
+                        removed_bytes += member.len() as u64 + 8;
+                        reply.push(Frame::BulkString(member.clone()));
+                        reply.push(Frame::bulk_string(format_score(*score)));
+                    }
+                    entry.version = entry.version.wrapping_add(1);
+                    sorted_set.is_empty()
+                };
+                self.memory_bytes = self.memory_bytes.saturating_sub(removed_bytes);
+                if drained {
+                    let _ = self.remove_entry(&key);
+                }
+                ApplyResult::Response(Frame::Array(reply))
+            }
+            Operation::SetStore {
+                dest,
+                sources,
+                combine,
+            } => {
+                // Every source is read first: one of another type fails the
+                // whole command, and the destination is not its own source.
+                let mut sets = Vec::with_capacity(sources.len());
+                for source in &sources {
+                    sets.push(match self.live_entry(source).map(|entry| &entry.value) {
+                        None => None,
+                        Some(Value::Set(set)) => Some(set.as_ref()),
+                        Some(_) => return ApplyResult::Response(wrong_type_frame()),
+                    });
+                }
+                let members = combine_sets(sets.into_iter(), combine);
+                let kept = members.len();
+                let _ = self.remove_entry(&dest);
+                if !members.is_empty() {
+                    let mut set = ArraySet::new();
+                    set.extend(members);
+                    self.insert_entry(
+                        dest,
+                        Entry {
+                            value: Value::Set(Box::new(set)),
+                            expire_at: None,
+                            version: 0,
+                        },
+                    );
+                }
+                ApplyResult::Response(Frame::Integer(kept as i64))
+            }
             Operation::Expire { key, expire_at, .. }
             | Operation::ExpireSeconds { key, expire_at, .. } => {
                 let version = self.version_clock.wrapping_add(1);
@@ -3759,6 +3911,15 @@ impl StateMachine {
         if command.eq_ignore_ascii_case(b"SUNION") {
             return self.execute_set_union(arguments);
         }
+        if command.eq_ignore_ascii_case(b"SINTERSTORE") {
+            return self.execute_set_store(arguments, SetCombine::Intersection);
+        }
+        if command.eq_ignore_ascii_case(b"SUNIONSTORE") {
+            return self.execute_set_store(arguments, SetCombine::Union);
+        }
+        if command.eq_ignore_ascii_case(b"SDIFFSTORE") {
+            return self.execute_set_store(arguments, SetCombine::Difference);
+        }
         if command.eq_ignore_ascii_case(b"ZADD") {
             return self.execute_sorted_set_add(arguments);
         }
@@ -3775,10 +3936,25 @@ impl StateMachine {
             return self.execute_sorted_set_cardinality(arguments);
         }
         if command.eq_ignore_ascii_case(b"ZRANGE") {
-            return self.execute_sorted_set_range(arguments, false);
+            return self.execute_sorted_set_range(arguments);
         }
         if command.eq_ignore_ascii_case(b"ZREVRANGE") {
-            return self.execute_sorted_set_range(arguments, true);
+            return self.execute_sorted_set_reverse_range(arguments);
+        }
+        if command.eq_ignore_ascii_case(b"ZRANGEBYSCORE") {
+            return self.execute_sorted_set_range_by_score(arguments, false);
+        }
+        if command.eq_ignore_ascii_case(b"ZREVRANGEBYSCORE") {
+            return self.execute_sorted_set_range_by_score(arguments, true);
+        }
+        if command.eq_ignore_ascii_case(b"ZCOUNT") {
+            return self.execute_sorted_set_count(arguments);
+        }
+        if command.eq_ignore_ascii_case(b"ZPOPMIN") {
+            return self.execute_sorted_set_pop(arguments, false);
+        }
+        if command.eq_ignore_ascii_case(b"ZPOPMAX") {
+            return self.execute_sorted_set_pop(arguments, true);
         }
         if command.eq_ignore_ascii_case(b"ZRANK") {
             return self.execute_sorted_set_rank(arguments, false);
@@ -5293,8 +5469,8 @@ impl StateMachine {
             .unwrap_or(0.0);
         let total = score_as_f64(current.to_bits() as i64)
             + f64::from_bits(u64::from_ne_bytes(increment.to_ne_bytes()));
-        if !total.is_finite() {
-            return Err(Error::protocol(OVERFLOW));
+        if total.is_nan() {
+            return Err(Error::protocol(NOT_A_NUMBER));
         }
         Ok((
             Some(Operation::SortedSetIncrement {
@@ -6396,29 +6572,123 @@ impl StateMachine {
         }
     }
 
+    /// ZADD key [NX|XX] [GT|LT] [CH] score member [score member ...]
     fn execute_sorted_set_add(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
         expect_min_arity("ZADD", &arguments, 4)?;
-        if !(arguments.len() - 2).is_multiple_of(2) {
-            return Err(Error::protocol("ZADD requires score/member pairs"));
-        }
-        let key = arguments[1].clone();
-        let existing = self.sorted_set_for_key(&key)?;
-        let mut entries = Vec::with_capacity((arguments.len() - 2) / 2);
-        let mut seen = BTreeSet::new();
-        let mut added = 0_i64;
-        for pair in arguments[2..].chunks_exact(2) {
-            let score = parse_score(&pair[0])?;
-            let member = pair[1].clone();
-            let first = seen.insert(member.clone());
-            if first && !existing.is_some_and(|set| set.contains(&member)) {
-                added += 1;
+        let (mut nx, mut xx, mut gt, mut lt, mut count_changes) =
+            (false, false, false, false, false);
+        let mut index = 2;
+        while let Some(flag) = arguments.get(index) {
+            if flag.eq_ignore_ascii_case(b"NX") {
+                nx = true;
+            } else if flag.eq_ignore_ascii_case(b"XX") {
+                xx = true;
+            } else if flag.eq_ignore_ascii_case(b"GT") {
+                gt = true;
+            } else if flag.eq_ignore_ascii_case(b"LT") {
+                lt = true;
+            } else if flag.eq_ignore_ascii_case(b"CH") {
+                count_changes = true;
+            } else {
+                break;
             }
-            entries.push((member, score));
+            index += 1;
         }
+        if index == arguments.len() {
+            return Err(Error::protocol(
+                "ERR wrong number of arguments for 'zadd' command",
+            ));
+        }
+        if !(arguments.len() - index).is_multiple_of(2) {
+            return Err(syntax_error());
+        }
+        if nx && xx {
+            return Err(Error::protocol(
+                "ERR XX and NX options at the same time are not compatible",
+            ));
+        }
+        if (gt && lt) || (nx && (gt || lt)) {
+            return Err(Error::protocol(
+                "ERR GT, LT, and/or NX options at the same time are not compatible",
+            ));
+        }
+        let mode = SortedSetMode {
+            add_missing: !xx,
+            change: match (nx, gt, lt) {
+                (true, _, _) => ScoreChange::Never,
+                (_, true, _) => ScoreChange::IfGreater,
+                (_, _, true) => ScoreChange::IfLesser,
+                _ => ScoreChange::Always,
+            },
+        };
+        let key = arguments[1].clone();
+        let mut entries = Vec::with_capacity((arguments.len() - index) / 2);
+        for pair in arguments[index..].chunks_exact(2) {
+            entries.push((pair[1].clone(), parse_score(&pair[0])?));
+        }
+        // Counted against the set as it is now; apply counts again at its
+        // log position.
+        let (added, moved) = match self.sorted_set_for_key(&key)? {
+            Some(sorted_set) => sorted_set.tally(&entries, &mode),
+            None if mode.add_missing => SortedSet::default().tally(&entries, &mode),
+            None => (0, 0),
+        };
+        let counted = added + if count_changes { moved } else { 0 };
         Ok((
-            Some(Operation::SortedSetAdd { key, entries }),
-            Frame::Integer(added),
+            Some(Operation::SortedSetUpsert {
+                key,
+                entries,
+                mode,
+                count_changes,
+            }),
+            Frame::Integer(counted as i64),
         ))
+    }
+
+    /// ZADD at apply: member by member against the set as it is here.
+    fn apply_sorted_set_upsert(
+        &mut self,
+        key: Bytes,
+        entries: Vec<(Bytes, i64)>,
+        mode: SortedSetMode,
+        count_changes: bool,
+    ) -> ApplyResult {
+        match self
+            .live_entry(&key)
+            .map(|entry| matches!(entry.value, Value::SortedSet(_)))
+        {
+            Some(false) => return ApplyResult::Response(wrong_type_frame()),
+            // XX never brings a key into being.
+            None if !mode.add_missing => return ApplyResult::Response(Frame::Integer(0)),
+            None => {
+                let mut sorted_set = SortedSet::new();
+                let (added, _, _) = sorted_set.upsert(entries, &mode);
+                self.insert_entry(
+                    key,
+                    Entry {
+                        value: Value::SortedSet(Box::new(sorted_set)),
+                        expire_at: None,
+                        version: 0,
+                    },
+                );
+                return ApplyResult::Response(Frame::Integer(added as i64));
+            }
+            Some(true) => {}
+        }
+        let (added, moved, added_bytes) = {
+            let entry = self.live_entry_mut(&key).expect("a live sorted set above");
+            let Value::SortedSet(sorted_set) = &mut entry.value else {
+                unreachable!("a sorted set above");
+            };
+            let outcome = sorted_set.upsert(entries, &mode);
+            if outcome != (0, 0, 0) {
+                entry.version = entry.version.wrapping_add(1);
+            }
+            outcome
+        };
+        self.memory_bytes = self.memory_bytes.saturating_add(added_bytes as u64);
+        let counted = added + if count_changes { moved } else { 0 };
+        ApplyResult::Response(Frame::Integer(counted as i64))
     }
 
     fn execute_sorted_set_remove(
@@ -6473,41 +6743,315 @@ impl StateMachine {
         ))
     }
 
+    /// The members at ranks `start` through `stop`, lowest first unless
+    /// `reverse`.
+    fn sorted_set_rank_window(
+        &self,
+        key: &Bytes,
+        start: i64,
+        stop: i64,
+        reverse: bool,
+    ) -> Result<Vec<(Bytes, i64)>> {
+        let Some(sorted_set) = self.sorted_set_for_key(key)? else {
+            return Ok(Vec::new());
+        };
+        let Some((start, stop)) = normalize_list_range(start, stop, sorted_set.len()) else {
+            return Ok(Vec::new());
+        };
+        // Walk the score index straight to the window: O(start + width),
+        // no ordering work for the members outside it.
+        Ok(sorted_set
+            .score_order(reverse)
+            .skip(start)
+            .take(stop - start + 1)
+            .map(|(member, score)| (member.clone(), score))
+            .collect())
+    }
+
+    /// The members with scores from `min` to `max`, lowest first unless
+    /// `reverse`.
+    fn sorted_set_score_window(
+        &self,
+        key: &Bytes,
+        min: ScoreBound,
+        max: ScoreBound,
+        reverse: bool,
+    ) -> Result<Vec<(Bytes, i64)>> {
+        let Some(sorted_set) = self.sorted_set_for_key(key)? else {
+            return Ok(Vec::new());
+        };
+        let mut members: Vec<(Bytes, i64)> = sorted_set
+            .by_score(min, max)
+            .map(|(member, score)| (member.clone(), score))
+            .collect();
+        if reverse {
+            members.reverse();
+        }
+        Ok(members)
+    }
+
+    /// ZRANGE key start stop [BYSCORE|BYLEX] [REV] [LIMIT offset count]
+    /// [WITHSCORES]
     fn execute_sorted_set_range(
+        &self,
+        arguments: Vec<Bytes>,
+    ) -> Result<(Option<Operation>, Frame)> {
+        expect_min_arity("ZRANGE", &arguments, 4)?;
+        let mut mode = None;
+        let mut reverse = false;
+        let mut limit = None;
+        let mut with_scores = false;
+        let mut index = 4;
+        while let Some(option) = arguments.get(index) {
+            let is = |name: &[u8]| option.eq_ignore_ascii_case(name);
+            if is(b"BYSCORE") || is(b"BYLEX") {
+                if mode.is_some() {
+                    return Err(syntax_error());
+                }
+                mode = Some(if is(b"BYSCORE") {
+                    RangeMode::Score
+                } else {
+                    RangeMode::Lex
+                });
+                index += 1;
+            } else if is(b"REV") {
+                if reverse {
+                    return Err(syntax_error());
+                }
+                reverse = true;
+                index += 1;
+            } else if is(b"WITHSCORES") {
+                with_scores = true;
+                index += 1;
+            } else if is(b"LIMIT") {
+                let (Some(offset), Some(count)) =
+                    (arguments.get(index + 1), arguments.get(index + 2))
+                else {
+                    return Err(syntax_error());
+                };
+                limit = Some((
+                    parse_canonical_i64(offset, NOT_AN_INTEGER)?,
+                    parse_canonical_i64(count, NOT_AN_INTEGER)?,
+                ));
+                index += 3;
+            } else {
+                return Err(syntax_error());
+            }
+        }
+        let key = &arguments[1];
+        let mut members: Vec<(Bytes, i64)> = match mode {
+            None => {
+                if limit.is_some_and(|(_, count)| count != -1) {
+                    return Err(Error::protocol(
+                        "ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX",
+                    ));
+                }
+                // LIMIT <offset> -1 is taken here, and does nothing.
+                limit = None;
+                let start = parse_canonical_i64(&arguments[2], NOT_AN_INTEGER)?;
+                let stop = parse_canonical_i64(&arguments[3], NOT_AN_INTEGER)?;
+                self.sorted_set_rank_window(key, start, stop, reverse)?
+            }
+            Some(RangeMode::Score) => {
+                let first = parse_score_bound(&arguments[2])?;
+                let second = parse_score_bound(&arguments[3])?;
+                // REV walks down from the first argument to the second.
+                let (min, max) = if reverse {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
+                self.sorted_set_score_window(key, min, max, reverse)?
+            }
+            Some(RangeMode::Lex) => {
+                if with_scores {
+                    return Err(Error::protocol(
+                        "ERR syntax error, WITHSCORES not supported in combination with BYLEX",
+                    ));
+                }
+                let first = parse_lex_bound(&arguments[2])?;
+                let second = parse_lex_bound(&arguments[3])?;
+                let (min, max) = if reverse {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
+                self.sorted_set_lex_window(key, min, max, reverse)?
+                    .into_iter()
+                    .map(|member| (member, 0))
+                    .collect()
+            }
+        };
+        apply_limit(&mut members, limit);
+        Ok((None, score_range_reply(members, with_scores)))
+    }
+
+    fn sorted_set_lex_window(
+        &self,
+        key: &Bytes,
+        min: LexBound<'_>,
+        max: LexBound<'_>,
+        reverse: bool,
+    ) -> Result<Vec<Bytes>> {
+        let Some(sorted_set) = self.sorted_set_for_key(key)? else {
+            return Ok(Vec::new());
+        };
+        Ok(sorted_set
+            .by_lex(min, max, reverse)
+            .into_iter()
+            .cloned()
+            .collect())
+    }
+
+    /// ZREVRANGE key start stop [WITHSCORES]: ranks counted from the top.
+    fn execute_sorted_set_reverse_range(
+        &self,
+        arguments: Vec<Bytes>,
+    ) -> Result<(Option<Operation>, Frame)> {
+        expect_min_arity("ZREVRANGE", &arguments, 4)?;
+        let with_scores = match arguments.get(4) {
+            None => false,
+            Some(option) if option.eq_ignore_ascii_case(b"WITHSCORES") => true,
+            Some(_) => return Err(syntax_error()),
+        };
+        let start = parse_canonical_i64(&arguments[2], NOT_AN_INTEGER)?;
+        let stop = parse_canonical_i64(&arguments[3], NOT_AN_INTEGER)?;
+        let members = self.sorted_set_rank_window(&arguments[1], start, stop, true)?;
+        Ok((None, score_range_reply(members, with_scores)))
+    }
+
+    /// ZRANGEBYSCORE key min max [WITHSCORES] [LIMIT offset count], and
+    /// ZREVRANGEBYSCORE key max min with the same options.
+    fn execute_sorted_set_range_by_score(
         &self,
         arguments: Vec<Bytes>,
         reverse: bool,
     ) -> Result<(Option<Operation>, Frame)> {
-        let command = if reverse { "ZREVRANGE" } else { "ZRANGE" };
-        if arguments.len() != 4 && arguments.len() != 5 {
-            return Err(Error::protocol(format!(
-                "wrong number of arguments for '{command}'"
-            )));
-        }
-        let start = parse_signed_i64(&arguments[2], command)?;
-        let stop = parse_signed_i64(&arguments[3], command)?;
-        let with_scores = arguments
-            .get(4)
-            .is_some_and(|value| value.eq_ignore_ascii_case(b"WITHSCORES"));
-        if arguments.len() == 5 && !with_scores {
-            return Err(Error::protocol("syntax error"));
-        }
-        let Some(set) = self.sorted_set_for_key(&arguments[1])? else {
-            return Ok((None, Frame::Array(Vec::new())));
+        expect_min_arity(
+            if reverse {
+                "ZREVRANGEBYSCORE"
+            } else {
+                "ZRANGEBYSCORE"
+            },
+            &arguments,
+            4,
+        )?;
+        let first = parse_score_bound(&arguments[2])?;
+        let second = parse_score_bound(&arguments[3])?;
+        let (min, max) = if reverse {
+            (second, first)
+        } else {
+            (first, second)
         };
-        let Some((start, stop)) = normalize_list_range(start, stop, set.len()) else {
-            return Ok((None, Frame::Array(Vec::new())));
-        };
-        let mut response = Vec::new();
-        // Walk the score index straight to the window: O(start + width),
-        // no ordering work for the members outside it.
-        for (member, score) in set.score_order(reverse).skip(start).take(stop - start + 1) {
-            response.push(Frame::BulkString(member.clone()));
-            if with_scores {
-                response.push(Frame::bulk_string(format_score(score)));
+        let mut with_scores = false;
+        let mut limit = None;
+        let mut index = 4;
+        while let Some(option) = arguments.get(index) {
+            if option.eq_ignore_ascii_case(b"WITHSCORES") {
+                with_scores = true;
+                index += 1;
+            } else if option.eq_ignore_ascii_case(b"LIMIT") {
+                let (Some(offset), Some(count)) =
+                    (arguments.get(index + 1), arguments.get(index + 2))
+                else {
+                    return Err(syntax_error());
+                };
+                limit = Some((
+                    parse_canonical_i64(offset, NOT_AN_INTEGER)?,
+                    parse_canonical_i64(count, NOT_AN_INTEGER)?,
+                ));
+                index += 3;
+            } else {
+                return Err(syntax_error());
             }
         }
-        Ok((None, Frame::Array(response)))
+        let mut members = self.sorted_set_score_window(&arguments[1], min, max, reverse)?;
+        apply_limit(&mut members, limit);
+        Ok((None, score_range_reply(members, with_scores)))
+    }
+
+    /// ZCOUNT key min max
+    fn execute_sorted_set_count(
+        &self,
+        arguments: Vec<Bytes>,
+    ) -> Result<(Option<Operation>, Frame)> {
+        expect_arity("ZCOUNT", &arguments, 4)?;
+        let min = parse_score_bound(&arguments[2])?;
+        let max = parse_score_bound(&arguments[3])?;
+        let count = self
+            .sorted_set_for_key(&arguments[1])?
+            .map_or(0, |sorted_set| sorted_set.by_score(min, max).count());
+        Ok((None, Frame::Integer(count as i64)))
+    }
+
+    /// ZPOPMIN key [count] and ZPOPMAX key [count]
+    fn execute_sorted_set_pop(
+        &self,
+        arguments: Vec<Bytes>,
+        greatest: bool,
+    ) -> Result<(Option<Operation>, Frame)> {
+        let count = match arguments.get(2) {
+            None => None,
+            Some(value) => Some(
+                u64::try_from(parse_canonical_i64(value, NOT_AN_INTEGER)?)
+                    .map_err(|_| Error::protocol(NOT_AN_INTEGER))?,
+            ),
+        };
+        let key = &arguments[1];
+        let popped = match self.sorted_set_for_key(key)? {
+            Some(_) => sorted_set_head(key, count, greatest, self),
+            None => Vec::new(),
+        };
+        if popped.is_empty() {
+            return Ok((None, Frame::Array(Vec::new())));
+        }
+        let reply = Frame::Array(
+            popped
+                .iter()
+                .flat_map(|(member, score)| {
+                    [
+                        Frame::BulkString(member.clone()),
+                        Frame::bulk_string(format_score(*score)),
+                    ]
+                })
+                .collect(),
+        );
+        Ok((
+            Some(Operation::SortedSetPop {
+                key: key.clone(),
+                count,
+                greatest,
+            }),
+            reply,
+        ))
+    }
+
+    /// SINTERSTORE, SUNIONSTORE and SDIFFSTORE dest key [key ...]
+    fn execute_set_store(
+        &self,
+        arguments: Vec<Bytes>,
+        combine: SetCombine,
+    ) -> Result<(Option<Operation>, Frame)> {
+        let name = match combine {
+            SetCombine::Union => "SUNIONSTORE",
+            SetCombine::Intersection => "SINTERSTORE",
+            SetCombine::Difference => "SDIFFSTORE",
+        };
+        expect_min_arity(name, &arguments, 3)?;
+        // The sources are read at apply; only their types are known here.
+        let mut sets = Vec::with_capacity(arguments.len() - 2);
+        for key in &arguments[2..] {
+            sets.push(self.set_for_key(key)?);
+        }
+        let kept = combine_sets(sets.into_iter(), combine).len();
+        Ok((
+            Some(Operation::SetStore {
+                dest: arguments[1].clone(),
+                sources: arguments[2..].to_vec(),
+                combine,
+            }),
+            Frame::Integer(kept as i64),
+        ))
     }
 
     fn execute_sorted_set_rank(
@@ -7047,18 +7591,150 @@ fn syntax_error_frame() -> Frame {
     Frame::error("ERR syntax error")
 }
 
+#[derive(Clone, Copy)]
+enum RangeMode {
+    Score,
+    Lex,
+}
+
+/// A score as Redis reads one: any float, the infinities included, but
+/// never NaN.
 fn parse_score(value: &Bytes) -> Result<i64> {
-    let text = std::str::from_utf8(value)
-        .map_err(|_| Error::protocol("value is not a valid floating point number"))?;
+    const NOT_A_FLOAT: &str = "ERR value is not a valid float";
+    let text = std::str::from_utf8(value).map_err(|_| Error::protocol(NOT_A_FLOAT))?;
     let score = text
         .parse::<f64>()
-        .map_err(|_| Error::protocol("value is not a valid floating point number"))?;
-    if !score.is_finite() {
-        return Err(Error::protocol(
-            "value is not a valid floating point number",
-        ));
+        .map_err(|_| Error::protocol(NOT_A_FLOAT))?;
+    if score.is_nan() {
+        return Err(Error::protocol(NOT_A_FLOAT));
     }
     Ok(score.to_bits() as i64)
+}
+
+/// One end of a BYSCORE range: `(` excludes the score, and `-inf` and
+/// `+inf` are values like any other.
+fn parse_score_bound(value: &Bytes) -> Result<ScoreBound> {
+    const NOT_A_FLOAT: &str = "ERR min or max is not a float";
+    let (excluded, text) = match value.split_first() {
+        Some((b'(', rest)) => (true, rest),
+        _ => (false, &value[..]),
+    };
+    let score = std::str::from_utf8(text)
+        .map_err(|_| Error::protocol(NOT_A_FLOAT))?
+        .parse::<f64>()
+        .map_err(|_| Error::protocol(NOT_A_FLOAT))?;
+    if score.is_nan() {
+        return Err(Error::protocol(NOT_A_FLOAT));
+    }
+    Ok(ScoreBound { score, excluded })
+}
+
+/// One end of a BYLEX range: `-` and `+` are the open ends, `[name`
+/// includes the member and `(name` leaves it out.
+fn parse_lex_bound(value: &Bytes) -> Result<LexBound<'_>> {
+    const INVALID: &str = "ERR min or max is not a valid string range item";
+    Ok(match value.split_first() {
+        Some((b'-', [])) => LexBound::Lowest,
+        Some((b'+', [])) => LexBound::Highest,
+        Some((b'[', rest)) => LexBound::Member {
+            name: rest,
+            excluded: false,
+        },
+        Some((b'(', rest)) => LexBound::Member {
+            name: rest,
+            excluded: true,
+        },
+        _ => return Err(Error::protocol(INVALID)),
+    })
+}
+
+/// LIMIT offset count over a range: a negative offset gives nothing, a
+/// negative count takes everything, as in Redis.
+fn apply_limit<T>(items: &mut Vec<T>, limit: Option<(i64, i64)>) {
+    if let Some((offset, count)) = limit {
+        if offset < 0 {
+            items.clear();
+        } else {
+            items.drain(..(offset as usize).min(items.len()));
+            items.truncate(usize::try_from(count).unwrap_or(usize::MAX));
+        }
+    }
+}
+
+/// A sorted-set range reply: the members, and their scores when asked.
+fn score_range_reply(members: Vec<(Bytes, i64)>, with_scores: bool) -> Frame {
+    let mut reply = Vec::with_capacity(members.len() * if with_scores { 2 } else { 1 });
+    for (member, score) in members {
+        reply.push(Frame::BulkString(member));
+        if with_scores {
+            reply.push(Frame::bulk_string(format_score(score)));
+        }
+    }
+    Frame::Array(reply)
+}
+
+/// Fold source sets into one, in the order given: the first is the base
+/// and a missing source is an empty one.
+fn combine_sets<'a>(
+    sources: impl Iterator<Item = Option<&'a ArraySet>>,
+    combine: SetCombine,
+) -> Vec<Bytes> {
+    let mut members: Option<Vec<Bytes>> = None;
+    for source in sources {
+        match (members.take(), source) {
+            (None, set) => {
+                members = Some(set.map_or_else(Vec::new, |set| set.iter().cloned().collect()))
+            }
+            (Some(kept), Some(set)) => {
+                members = Some(match combine {
+                    SetCombine::Union => {
+                        let mut kept = kept;
+                        let known: HashSet<Bytes> = kept.iter().cloned().collect();
+                        kept.extend(
+                            set.iter()
+                                .filter(|member| !known.contains(*member))
+                                .cloned(),
+                        );
+                        kept
+                    }
+                    SetCombine::Intersection => kept
+                        .into_iter()
+                        .filter(|member| set.contains(member))
+                        .collect(),
+                    SetCombine::Difference => kept
+                        .into_iter()
+                        .filter(|member| !set.contains(member))
+                        .collect(),
+                });
+            }
+            // A missing source empties an intersection or a difference.
+            (Some(kept), None) => {
+                members = Some(match combine {
+                    SetCombine::Union => kept,
+                    _ => Vec::new(),
+                });
+            }
+        }
+    }
+    members.unwrap_or_default()
+}
+
+/// The members a ZPOPMIN or ZPOPMAX takes from a key, lowest or highest
+/// scored first.
+fn sorted_set_head(
+    key: &Bytes,
+    count: Option<u64>,
+    greatest: bool,
+    state: &StateMachine,
+) -> Vec<(Bytes, i64)> {
+    match state.live_entry(key).map(|entry| &entry.value) {
+        Some(Value::SortedSet(sorted_set)) => sorted_set
+            .score_order(greatest)
+            .take(count.unwrap_or(1) as usize)
+            .map(|(member, score)| (member.clone(), score))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn format_score(score: i64) -> Bytes {
@@ -7453,6 +8129,12 @@ mod tests {
                 let _ = state.execute_request(command(&[b"SET", k, b"9223372036854775807"]));
                 let _ = state.execute_request(command(&[b"SET", k2, b"-9223372036854775808"]));
             }
+            // A lex set: every score equal, so BYLEX takes the tree range.
+            10 => {
+                let _ = state
+                    .execute_request(command(&[b"ZADD", k, b"0", b"a", b"0", b"b", b"0", b"c"]));
+                let _ = state.execute_request(command(&[b"ZADD", k2, b"0", b"a"]));
+            }
             _ => {}
         }
         state
@@ -7465,6 +8147,8 @@ mod tests {
         &[b"BF.MADD", b"probe-bloom", b"x"],
         &[b"BF.INSERT", b"probe-bloom", b"ITEMS", b"x"],
         &[b"BF.LOADCHUNK", b"probe-bloom", b"1", b"x"],
+        &[b"ZPOPMIN", b"probe-zset"],
+        &[b"SUNIONSTORE", b"probe-out", b"probe-set"],
         &[b"BITOP", b"AND", b"probe-dest", b"probe-a", b"probe-b"],
         &[b"LREM", b"probe-list", b"1", b"a"],
         &[b"XTRIM", b"probe-stream", b"MAXLEN", b"1"],
@@ -7500,12 +8184,17 @@ mod tests {
             b"1-1",
             b"MAXLEN",
             b"BYSCORE",
+            b"[b",
+            b"[a",
+            b"BYLEX",
+            b"(a",
+            b"REV",
         ];
         let previous_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {}));
         let mut panics = Vec::new();
         let mut produced_writes = std::collections::BTreeSet::new();
-        for seed in 0..10 {
+        for seed in 0..11 {
             for (name, ..) in COMMANDS {
                 for argc in 0..=8_usize {
                     for offset in 0..TOKENS.len() {
@@ -7554,6 +8243,8 @@ mod tests {
             let _ = state.execute_request(command(&[b"RPUSH", b"probe-list", b"a", b"b"]));
             let _ = state.execute_request(command(&[b"XADD", b"probe-stream", b"1-0", b"f", b"v"]));
             let _ = state.execute_request(command(&[b"SET", b"probe-ttl", b"v", b"EX", b"100"]));
+            let _ = state.execute_request(command(&[b"ZADD", b"probe-zset", b"1", b"a"]));
+            let _ = state.execute_request(command(&[b"SADD", b"probe-set", b"a"]));
             let (operation, _) =
                 state
                     .prepare_request_inner(command(probe))
@@ -11029,6 +11720,714 @@ mod tests {
     }
 
     #[test]
+    fn sorted_sets_answer_like_redis() {
+        let mut state = StateMachine::default();
+        let int = Frame::Integer;
+        let bulk = Frame::bulk_string;
+        fn members(names: &[&str]) -> Frame {
+            Frame::Array(
+                names
+                    .iter()
+                    .map(|name| Frame::bulk_string((*name).to_string()))
+                    .collect(),
+            )
+        }
+        fn scored(pairs: &[(&str, &str)]) -> Frame {
+            Frame::Array(
+                pairs
+                    .iter()
+                    .flat_map(|(member, score)| {
+                        [
+                            Frame::bulk_string((*member).to_string()),
+                            Frame::bulk_string((*score).to_string()),
+                        ]
+                    })
+                    .collect(),
+            )
+        }
+        let empty = Frame::Array(Vec::new());
+        let not_a_float = "ERR value is not a valid float";
+        let not_an_integer = "ERR value is not an integer or out of range";
+
+        // The flags: NX leaves a member it has alone, XX leaves out one it
+        // does not have, GT and LT only move a score one way (and still add
+        // what is missing), and CH counts the moves.
+        assert_eq!(
+            committed(
+                &mut state,
+                &[b"ZADD", b"z", b"1", b"a", b"2", b"b", b"3", b"c"]
+            ),
+            int(3)
+        );
+        assert_eq!(
+            committed(&mut state, &[b"ZADD", b"z", b"NX", b"9", b"a", b"7", b"d"]),
+            int(1)
+        );
+        assert_eq!(committed(&mut state, &[b"ZSCORE", b"z", b"a"]), bulk("1"));
+        assert_eq!(
+            committed(&mut state, &[b"ZADD", b"z", b"XX", b"9", b"a", b"7", b"e"]),
+            int(0)
+        );
+        assert_eq!(committed(&mut state, &[b"ZSCORE", b"z", b"a"]), bulk("9"));
+        assert_eq!(committed(&mut state, &[b"ZSCORE", b"z", b"e"]), Frame::Null);
+        assert_eq!(
+            committed(
+                &mut state,
+                &[
+                    b"ZADD", b"z", b"CH", b"GT", b"8", b"a", b"1", b"b", b"2", b"c"
+                ]
+            ),
+            int(0)
+        );
+        assert_eq!(
+            committed(
+                &mut state,
+                &[
+                    b"ZADD", b"z", b"CH", b"LT", b"1", b"b", b"5", b"c", b"5", b"new"
+                ]
+            ),
+            int(2)
+        );
+        assert_eq!(committed(&mut state, &[b"ZSCORE", b"z", b"b"]), bulk("1"));
+        assert_eq!(committed(&mut state, &[b"ZSCORE", b"z", b"c"]), bulk("3"));
+        assert_eq!(committed(&mut state, &[b"ZSCORE", b"z", b"new"]), bulk("5"));
+        // A member named twice is judged in order, and XX never brings a
+        // key into being.
+        assert_eq!(
+            committed(&mut state, &[b"ZADD", b"z", b"CH", b"3", b"a", b"4", b"a"]),
+            int(2)
+        );
+        assert_eq!(committed(&mut state, &[b"ZSCORE", b"z", b"a"]), bulk("4"));
+        assert_eq!(
+            committed(&mut state, &[b"ZADD", b"z", b"XX", b"GT", b"1", b"x"]),
+            int(0)
+        );
+        assert_eq!(committed(&mut state, &[b"ZSCORE", b"z", b"x"]), Frame::Null);
+        assert_eq!(
+            committed(&mut state, &[b"ZADD", b"fresh", b"XX", b"1", b"x"]),
+            int(0)
+        );
+        assert_eq!(committed(&mut state, &[b"EXISTS", b"fresh"]), int(0));
+        let incompatible = "ERR GT, LT, and/or NX options at the same time are not compatible";
+        let invalid: &[(&[&[u8]], &str)] = &[
+            (
+                &[b"ZADD", b"z", b"NX", b"XX", b"1", b"x"],
+                "ERR XX and NX options at the same time are not compatible",
+            ),
+            (&[b"ZADD", b"z", b"NX", b"GT", b"1", b"x"], incompatible),
+            (&[b"ZADD", b"z", b"NX", b"LT", b"1", b"x"], incompatible),
+            (&[b"ZADD", b"z", b"GT", b"LT", b"1", b"x"], incompatible),
+            (
+                &[b"ZADD", b"z", b"NX"],
+                "ERR wrong number of arguments for 'zadd' command",
+            ),
+            (
+                &[b"ZADD", b"z", b"1"],
+                "ERR wrong number of arguments for 'zadd' command",
+            ),
+            (&[b"ZADD", b"z", b"1", b"a", b"2"], "ERR syntax error"),
+            (&[b"ZADD", b"z", b"abc", b"m"], not_a_float),
+            (&[b"ZADD", b"z", b"nan", b"m"], not_a_float),
+            (&[b"ZINCRBY", b"z", b"nan", b"m"], not_a_float),
+            (
+                &[b"ZRANGE", b"z", b"0", b"1", b"LIMIT", b"0", b"5"],
+                "ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX",
+            ),
+            (
+                &[b"ZRANGE", b"z", b"0", b"1", b"BYSCORE", b"BYLEX"],
+                "ERR syntax error",
+            ),
+            (
+                &[b"ZRANGE", b"z", b"0", b"1", b"BYLEX", b"WITHSCORES"],
+                "ERR syntax error, WITHSCORES not supported in combination with BYLEX",
+            ),
+            (
+                &[b"ZRANGE", b"z", b"0", b"1", b"REV", b"REV"],
+                "ERR syntax error",
+            ),
+            (&[b"ZRANGE", b"z", b"0", b"1", b"FOO"], "ERR syntax error"),
+            (
+                &[b"ZRANGE", b"z", b"0", b"1", b"BYSCORE", b"LIMIT", b"1"],
+                "ERR syntax error",
+            ),
+            (
+                &[
+                    b"ZRANGE", b"z", b"0", b"1", b"BYSCORE", b"LIMIT", b"x", b"1",
+                ],
+                not_an_integer,
+            ),
+            (
+                &[b"ZRANGE", b"z"],
+                "ERR wrong number of arguments for 'zrange' command",
+            ),
+            (
+                &[b"ZRANGE", b"z", b"x", b"1", b"BYSCORE"],
+                "ERR min or max is not a float",
+            ),
+            (
+                &[
+                    b"ZRANGE",
+                    b"z",
+                    b"1",
+                    b"2",
+                    b"BYSCORE",
+                    b"WITHSCORES",
+                    b"LIMIT",
+                    b"1",
+                ],
+                "ERR syntax error",
+            ),
+            (
+                &[b"ZRANGE", b"z", b"1", b"2", b"BYLEX"],
+                "ERR min or max is not a valid string range item",
+            ),
+            (
+                &[b"ZRANGE", b"z", b"-", b"", b"BYLEX"],
+                "ERR min or max is not a valid string range item",
+            ),
+            (
+                &[b"ZRANGE", b"z", b"[a", b"+", b"BYLEX", b"LIMIT", b"x"],
+                "ERR syntax error",
+            ),
+            (
+                &[b"ZREVRANGE", b"z", b"0", b"1", b"FOO"],
+                "ERR syntax error",
+            ),
+            (
+                &[b"ZRANGEBYSCORE", b"z", b"1"],
+                "ERR wrong number of arguments for 'zrangebyscore' command",
+            ),
+            (
+                &[b"ZRANGEBYSCORE", b"z", b"1", b"2", b"FOO"],
+                "ERR syntax error",
+            ),
+            (
+                &[b"ZRANGEBYSCORE", b"z", b"1", b"2", b"LIMIT", b"0"],
+                "ERR syntax error",
+            ),
+            (
+                &[b"ZCOUNT", b"z", b"x", b"3"],
+                "ERR min or max is not a float",
+            ),
+            (
+                &[b"ZCOUNT", b"z", b"1"],
+                "ERR wrong number of arguments for 'zcount' command",
+            ),
+            (&[b"ZPOPMIN", b"z", b"x"], not_an_integer),
+            (&[b"ZPOPMIN", b"z", b"-1"], not_an_integer),
+            (
+                &[b"ZPOPMIN"],
+                "ERR wrong number of arguments for 'zpopmin' command",
+            ),
+        ];
+        for (parts, expected) in invalid {
+            assert_eq!(committed_error(&mut state, parts), *expected, "{parts:?}");
+        }
+
+        // Scores: the infinities are values, and the two zeros are one
+        // score, so they sort by name.
+        for (text, printed, added) in [
+            ("inf", "inf", 1),
+            ("-inf", "-inf", 0),
+            ("+inf", "inf", 0),
+            ("Infinity", "inf", 0),
+        ] {
+            assert_eq!(
+                committed(&mut state, &[b"ZADD", b"z", text.as_bytes(), b"s"]),
+                int(added)
+            );
+            assert_eq!(
+                committed(&mut state, &[b"ZSCORE", b"z", b"s"]),
+                bulk(printed)
+            );
+        }
+        committed(&mut state, &[b"ZADD", b"z", b"100", b"s"]);
+        for (member, score) in [("n", "-inf"), ("i", "inf"), ("z1", "-0"), ("z0", "0")] {
+            committed(
+                &mut state,
+                &[b"ZADD", b"z", score.as_bytes(), member.as_bytes()],
+            );
+        }
+        let ranges: &[(&[&[u8]], Frame)] = &[
+            (
+                &[b"ZRANGE", b"z", b"0", b"-1"],
+                members(&["n", "z0", "z1", "b", "c", "a", "new", "d", "s", "i"]),
+            ),
+            (
+                &[b"ZREVRANGE", b"z", b"0", b"-1"],
+                members(&["i", "s", "d", "new", "a", "c", "b", "z1", "z0", "n"]),
+            ),
+            (
+                &[b"ZRANGE", b"z", b"0", b"3", b"WITHSCORES"],
+                scored(&[("n", "-inf"), ("z0", "0"), ("z1", "-0"), ("b", "1")]),
+            ),
+            (
+                &[b"ZRANGE", b"z", b"0", b"3", b"REV"],
+                members(&["i", "s", "d", "new"]),
+            ),
+            (
+                &[b"ZRANGE", b"z", b"7", b"9", b"REV"],
+                members(&["z1", "z0", "n"]),
+            ),
+            (&[b"ZRANGE", b"z", b"3", b"0", b"REV"], empty.clone()),
+            (&[b"ZRANGE", b"z", b"0", b"1", b"REV"], members(&["i", "s"])),
+            (&[b"ZRANGE", b"z", b"0", b"-1", b"BYSCORE"], empty.clone()),
+            (
+                &[
+                    b"ZRANGE", b"z", b"-inf", b"+inf", b"BYSCORE", b"LIMIT", b"0", b"3",
+                ],
+                members(&["n", "z0", "z1"]),
+            ),
+            (
+                &[
+                    b"ZRANGE", b"z", b"-inf", b"+inf", b"BYSCORE", b"LIMIT", b"2", b"3",
+                ],
+                members(&["z1", "b", "c"]),
+            ),
+            (
+                &[
+                    b"ZRANGE", b"z", b"+inf", b"-inf", b"BYSCORE", b"REV", b"LIMIT", b"0", b"3",
+                ],
+                members(&["i", "s", "d"]),
+            ),
+            (
+                &[b"ZRANGE", b"z", b"0", b"1", b"BYSCORE", b"REV"],
+                empty.clone(),
+            ),
+            (
+                &[b"ZRANGE", b"z", b"0", b"1", b"LIMIT", b"0", b"-1"],
+                members(&["n", "z0"]),
+            ),
+            // LIMIT with a count of -1 is taken in rank mode and does nothing.
+            (
+                &[b"ZRANGE", b"z", b"0", b"1", b"LIMIT", b"-1", b"-1"],
+                members(&["n", "z0"]),
+            ),
+            (
+                &[
+                    b"ZRANGE", b"z", b"0", b"1", b"BYSCORE", b"LIMIT", b"0", b"-2",
+                ],
+                members(&["z0", "z1", "b"]),
+            ),
+            (
+                &[
+                    b"ZRANGE", b"z", b"-inf", b"+inf", b"BYSCORE", b"LIMIT", b"1", b"-2",
+                ],
+                members(&["z0", "z1", "b", "c", "a", "new", "d", "s", "i"]),
+            ),
+            (
+                &[
+                    b"ZRANGE", b"z", b"0", b"1", b"BYSCORE", b"LIMIT", b"-2", b"1",
+                ],
+                empty.clone(),
+            ),
+            (
+                &[
+                    b"ZRANGE", b"z", b"-inf", b"+inf", b"BYSCORE", b"LIMIT", b"-1", b"2",
+                ],
+                empty.clone(),
+            ),
+            (&[b"ZRANGE", b"z", b"(1", b"3", b"BYSCORE"], members(&["c"])),
+            (&[b"ZRANGE", b"z", b"(1", b"(3", b"BYSCORE"], empty.clone()),
+            // REV reads the high bound first, so a low one before a high
+            // one is an empty range.
+            (
+                &[
+                    b"ZRANGE",
+                    b"z",
+                    b"1",
+                    b"+inf",
+                    b"BYSCORE",
+                    b"REV",
+                    b"WITHSCORES",
+                    b"LIMIT",
+                    b"1",
+                    b"2",
+                ],
+                empty.clone(),
+            ),
+            (
+                &[
+                    b"ZRANGE",
+                    b"z",
+                    b"+inf",
+                    b"1",
+                    b"BYSCORE",
+                    b"REV",
+                    b"WITHSCORES",
+                    b"LIMIT",
+                    b"1",
+                    b"2",
+                ],
+                scored(&[("s", "100"), ("d", "7")]),
+            ),
+            (
+                &[
+                    b"ZRANGEBYSCORE",
+                    b"z",
+                    b"-inf",
+                    b"+inf",
+                    b"LIMIT",
+                    b"0",
+                    b"3",
+                    b"WITHSCORES",
+                ],
+                scored(&[("n", "-inf"), ("z0", "0"), ("z1", "-0")]),
+            ),
+            (&[b"ZRANGEBYSCORE", b"z", b"1", b"3"], members(&["b", "c"])),
+            (&[b"ZRANGEBYSCORE", b"z", b"(1", b"3"], members(&["c"])),
+            (&[b"ZRANGEBYSCORE", b"z", b"3", b"1"], empty.clone()),
+            (
+                &[b"ZREVRANGEBYSCORE", b"z", b"3", b"1"],
+                members(&["c", "b"]),
+            ),
+            (
+                &[
+                    b"ZREVRANGEBYSCORE",
+                    b"z",
+                    b"+inf",
+                    b"(1",
+                    b"WITHSCORES",
+                    b"LIMIT",
+                    b"0",
+                    b"2",
+                ],
+                scored(&[("i", "inf"), ("s", "100")]),
+            ),
+            (&[b"ZREVRANGEBYSCORE", b"z", b"1", b"3"], empty.clone()),
+            (&[b"ZCOUNT", b"z", b"-inf", b"+inf"], int(10)),
+            (&[b"ZCOUNT", b"z", b"1", b"3"], int(2)),
+            (&[b"ZCOUNT", b"z", b"(1", b"3"], int(1)),
+            (&[b"ZCOUNT", b"z", b"+inf", b"-inf"], int(0)),
+            (&[b"ZCOUNT", b"missing", b"0", b"1"], int(0)),
+            (&[b"ZRANGEBYSCORE", b"missing", b"0", b"1"], empty.clone()),
+            (&[b"ZRANGE", b"missing", b"0", b"-1"], empty.clone()),
+        ];
+        for (parts, expected) in ranges {
+            assert_eq!(committed(&mut state, parts), expected.clone(), "{parts:?}");
+        }
+        committed(&mut state, &[b"SET", b"str", b"1"]);
+        let not_a_set: &[&[&[u8]]] = &[
+            &[b"ZRANGE", b"str", b"0", b"-1"],
+            &[b"ZRANGEBYSCORE", b"str", b"0", b"1"],
+            &[b"ZCOUNT", b"str", b"0", b"1"],
+            &[b"ZPOPMAX", b"str"],
+            &[b"ZADD", b"str", b"1", b"m"],
+            &[b"ZINCRBY", b"str", b"1", b"m"],
+        ];
+        for parts in not_a_set {
+            assert_eq!(committed_error(&mut state, parts), WRONG_TYPE, "{parts:?}");
+        }
+
+        // BYLEX walks by name over members that share a score. The bounds
+        // cross over on REV, and a range that crosses over is empty rather
+        // than a panic.
+        committed(
+            &mut state,
+            &[
+                b"ZADD", b"lex", b"0", b"a", b"0", b"b", b"0", b"c", b"0", b"d",
+            ],
+        );
+        committed(
+            &mut state,
+            &[
+                b"ZADD", b"mix", b"1", b"b", b"0", b"a", b"1", b"d", b"0", b"c",
+            ],
+        );
+        let by_lex: &[(&[&[u8]], Frame)] = &[
+            (
+                &[b"ZRANGE", b"lex", b"-", b"+", b"BYLEX"],
+                members(&["a", "b", "c", "d"]),
+            ),
+            (
+                &[b"ZRANGE", b"lex", b"[b", b"+", b"BYLEX"],
+                members(&["b", "c", "d"]),
+            ),
+            (
+                &[b"ZRANGE", b"lex", b"(b", b"+", b"BYLEX"],
+                members(&["c", "d"]),
+            ),
+            (
+                &[b"ZRANGE", b"lex", b"-", b"(c", b"BYLEX"],
+                members(&["a", "b"]),
+            ),
+            (
+                &[b"ZRANGE", b"lex", b"+", b"-", b"BYLEX", b"REV"],
+                members(&["d", "c", "b", "a"]),
+            ),
+            (
+                &[b"ZRANGE", b"lex", b"(c", b"-", b"BYLEX", b"REV"],
+                members(&["b", "a"]),
+            ),
+            (
+                &[b"ZRANGE", b"lex", b"[c", b"[a", b"BYLEX", b"REV"],
+                members(&["c", "b", "a"]),
+            ),
+            (
+                &[
+                    b"ZRANGE", b"lex", b"-", b"+", b"BYLEX", b"LIMIT", b"1", b"2",
+                ],
+                members(&["b", "c"]),
+            ),
+            (
+                &[
+                    b"ZRANGE", b"lex", b"+", b"-", b"BYLEX", b"REV", b"LIMIT", b"1", b"2",
+                ],
+                members(&["c", "b"]),
+            ),
+            (&[b"ZRANGE", b"lex", b"[a", b"(a", b"BYLEX"], empty.clone()),
+            (&[b"ZRANGE", b"lex", b"[b", b"[a", b"BYLEX"], empty.clone()),
+            (&[b"ZRANGE", b"lex", b"(c", b"(a", b"BYLEX"], empty.clone()),
+            (&[b"ZRANGE", b"lex", b"(b", b"(b", b"BYLEX"], empty.clone()),
+            (&[b"ZRANGE", b"lex", b"[b", b"(b", b"BYLEX"], empty.clone()),
+            (&[b"ZRANGE", b"lex", b"+", b"-", b"BYLEX"], empty.clone()),
+            (
+                &[b"ZRANGE", b"lex", b"-", b"+", b"BYLEX", b"REV"],
+                empty.clone(),
+            ),
+            (
+                &[
+                    b"ZRANGE", b"lex", b"-", b"+", b"BYLEX", b"REV", b"LIMIT", b"1", b"2",
+                ],
+                empty.clone(),
+            ),
+            (
+                &[b"ZRANGE", b"lex", b"[a", b"+", b"BYLEX", b"REV"],
+                empty.clone(),
+            ),
+            (
+                &[b"ZRANGE", b"lex", b"+", b"(a", b"BYLEX", b"REV"],
+                members(&["d", "c", "b"]),
+            ),
+            (&[b"ZRANGE", b"lex", b"(d", b"[a", b"BYLEX"], empty.clone()),
+            // Over scores that differ the walk is in score order, as in Redis.
+            (
+                &[b"ZRANGE", b"mix", b"-", b"+", b"BYLEX"],
+                members(&["a", "c", "b", "d"]),
+            ),
+            (
+                &[b"ZRANGE", b"mix", b"(a", b"+", b"BYLEX"],
+                members(&["c", "b", "d"]),
+            ),
+            (
+                &[b"ZRANGE", b"mix", b"[b", b"+", b"BYLEX"],
+                members(&["c", "b", "d"]),
+            ),
+            (&[b"ZRANGE", b"mix", b"-", b"[b", b"BYLEX"], members(&["a"])),
+            (
+                &[b"ZRANGE", b"mix", b"+", b"-", b"BYLEX", b"REV"],
+                members(&["d", "b", "c", "a"]),
+            ),
+            (
+                &[b"ZRANGE", b"mix", b"[b", b"-", b"BYLEX", b"REV"],
+                members(&["b", "c", "a"]),
+            ),
+            (
+                &[b"ZRANGE", b"mix", b"(b", b"+", b"BYLEX", b"REV"],
+                empty.clone(),
+            ),
+            (
+                &[b"ZRANGE", b"mix", b"-", b"+", b"BYLEX", b"REV"],
+                empty.clone(),
+            ),
+            (&[b"ZRANGE", b"mix", b"(d", b"-", b"BYLEX"], empty.clone()),
+            (
+                &[b"ZRANGE", b"mix", b"[c", b"(c", b"BYLEX", b"REV"],
+                empty.clone(),
+            ),
+        ];
+        for (parts, expected) in by_lex {
+            assert_eq!(committed(&mut state, parts), expected.clone(), "{parts:?}");
+        }
+        assert_eq!(
+            committed_error(&mut state, &[b"ZRANGE", b"lex", b"-", b"+", b"BYSCORE"]),
+            "ERR min or max is not a float"
+        );
+
+        // ZPOPMIN and ZPOPMAX hand back member and score, as many as asked.
+        assert_eq!(
+            committed(&mut state, &[b"ZPOPMIN", b"missing"]),
+            empty.clone()
+        );
+        assert_eq!(
+            committed(&mut state, &[b"ZPOPMIN", b"missing", b"2"]),
+            empty.clone()
+        );
+        assert_eq!(
+            committed(&mut state, &[b"ZPOPMIN", b"z"]),
+            scored(&[("n", "-inf")])
+        );
+        assert_eq!(
+            committed(&mut state, &[b"ZPOPMIN", b"z", b"2"]),
+            scored(&[("z0", "0"), ("z1", "-0")])
+        );
+        assert_eq!(
+            committed(&mut state, &[b"ZPOPMAX", b"z"]),
+            scored(&[("i", "inf")])
+        );
+        assert_eq!(
+            committed(&mut state, &[b"ZPOPMAX", b"z", b"0"]),
+            empty.clone()
+        );
+        assert_eq!(committed(&mut state, &[b"ZCARD", b"z"]), int(6));
+        // Taking everything drops the key.
+        assert_eq!(
+            committed(&mut state, &[b"ZPOPMIN", b"z", b"99"]),
+            scored(&[
+                ("b", "1"),
+                ("c", "3"),
+                ("a", "4"),
+                ("new", "5"),
+                ("d", "7"),
+                ("s", "100")
+            ])
+        );
+        assert_eq!(committed(&mut state, &[b"EXISTS", b"z"]), int(0));
+
+        // ZINCRBY prints the way Redis does, reaches the infinities, and
+        // stops only where they meet.
+        let before = state.memory_usage();
+        assert_eq!(
+            committed(&mut state, &[b"ZINCRBY", b"k", b"1", b"a"]),
+            bulk("1")
+        );
+        assert_eq!(
+            committed(&mut state, &[b"ZINCRBY", b"k", b"0.1", b"a"]),
+            bulk("1.1000000000000001")
+        );
+        assert_eq!(
+            committed(&mut state, &[b"ZINCRBY", b"k", b"1e308", b"a"]),
+            bulk("1e+308")
+        );
+        assert_eq!(
+            committed(&mut state, &[b"ZINCRBY", b"k", b"1e308", b"a"]),
+            bulk("inf")
+        );
+        assert_eq!(
+            committed_error(&mut state, &[b"ZINCRBY", b"k", b"-inf", b"a"]),
+            "ERR resulting score is not a number (NaN)"
+        );
+        // A member added by ZINCRBY is paid for; a score never is.
+        assert_eq!(state.memory_usage(), before + 10);
+        assert_eq!(
+            committed(&mut state, &[b"ZINCRBY", b"k", b"1", b"bb"]),
+            bulk("1")
+        );
+        assert_eq!(state.memory_usage(), before + 20);
+        committed(&mut state, &[b"ZPOPMIN", b"k"]);
+        assert_eq!(state.memory_usage(), before + 10);
+        let mut recount = state.clone();
+        recount.recompute_memory();
+        assert_eq!(recount.memory_usage(), state.memory_usage());
+        // A replica applying the same pop answers the same.
+        let (operation, reply) = state.prepare_request(command(&[b"ZPOPMIN", b"k"])).unwrap();
+        let mut replica = state.clone();
+        assert_eq!(
+            replica.apply(operation.expect("ZPOPMIN replicates")),
+            ApplyResult::Response(reply)
+        );
+
+        // The set stores read every source first, so a destination can be
+        // its own source and an empty result drops the key.
+        let sources: &[&[&[u8]]] = &[
+            &[b"SADD", b"s1", b"a", b"b", b"c"],
+            &[b"SADD", b"s2", b"b", b"c", b"d"],
+            &[b"SADD", b"s3", b"c", b"d", b"e"],
+        ];
+        for parts in sources {
+            assert_eq!(committed(&mut state, parts), int(3), "{parts:?}");
+        }
+        assert_eq!(
+            committed(&mut state, &[b"SINTERSTORE", b"d1", b"s1", b"s2"]),
+            int(2)
+        );
+        assert_eq!(committed(&mut state, &[b"SCARD", b"d1"]), int(2));
+        assert_eq!(committed(&mut state, &[b"SISMEMBER", b"d1", b"b"]), int(1));
+        assert_eq!(committed(&mut state, &[b"SISMEMBER", b"d1", b"a"]), int(0));
+        assert_eq!(
+            committed(&mut state, &[b"SUNIONSTORE", b"d2", b"s1", b"s2", b"s3"]),
+            int(5)
+        );
+        assert_eq!(
+            committed(&mut state, &[b"SDIFFSTORE", b"d3", b"s1", b"s2", b"s3"]),
+            int(1)
+        );
+        assert_eq!(committed(&mut state, &[b"SISMEMBER", b"d3", b"a"]), int(1));
+        assert_eq!(
+            committed(&mut state, &[b"SINTERSTORE", b"d4", b"s1", b"missing"]),
+            int(0)
+        );
+        assert_eq!(committed(&mut state, &[b"EXISTS", b"d4"]), int(0));
+        assert_eq!(
+            committed(&mut state, &[b"SDIFFSTORE", b"d5", b"missing", b"s1"]),
+            int(0)
+        );
+        assert_eq!(committed(&mut state, &[b"EXISTS", b"d5"]), int(0));
+        assert_eq!(
+            committed(
+                &mut state,
+                &[b"SUNIONSTORE", b"d6", b"missing", b"missing2"]
+            ),
+            int(0)
+        );
+        assert_eq!(
+            committed(&mut state, &[b"SUNIONSTORE", b"s1", b"s1", b"s3"]),
+            int(5)
+        );
+        assert_eq!(
+            committed(&mut state, &[b"SINTERSTORE", b"s1", b"s1", b"s2", b"s3"]),
+            int(2)
+        );
+        assert_eq!(committed(&mut state, &[b"SCARD", b"s1"]), int(2));
+        assert_eq!(
+            committed_error(&mut state, &[b"SINTERSTORE", b"d7", b"s1", b"str"]),
+            WRONG_TYPE
+        );
+        assert_eq!(committed(&mut state, &[b"EXISTS", b"d7"]), int(0));
+        assert_eq!(
+            committed_error(&mut state, &[b"SUNIONSTORE", b"d8", b"str"]),
+            WRONG_TYPE
+        );
+        assert_eq!(
+            committed_error(&mut state, &[b"SDIFFSTORE", b"d9", b"str", b"s1"]),
+            WRONG_TYPE
+        );
+        assert_eq!(
+            committed_error(&mut state, &[b"SUNIONSTORE"]),
+            "ERR wrong number of arguments for 'sunionstore' command"
+        );
+        assert_eq!(committed(&mut state, &[b"SDIFFSTORE", b"a", b"b"]), int(0));
+        // The result replaces whatever was there, TTL included.
+        committed(&mut state, &[b"SET", b"t", b"1", b"EX", b"100"]);
+        assert_eq!(
+            committed(&mut state, &[b"SUNIONSTORE", b"t", b"s1"]),
+            int(2)
+        );
+        assert_eq!(
+            committed(&mut state, &[b"TYPE", b"t"]),
+            Frame::simple_string("set")
+        );
+        assert_eq!(committed(&mut state, &[b"TTL", b"t"]), int(-1));
+        committed(&mut state, &[b"RPUSH", b"l", b"1"]);
+        assert_eq!(
+            committed(&mut state, &[b"SUNIONSTORE", b"l", b"missing"]),
+            int(0)
+        );
+        assert_eq!(committed(&mut state, &[b"EXISTS", b"l"]), int(0));
+        let mut recount = state.clone();
+        recount.recompute_memory();
+        assert_eq!(recount.memory_usage(), state.memory_usage());
+        let (operation, reply) = state
+            .prepare_request(command(&[b"SDIFFSTORE", b"out", b"d2", b"s1"]))
+            .unwrap();
+        let mut replica = state.clone();
+        assert_eq!(
+            replica.apply(operation.expect("SDIFFSTORE replicates")),
+            ApplyResult::Response(reply)
+        );
+    }
+
+    #[test]
     fn glob_matcher_supports_star_question_and_classes() {
         assert!(glob_match(b"*", b"anything"));
         assert!(glob_match(b"ben*", b"benchmark-key-1"));
@@ -11414,7 +12813,7 @@ mod tests {
     }
 
     #[test]
-    fn zincrby_creates_members_replays_and_rejects_overflow() {
+    fn zincrby_creates_members_replays_and_stops_at_nan() {
         let mut state = StateMachine::default();
         // ZINCRBY replies with the new score as a bulk string, like Redis.
         assert_eq!(
@@ -11463,15 +12862,23 @@ mod tests {
         );
         assert_eq!(response, Frame::bulk_string("8"));
 
-        // f64 saturates far above i64, so overflow needs near-f64::MAX scores.
+        // Scores are floats: they do not overflow, they turn into infinity.
         state
             .execute_request(command(&[b"ZINCRBY", b"z", b"1e308", b"c"]))
             .unwrap();
-        let overflow = state
-            .execute_request(command(&[b"ZINCRBY", b"z", b"1e308", b"c"]))
+        assert_eq!(
+            state
+                .execute_request(command(&[b"ZINCRBY", b"z", b"1e308", b"c"]))
+                .unwrap()
+                .1,
+            Frame::bulk_string("inf")
+        );
+        // The two infinities do not add up to a score.
+        let not_a_number = state
+            .execute_request(command(&[b"ZINCRBY", b"z", b"-inf", b"c"]))
             .unwrap_err()
             .to_string();
-        assert!(overflow.contains("overflow"));
+        assert_eq!(not_a_number, "ERR resulting score is not a number (NaN)");
         state
             .execute_request(command(&[b"SET", b"str", b"x"]))
             .unwrap();
