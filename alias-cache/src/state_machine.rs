@@ -667,10 +667,14 @@ pub enum ApplyResult {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StateMachine {
     /// A hash map (not a BTreeMap): apply, reads, and writes are all
-    /// point operations, and the only whole-keyset iteration (SCAN) is
-    /// officially unordered in Redis — its positional cursor makes no
-    /// ordering promise. O(1) point access, like every hot path here.
+    /// point operations, and the one whole-keyset iteration (SCAN) walks
+    /// its own order, `scan_index`. O(1) point access, like every hot
+    /// path here.
     values: HashMap<Bytes, Entry>,
+    /// SCAN's order over the keys, built by the first SCAN and mended as
+    /// keys come and go. Derived from `values`, so it is not serialized.
+    #[serde(skip, default)]
+    scan_order: ScanOrder,
 
     /// Best-effort live payload size in bytes, maintained incrementally.
     /// Skipped by serde and recomputed after recovery; it excludes BTreeMap
@@ -3392,6 +3396,7 @@ impl StateMachine {
                 }
                 let moved = self.values.remove(&key).expect("the source is live above");
                 self.memory_bytes = self.memory_bytes.saturating_sub(entry_size(&key, &moved));
+                self.note_scan_key_removed(&key);
                 self.insert_entry(to, moved);
                 let reply = if only_if_missing {
                     Frame::Integer(1)
@@ -3406,6 +3411,7 @@ impl StateMachine {
                 self.values = HashMap::new();
                 self.memory_bytes = 0;
                 self.expiry_wheel.reset(self.logical_time);
+                self.scan_order.reset();
                 ApplyResult::Response(Frame::simple_string("OK"))
             }
             Operation::SortedSetUpsert {
@@ -4166,6 +4172,9 @@ impl StateMachine {
                 self.memory_bytes = self
                     .memory_bytes
                     .saturating_add(entry_size(slot.key(), &entry));
+                if self.scan_order.is_built() {
+                    self.scan_order.locked().key_added(slot.key());
+                }
                 slot.insert(entry);
                 None
             }
@@ -4243,9 +4252,17 @@ impl StateMachine {
         match self.values.remove(key) {
             Some(removed) => {
                 self.memory_bytes = self.memory_bytes.saturating_sub(entry_size(key, &removed));
+                self.note_scan_key_removed(key);
                 true
             }
             None => false,
+        }
+    }
+
+    /// A key left the keyspace: SCAN keeps its place with a hole there.
+    fn note_scan_key_removed(&self, key: &Bytes) {
+        if self.scan_order.is_built() {
+            self.scan_order.locked().key_removed(key);
         }
     }
 
@@ -5488,17 +5505,9 @@ impl StateMachine {
 
     fn execute_type(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
         expect_arity("TYPE", &arguments, 2)?;
-        let value = match self.values.get(&arguments[1]) {
-            Some(entry) if !self.is_expired(entry) => match entry.value {
-                Value::String(_) => "string",
-                Value::BloomFilter { .. } | Value::ScalableBloom(_) => "MBbloom--",
-                Value::Stream { .. } => "stream",
-                Value::Hash(_) => "hash",
-                Value::List(_) => "list",
-                Value::Set(_) => "set",
-                Value::SortedSet(_) => "zset",
-            },
-            _ => "none",
+        let value = match self.live_entry(&arguments[1]) {
+            Some(entry) => type_name(&entry.value),
+            None => "none",
         };
         Ok((None, Frame::simple_string(value)))
     }
@@ -5596,43 +5605,52 @@ impl StateMachine {
         Ok((Some(Operation::Flush), Frame::simple_string("OK")))
     }
 
-    /// Cursor over all live keys.
-    ///
-    /// The cursor is the number of keys already returned, encoded as decimal
-    /// text so integer-cursor clients can pass it back verbatim.
+    /// SCAN cursor [MATCH pattern] [COUNT count] [TYPE type]: the keys in
+    /// scan order, `count` of them examined a page.
     fn execute_scan(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
         expect_min_arity("SCAN", &arguments, 2)?;
-        let cursor = parse_scan_cursor(&arguments[1], "SCAN")?;
-        let (count, pattern) = parse_scan_options(&arguments[2..], "SCAN")?;
-        let live_keys = self
-            .values
-            .iter()
-            .filter(|(_, entry)| !self.is_expired(entry))
-            .map(|(key, _)| key.clone())
-            .collect::<Vec<_>>();
-        let live_count = live_keys.len();
-        // COUNT bounds how many keys this page EXAMINES (positions in the
-        // live-key snapshot), not how many it returns: MATCH filters the
-        // examined slice and the cursor advances by the examined count, so
-        // an empty page still makes progress exactly like Redis.
-        let start = cursor.min(live_count);
-        let end = (start + count).min(live_count);
-        let taken: Vec<Frame> = live_keys[start..end]
-            .iter()
-            .filter(|key| {
-                pattern
-                    .as_ref()
-                    .is_none_or(|pattern| glob_match(pattern, key))
-            })
-            .map(|key| Frame::bulk_string(key.clone()))
-            .collect();
-        Ok((None, scan_reply_page(end, taken, live_count)))
+        let cursor = parse_scan_cursor(&arguments[1])?;
+        let (count, pattern, wanted) = parse_scan_options(&arguments[2..], true)?;
+        let mut index = self.scan_order.locked();
+        index.sort(&self.values);
+        self.scan_order.built.store(true, Ordering::Relaxed);
+        let mut taken = Vec::new();
+        let (mut examined, mut next) = (0_usize, 0_u64);
+        for (position, name) in index.after(cursor) {
+            if examined == count {
+                break;
+            }
+            // A key that went leaves a hole that costs a page nothing.
+            let Some(name) = name else {
+                continue;
+            };
+            examined += 1;
+            next = *position;
+            let Some(entry) = self.live_entry(name) else {
+                continue;
+            };
+            if pattern
+                .as_ref()
+                .is_some_and(|pattern| !glob_match(pattern, name))
+            {
+                continue;
+            }
+            if wanted.is_some_and(|wanted| wanted != type_name(&entry.value)) {
+                continue;
+            }
+            taken.push(Frame::bulk_string(name.clone()));
+        }
+        // A page that examined less than COUNT walked to the end.
+        if examined < count {
+            next = 0;
+        }
+        drop(index);
+        Ok((None, scan_reply_page(next, taken)))
     }
 
-    /// Cursor over the deterministic member order of one collection.
-    ///
-    /// HSCAN and SSCAN reply with members; ZSCAN replies with member/score
-    /// pairs and counts members in the cursor, matching Redis.
+    /// HSCAN key cursor [MATCH pattern] [COUNT count], and the same for
+    /// SSCAN and ZSCAN: the members in scan order, a page at a time.
+    /// HSCAN answers field and value, ZSCAN member and score.
     fn execute_collection_scan(
         &self,
         arguments: Vec<Bytes>,
@@ -5644,71 +5662,65 @@ impl StateMachine {
             ScanTarget::SortedSet => ("ZSCAN", "zset"),
         };
         expect_min_arity(name, &arguments, 3)?;
-        let cursor = parse_scan_cursor(&arguments[2], name)?;
-        let (count, pattern) = parse_scan_options(&arguments[3..], name)?;
-        let key = arguments[1].clone();
-        let members: Vec<Bytes> = match self.values.get(&key) {
-            Some(entry) if !self.is_expired(entry) => match &entry.value {
-                Value::Hash(hash) => {
-                    if value_type != "hash" {
-                        return Err(Error::protocol(WRONG_TYPE.to_string()));
-                    }
-                    hash.iter().map(|(field, _)| field.clone()).collect()
-                }
-                Value::Set(set) => {
-                    if value_type != "set" {
-                        return Err(Error::protocol(WRONG_TYPE.to_string()));
-                    }
-                    set.iter().cloned().collect()
-                }
-                Value::BloomFilter { .. } | Value::ScalableBloom(_) | Value::Stream { .. } => {
-                    return Err(Error::protocol(WRONG_TYPE.to_string()));
-                }
-                Value::SortedSet(sorted_set) => {
-                    if value_type != "zset" {
-                        return Err(Error::protocol(WRONG_TYPE.to_string()));
-                    }
+        let cursor = parse_scan_cursor(&arguments[2])?;
+        let (count, pattern, _) = parse_scan_options(&arguments[3..], false)?;
+        // (scan position, member, its value in a hash, its score in a
+        // sorted set) for every member past the cursor.
+        let mut past: Vec<(u64, &Bytes, Option<&Bytes>, i64)> = Vec::new();
+        match self.live_entry(&arguments[1]).map(|entry| &entry.value) {
+            None => {}
+            Some(Value::Hash(hash)) if value_type == "hash" => {
+                past.extend(
+                    hash.iter()
+                        .map(|(field, value)| (scan_position(field), field, Some(value), 0)),
+                );
+            }
+            Some(Value::Set(set)) if value_type == "set" => {
+                past.extend(
+                    set.iter()
+                        .map(|member| (scan_position(member), member, None, 0)),
+                );
+            }
+            Some(Value::SortedSet(sorted_set)) if value_type == "zset" => {
+                past.extend(
                     sorted_set
                         .iter()
-                        .map(|(member, _)| member.clone())
-                        .collect()
-                }
-                Value::String(_) | Value::List(_) => {
-                    return Err(Error::protocol(WRONG_TYPE.to_string()));
-                }
-            },
-            _ => Vec::new(),
+                        .map(|(member, score)| (scan_position(member), member, None, *score)),
+                );
+            }
+            Some(_) => return Err(wrong_type_error()),
+        }
+        past.retain(|(position, ..)| *position > cursor);
+        // The page is the `count` lowest of them; the rest wait. What is
+        // left after the page decides whether the walk is over.
+        let complete = past.len() <= count;
+        if !complete {
+            past.select_nth_unstable_by_key(count, |(position, ..)| *position);
+            past.truncate(count);
+        }
+        past.sort_unstable_by_key(|(position, ..)| *position);
+        let next = if complete {
+            0
+        } else {
+            past.last().map_or(0, |(position, ..)| *position)
         };
-        let members_total = members.len();
-        let mut taken: Vec<Frame> = Vec::new();
-        let mut examined = 0_usize;
-        for member in members.into_iter().skip(cursor).take(count) {
-            examined += 1;
+        let mut taken = Vec::new();
+        for (_, member, value, score) in past {
             if pattern
                 .as_ref()
-                .is_some_and(|pattern| !glob_match(pattern, &member))
+                .is_some_and(|pattern| !glob_match(pattern, member))
             {
                 continue;
             }
+            taken.push(Frame::bulk_string(member.clone()));
+            if let Some(value) = value {
+                taken.push(Frame::bulk_string(value.clone()));
+            }
             if value_type == "zset" {
-                let score = self
-                    .values
-                    .get(&key)
-                    .and_then(|entry| match &entry.value {
-                        Value::SortedSet(sorted_set) => sorted_set.score(&member),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                taken.push(Frame::bulk_string(member.clone()));
                 taken.push(Frame::bulk_string(format_score(score)));
-            } else {
-                taken.push(Frame::bulk_string(member));
             }
         }
-        Ok((
-            None,
-            scan_reply_page(cursor + examined, taken, members_total),
-        ))
+        Ok((None, scan_reply_page(next, taken)))
     }
 
     /// EXPIRE / PEXPIRE / EXPIREAT / PEXPIREAT: one executor over the
@@ -7746,6 +7758,138 @@ fn wrong_type_error() -> Error {
     Error::protocol("WRONGTYPE Operation against a key holding the wrong kind of value")
 }
 
+/// The name TYPE answers for a value.
+fn type_name(value: &Value) -> &'static str {
+    match value {
+        Value::String(_) => "string",
+        Value::BloomFilter { .. } | Value::ScalableBloom(_) => "MBbloom--",
+        Value::Stream { .. } => "stream",
+        Value::Hash(_) => "hash",
+        Value::List(_) => "list",
+        Value::Set(_) => "set",
+        Value::SortedSet(_) => "zset",
+    }
+}
+
+const SCAN_HASH_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Where a name sits in scan order: 63 bits of its hash, made odd so that
+/// no name sits on cursor 0. The order follows the name alone, so it is
+/// the same on every node and survives any change around it.
+fn scan_position(name: &[u8]) -> u64 {
+    (murmur_hash64a(name, SCAN_HASH_SEED) >> 1) | 1
+}
+
+/// The keys in scan order, for SCAN only. Ordered by scan position, a hash
+/// of the name: keys removed ahead of a cursor never shift the ones behind
+/// it, so a walk always reaches everything that stayed. Built by the first
+/// SCAN and mended as keys come and go.
+#[derive(Clone, Debug, Default)]
+struct ScanIndex {
+    /// (position, name) by position; a removed key leaves a `None`.
+    entries: Vec<(u64, Option<Bytes>)>,
+    /// Names added since `entries` were last put in order.
+    added: Vec<Bytes>,
+    /// The `None`s in `entries`.
+    removed: usize,
+    /// Whether `entries` ever covered the whole keyspace.
+    built: bool,
+}
+
+impl ScanIndex {
+    fn key_added(&mut self, key: &Bytes) {
+        if self.built {
+            self.added.push(key.clone());
+        }
+    }
+
+    fn key_removed(&mut self, key: &Bytes) {
+        if !self.built {
+            return;
+        }
+        let position = scan_position(key);
+        if let Ok(at) = self
+            .entries
+            .binary_search_by_key(&position, |(there, _)| *there)
+            && self.entries[at].1.take().is_some()
+        {
+            self.removed += 1;
+        }
+    }
+
+    /// Put every key in order, mending what changed since the last time.
+    fn sort(&mut self, values: &HashMap<Bytes, Entry>) {
+        if !self.built {
+            self.entries = values
+                .keys()
+                .map(|key| (scan_position(key), Some(key.clone())))
+                .collect();
+            self.entries.sort_unstable_by_key(|(position, _)| *position);
+            self.built = true;
+            self.removed = 0;
+        } else if !self.added.is_empty() {
+            self.entries.extend(
+                std::mem::take(&mut self.added)
+                    .into_iter()
+                    // A key that came and went again needs no line.
+                    .filter(|key| values.contains_key(key))
+                    .map(|key| (scan_position(&key), Some(key))),
+            );
+            // Nearly in order already, so the sort walks the old part once.
+            self.entries.sort_unstable_by_key(|(position, _)| *position);
+            // Named twice before a sort: one line is enough.
+            self.entries.dedup();
+        }
+        // Holes past a quarter of the lines: squeeze them out.
+        if self.removed > self.entries.len() / 4 {
+            self.entries.retain(|(_, name)| name.is_some());
+            self.removed = 0;
+        }
+    }
+
+    /// The lines past `cursor`, in scan order.
+    fn after(&self, cursor: u64) -> &[(u64, Option<Bytes>)] {
+        let start = self
+            .entries
+            .partition_point(|(position, _)| *position <= cursor);
+        &self.entries[start..]
+    }
+}
+
+/// SCAN's order over the keys, with the flag that keeps the write path
+/// off it until the first SCAN builds it.
+#[derive(Debug, Default)]
+struct ScanOrder {
+    index: std::sync::Mutex<ScanIndex>,
+    built: std::sync::atomic::AtomicBool,
+}
+
+impl Clone for ScanOrder {
+    fn clone(&self) -> Self {
+        Self {
+            index: std::sync::Mutex::new(self.locked().clone()),
+            built: std::sync::atomic::AtomicBool::new(self.is_built()),
+        }
+    }
+}
+
+impl ScanOrder {
+    fn is_built(&self) -> bool {
+        self.built.load(Ordering::Relaxed)
+    }
+
+    fn locked(&self) -> std::sync::MutexGuard<'_, ScanIndex> {
+        self.index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn reset(&self) {
+        *self.locked() = ScanIndex::default();
+        self.built.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Which collection shape a SCAN-family command walks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ScanTarget {
@@ -7754,46 +7898,55 @@ enum ScanTarget {
     SortedSet,
 }
 
-/// Decode a scan cursor: how many elements were already returned.
-fn parse_scan_cursor(value: &Bytes, name: &str) -> Result<usize> {
-    let text = std::str::from_utf8(value)
-        .map_err(|_| Error::protocol(format!("{name} cursor is not a valid integer")))?;
-    text.parse::<usize>()
-        .map_err(|_| Error::protocol(format!("{name} cursor is not a valid integer")))
+/// Decode a scan cursor: the scan position to start after, zero for the
+/// start. Anything but a whole number is refused the way Redis refuses it.
+fn parse_scan_cursor(value: &Bytes) -> Result<u64> {
+    std::str::from_utf8(value)
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(|| Error::protocol("ERR invalid cursor"))
 }
 
-/// Decode the optional `COUNT <n>` and `MATCH <pattern>` arguments; COUNT
-/// defaults to 10 like Redis and the options may appear in any order.
-fn parse_scan_options(options: &[Bytes], name: &str) -> Result<(usize, Option<Bytes>)> {
-    let mut count = 10;
+/// Decode the optional `COUNT <n>` and `MATCH <pattern>` arguments, and
+/// `TYPE <type>` for the keyspace alone, in any order, with the answers
+/// Redis gives: COUNT defaults to 10.
+fn parse_scan_options(
+    options: &[Bytes],
+    keyspace: bool,
+) -> Result<(usize, Option<Bytes>, Option<&'static str>)> {
+    let mut count = 10_usize;
     let mut pattern: Option<Bytes> = None;
+    let mut wanted: Option<&'static str> = None;
     let mut index = 0;
     while index < options.len() {
-        if options[index].eq_ignore_ascii_case(b"COUNT") {
-            if index + 1 >= options.len() {
-                return Err(Error::protocol(format!("{name} COUNT requires a number")));
+        let keyword = &options[index];
+        let value = options.get(index + 1).ok_or_else(syntax_error)?;
+        if keyword.eq_ignore_ascii_case(b"COUNT") {
+            let parsed = parse_canonical_i64(value, NOT_AN_INTEGER)?;
+            if parsed < 1 {
+                return Err(syntax_error());
             }
-            count = std::str::from_utf8(&options[index + 1])
-                .map_err(|_| Error::protocol(format!("{name} COUNT is not a valid integer")))?
-                .parse::<usize>()
-                .map_err(|_| Error::protocol(format!("{name} COUNT is not a valid integer")))?;
-            if count == 0 {
-                return Err(Error::protocol(format!("{name} COUNT must be positive")));
-            }
-            index += 2;
-        } else if options[index].eq_ignore_ascii_case(b"MATCH") {
-            if index + 1 >= options.len() {
-                return Err(Error::protocol(format!("{name} MATCH requires a pattern")));
-            }
-            pattern = Some(options[index + 1].clone());
-            index += 2;
+            count = parsed as usize;
+        } else if keyword.eq_ignore_ascii_case(b"MATCH") {
+            pattern = Some(value.clone());
+        } else if keyspace && keyword.eq_ignore_ascii_case(b"TYPE") {
+            // A name that is no type looks at every key, as in Redis.
+            wanted = match value.to_ascii_lowercase().as_slice() {
+                b"string" => Some("string"),
+                b"list" => Some("list"),
+                b"set" => Some("set"),
+                b"zset" => Some("zset"),
+                b"hash" => Some("hash"),
+                b"stream" => Some("stream"),
+                b"mbbloom--" => Some("MBbloom--"),
+                _ => None,
+            };
         } else {
-            return Err(Error::protocol(format!(
-                "{name} supports only the COUNT and MATCH options"
-            )));
+            return Err(syntax_error());
         }
+        index += 2;
     }
-    Ok((count, pattern))
+    Ok((count, pattern, wanted))
 }
 
 /// Redis glob matching: `*` any run of bytes, `?` any one, `[...]` a byte
@@ -7906,13 +8059,10 @@ fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
 ///
 /// `returned` counts logical members, which is one frame for SCAN/HSCAN/SSCAN
 /// but two frames (member and score) for ZSCAN. The cursor reaches zero once
-/// every member of the snapshot has been visited.
-/// `next_cursor` advances by how many entries were EXAMINED (filtered or
-/// not); the scan terminates once every entry has been visited.
-fn scan_reply_page(next_cursor: usize, taken: Vec<Frame>, total: usize) -> Frame {
-    let next = if next_cursor >= total { 0 } else { next_cursor };
+/// the scan is over.
+fn scan_reply_page(next_cursor: u64, taken: Vec<Frame>) -> Frame {
     Frame::Array(vec![
-        Frame::bulk_string(next.to_string()),
+        Frame::bulk_string(next_cursor.to_string()),
         Frame::Array(taken),
     ])
 }
@@ -11343,52 +11493,197 @@ mod tests {
     }
 
     #[test]
-    fn scan_family_iterates_deterministically_with_cursors() {
-        // Redis SCAN promises no key ordering (the cursor is opaque); the
-        // contract under test is the cursor mechanics: COUNT bounds the
-        // batch, iteration ends at cursor zero, every live key is returned
-        // exactly once, and expired keys never appear.
+    fn scan_holds_its_place_while_keys_come_and_go() {
+        // What one page said, as names.
+        fn page(state: &mut StateMachine, request: &[&[u8]]) -> (usize, Vec<Vec<u8>>) {
+            let (next, elements) = scan_parts(state.execute_request(command(request)).unwrap().1);
+            let names = elements
+                .into_iter()
+                .map(|frame| match frame {
+                    Frame::BulkString(name) => name.to_vec(),
+                    other => panic!("scan answers bulk strings, got {other:?}"),
+                })
+                .collect();
+            (next, names)
+        }
+        // A walk from cursor 0 to cursor 0 with COUNT and the options in
+        // `tail`, `after` running between pages on what the page returned
+        // and its number.
+        fn walk(
+            state: &mut StateMachine,
+            head: &[&[u8]],
+            tail: &[&[u8]],
+            mut after: impl FnMut(&mut StateMachine, &[Vec<u8>], usize),
+        ) -> (Vec<Vec<u8>>, usize) {
+            let (mut cursor, mut pages, mut all) = (0_usize, 0_usize, Vec::new());
+            loop {
+                let cursor_text = cursor.to_string();
+                let mut request: Vec<&[u8]> = head.to_vec();
+                request.extend_from_slice(&[cursor_text.as_bytes()]);
+                request.extend_from_slice(tail);
+                let (next, names) = page(state, &request);
+                pages += 1;
+                assert!(pages < 10_000, "the cursor goes round in circles");
+                assert!(
+                    next <= i64::MAX as usize,
+                    "a cursor is an integer a client can hold"
+                );
+                all.extend(names.iter().cloned());
+                after(state, &names, pages);
+                if next == 0 {
+                    return (all, pages);
+                }
+                assert_ne!(
+                    next, cursor,
+                    "a page that is not the last one moves the cursor"
+                );
+                cursor = next;
+            }
+        }
+        let names = |raw: &[Vec<u8>]| -> Vec<String> {
+            let mut names = raw
+                .iter()
+                .map(|name| String::from_utf8_lossy(name).into_owned())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+
+        // The oldest pattern there is: scan, delete what came back, go on.
+        // Nothing may slip past, and nothing may come back twice.
         let mut state = StateMachine::default();
-        for name in ["alpha", "beta", "gamma", "delta"] {
+        for step in 0..200 {
+            let name = format!("key:{step:04}");
             state
                 .execute_request(command(&[b"SET", name.as_bytes(), b"v"]))
                 .unwrap();
         }
-        let mut returned: Vec<Vec<u8>> = Vec::new();
-        let mut cursor: usize = 0;
-        loop {
-            let reply = state
-                .execute_request(command(&[
-                    b"SCAN",
-                    cursor.to_string().as_bytes(),
-                    b"COUNT",
-                    b"2",
-                ]))
-                .unwrap()
-                .1;
-            let (next_cursor, batch) = scan_parts(reply);
-            assert!(batch.len() <= 2, "COUNT bounds the batch size");
-            for frame in batch {
-                let Frame::BulkString(key) = frame else {
-                    panic!("scan batch must contain bulk strings");
-                };
-                returned.push(key.to_vec());
-            }
-            cursor = next_cursor;
-            if cursor == 0 {
-                break;
-            }
-        }
-        returned.sort();
+        let (returned, pages) = walk(
+            &mut state,
+            &[b"SCAN"],
+            &[b"COUNT", b"10"],
+            |state, names, _| {
+                for name in names {
+                    assert_eq!(
+                        state.execute_request(command(&[b"DEL", name])).unwrap().1,
+                        Frame::Integer(1),
+                        "{} was gone already",
+                        String::from_utf8_lossy(name)
+                    );
+                }
+            },
+        );
         assert_eq!(
-            returned,
-            vec![
-                b"alpha".to_vec(),
-                b"beta".to_vec(),
-                b"delta".to_vec(),
-                b"gamma".to_vec()
-            ],
-            "every live key is returned exactly once"
+            returned.len(),
+            200,
+            "every key came back before it was deleted"
+        );
+        assert_eq!(names(&returned).len(), 200, "none came back twice");
+        assert!(pages >= 20, "{pages} pages");
+        assert_eq!(
+            state.execute_request(command(&[b"DBSIZE"])).unwrap().1,
+            Frame::Integer(0)
+        );
+
+        // Between pages, keys that were not reached yet leave and others
+        // arrive: every key that stayed is still reached, and a walk over
+        // an unchanging keyspace sees exactly what is there.
+        let mut state = StateMachine::default();
+        let mut live = std::collections::BTreeSet::new();
+        for step in 0..300 {
+            let name = format!("key:{step:04}");
+            state
+                .execute_request(command(&[b"SET", name.as_bytes(), b"v"]))
+                .unwrap();
+            assert!(live.insert(name));
+        }
+        let mut reached = std::collections::BTreeSet::new();
+        let (first, _) = walk(
+            &mut state,
+            &[b"SCAN"],
+            &[b"COUNT", b"7"],
+            |state, names, number| {
+                for name in names {
+                    assert!(
+                        reached.insert(String::from_utf8_lossy(name).into_owned()),
+                        "a key came back twice"
+                    );
+                }
+                let leaving = live
+                    .difference(&reached)
+                    .take(number % 4)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for name in &leaving {
+                    state
+                        .execute_request(command(&[b"DEL", name.as_bytes()]))
+                        .unwrap();
+                    assert!(live.remove(name));
+                }
+                for step in 0..number % 3 {
+                    let name = format!("new:{number}:{step}");
+                    state
+                        .execute_request(command(&[b"SET", name.as_bytes(), b"v"]))
+                        .unwrap();
+                    assert!(live.insert(name));
+                }
+            },
+        );
+        let missed: Vec<String> = live
+            .iter()
+            .filter(|name| name.starts_with("key:") && !reached.contains(*name))
+            .cloned()
+            .collect();
+        assert!(
+            missed.is_empty(),
+            "keys that stayed and were never reached: {missed:?}"
+        );
+        assert_eq!(first.len(), reached.len());
+        let (again, _) = walk(&mut state, &[b"SCAN"], &[b"COUNT", b"5"], |_, _, _| {});
+        assert_eq!(names(&again), live.into_iter().collect::<Vec<_>>());
+
+        // MATCH and TYPE keep what fits out of what a page examined, so
+        // the cursor moves on and a page may be empty before the end.
+        let mut state = StateMachine::default();
+        let seeds: &[&[&[u8]]] = &[
+            &[b"SET", b"beta", b"1"],
+            &[b"SET", b"alpha", b"1"],
+            &[b"RPUSH", b"alist", b"a"],
+            &[b"SADD", b"aset", b"a"],
+            &[b"ZADD", b"azset", b"1", b"a"],
+            &[b"HSET", b"ahash", b"f", b"v"],
+            &[b"XADD", b"astream", b"1-0", b"f", b"v"],
+        ];
+        for seed in seeds {
+            state.execute_request(command(seed)).unwrap();
+        }
+        let (matched, _) = walk(
+            &mut state,
+            &[b"SCAN"],
+            &[b"MATCH", b"a*", b"COUNT", b"1"],
+            |_, _, _| {},
+        );
+        assert_eq!(
+            names(&matched),
+            ["ahash", "alist", "alpha", "aset", "astream", "azset"]
+        );
+        let (lists, _) = walk(
+            &mut state,
+            &[b"SCAN"],
+            &[b"TYPE", b"list", b"COUNT", b"1"],
+            |_, _, _| {},
+        );
+        assert_eq!(names(&lists), ["alist"]);
+        let (everything, _) = walk(
+            &mut state,
+            &[b"SCAN"],
+            &[b"TYPE", b"nosuchtype", b"COUNT", b"2"],
+            |_, _, _| {},
+        );
+        assert_eq!(
+            everything.len(),
+            7,
+            "a name that is no type filters nothing"
         );
 
         // Expired keys never appear.
@@ -11396,107 +11691,187 @@ mod tests {
             .execute_request(command(&[b"SET", b"ephemeral", b"v", b"PX", b"1"]))
             .unwrap();
         state.advance_logical_time(1_000);
-        let (_, keys) = scan_parts(state.execute_request(command(&[b"SCAN", b"0"])).unwrap().1);
-        assert!(
-            !keys
-                .iter()
-                .any(|key| *key == Frame::bulk_string("ephemeral")),
-            "expired keys must not be scanned"
-        );
+        let (visible, _) = walk(&mut state, &[b"SCAN"], &[], |_, _, _| {});
+        assert!(!visible.iter().any(|name| name == b"ephemeral"));
 
-        // HSCAN walks fields in insertion order and terminates.
-        state
-            .execute_request(command(&[b"HSET", b"h", b"z", b"1", b"a", b"2"]))
-            .unwrap();
-        let (_, fields) = scan_parts(
+        // HSCAN answers field and value, and deleting what a page returned
+        // loses nothing there either.
+        for step in 0..60 {
+            let (field, value, member) = (
+                format!("f{step:03}"),
+                format!("v{step}"),
+                format!("m{step:03}"),
+            );
             state
-                .execute_request(command(&[b"HSCAN", b"h", b"0"]))
-                .unwrap()
-                .1,
+                .execute_request(command(&[
+                    b"HSET",
+                    b"h",
+                    field.as_bytes(),
+                    value.as_bytes(),
+                ]))
+                .unwrap();
+            state
+                .execute_request(command(&[b"SADD", b"s", member.as_bytes()]))
+                .unwrap();
+            let (score, sorted_member) = (step.to_string(), format!("zm{step:03}"));
+            state
+                .execute_request(command(&[
+                    b"ZADD",
+                    b"z",
+                    score.as_bytes(),
+                    sorted_member.as_bytes(),
+                ]))
+                .unwrap();
+        }
+        let (pairs, _) = walk(
+            &mut state,
+            &[b"HSCAN", b"h"],
+            &[b"COUNT", b"9"],
+            |state, names, _| {
+                for pair in names.chunks(2) {
+                    assert_eq!(pair.len(), 2, "a field always brings its value");
+                    assert_eq!(
+                        state
+                            .execute_request(command(&[b"HDEL", b"h", &pair[0]]))
+                            .unwrap()
+                            .1,
+                        Frame::Integer(1)
+                    );
+                }
+            },
         );
+        let mut fields = Vec::new();
+        for pair in pairs.chunks(2) {
+            assert_eq!(pair.len(), 2, "a field always brings its value");
+            let field = String::from_utf8_lossy(&pair[0]).into_owned();
+            let number: usize = field[1..].parse().unwrap();
+            assert_eq!(pair[1].as_slice(), format!("v{number}").as_bytes());
+            fields.push(field);
+        }
+        fields.sort();
         assert_eq!(
             fields,
-            vec![Frame::bulk_string("z"), Frame::bulk_string("a")]
+            (0..60)
+                .map(|step| format!("f{step:03}"))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            state
+                .execute_request(command(&[b"EXISTS", b"h"]))
+                .unwrap()
+                .1,
+            Frame::Integer(0)
+        );
+        let (members, _) = walk(
+            &mut state,
+            &[b"SSCAN", b"s"],
+            &[b"COUNT", b"7"],
+            |_, _, _| {},
+        );
+        assert_eq!(
+            names(&members),
+            (0..60)
+                .map(|step| format!("m{step:03}"))
+                .collect::<Vec<_>>()
+        );
+        let (pairs, _) = walk(
+            &mut state,
+            &[b"ZSCAN", b"z"],
+            &[b"COUNT", b"7"],
+            |_, _, _| {},
+        );
+        let mut scored: Vec<(String, String)> = pairs
+            .chunks(2)
+            .map(|pair| {
+                (
+                    String::from_utf8_lossy(&pair[0]).into_owned(),
+                    String::from_utf8_lossy(&pair[1]).into_owned(),
+                )
+            })
+            .collect();
+        scored.sort();
+        assert_eq!(
+            scored,
+            (0..60)
+                .map(|step| (format!("zm{step:03}"), step.to_string()))
+                .collect::<Vec<_>>()
         );
 
-        // ZSCAN returns member/score pairs and counts members in the cursor.
-        state
-            .execute_request(command(&[b"ZADD", b"z", b"1", b"one", b"2", b"two"]))
-            .unwrap();
-        let (cursor, pairs) = scan_parts(
-            state
-                .execute_request(command(&[b"ZSCAN", b"z", b"0", b"COUNT", b"1"]))
-                .unwrap()
-                .1,
-        );
-        assert_eq!(cursor, 1);
-        assert_eq!(
-            pairs,
-            vec![Frame::bulk_string("one"), Frame::bulk_string("1")]
-        );
-        let (cursor, pairs) = scan_parts(
-            state
-                .execute_request(command(&[b"ZSCAN", b"z", b"1"]))
-                .unwrap()
-                .1,
-        );
-        assert_eq!(cursor, 0);
-        assert_eq!(
-            pairs,
-            vec![Frame::bulk_string("two"), Frame::bulk_string("2")]
-        );
-
-        // SSCAN on a set; wrong-type scans fail on other shapes.
-        state
-            .execute_request(command(&[b"SADD", b"s", b"x", b"y"]))
-            .unwrap();
-        let (_, members) = scan_parts(
-            state
-                .execute_request(command(&[b"SSCAN", b"s", b"0"]))
-                .unwrap()
-                .1,
-        );
-        assert_eq!(
-            members,
-            vec![Frame::bulk_string("x"), Frame::bulk_string("y")]
-        );
-        let wrong_type = state
-            .execute_request(command(&[b"HSCAN", b"s", b"0"]))
-            .unwrap_err()
-            .to_string();
-        assert!(wrong_type.contains("WRONGTYPE"));
-        // MATCH filters the page and the cursor still advances over the
-        // whole keyspace (Redis semantics): pages may come back empty while
-        // the cursor progresses, so walk until the cursor reaches zero and
-        // collect every match.
-        let mut cursor = 0_usize;
-        let mut matched: Vec<Frame> = Vec::new();
-        loop {
-            let (next, elements) = scan_parts(
+        // The answers Redis gives to what it will not take.
+        let invalid: &[(&[&[u8]], &str)] = &[
+            (
+                &[b"SCAN"],
+                "ERR wrong number of arguments for 'scan' command",
+            ),
+            (&[b"SCAN", b"x"], "ERR invalid cursor"),
+            (&[b"SCAN", b"-1"], "ERR invalid cursor"),
+            (&[b"SCAN", b""], "ERR invalid cursor"),
+            (&[b"SCAN", b"1 "], "ERR invalid cursor"),
+            (&[b"SCAN", b"0", b"1"], "ERR syntax error"),
+            (&[b"SCAN", b"0", b"FOO"], "ERR syntax error"),
+            (&[b"SCAN", b"0", b"NOVALUES"], "ERR syntax error"),
+            (&[b"SCAN", b"0", b"COUNT"], "ERR syntax error"),
+            (
+                &[b"SCAN", b"0", b"COUNT", b"x"],
+                "ERR value is not an integer or out of range",
+            ),
+            (&[b"SCAN", b"0", b"COUNT", b"0"], "ERR syntax error"),
+            (&[b"SCAN", b"0", b"COUNT", b"-1"], "ERR syntax error"),
+            (&[b"SCAN", b"0", b"MATCH"], "ERR syntax error"),
+            (&[b"SCAN", b"0", b"TYPE"], "ERR syntax error"),
+            (
+                &[b"HSCAN", b"h"],
+                "ERR wrong number of arguments for 'hscan' command",
+            ),
+            (&[b"HSCAN", b"h", b"x"], "ERR invalid cursor"),
+            (&[b"HSCAN", b"h", b"0", b"FOO"], "ERR syntax error"),
+            (
+                &[b"HSCAN", b"h", b"0", b"COUNT", b"x"],
+                "ERR value is not an integer or out of range",
+            ),
+            (&[b"HSCAN", b"h", b"0", b"NOVALUES"], "ERR syntax error"),
+            (
+                &[b"HSCAN", b"h", b"0", b"TYPE", b"hash"],
+                "ERR syntax error",
+            ),
+            (&[b"SSCAN", b"s", b"x"], "ERR invalid cursor"),
+            (&[b"ZSCAN", b"z", b"x"], "ERR invalid cursor"),
+        ];
+        for (request, expected) in invalid {
+            assert_eq!(
                 state
-                    .execute_request(command(&[
-                        b"SCAN",
-                        &Bytes::from(cursor.to_string().into_bytes()),
-                        b"MATCH",
-                        b"a*",
-                        b"COUNT",
-                        b"2",
-                    ]))
-                    .unwrap()
-                    .1,
+                    .execute_request(command(request))
+                    .unwrap_err()
+                    .to_string(),
+                *expected,
+                "{request:?}"
             );
-            matched.extend(elements);
-            if next == 0 {
-                break;
-            }
-            cursor = next;
         }
-        assert_eq!(matched, vec![Frame::bulk_string("alpha")]);
-        let unknown_option = state
-            .execute_request(command(&[b"SCAN", b"0", b"TYPE", b"string"]))
-            .unwrap_err()
-            .to_string();
-        assert!(unknown_option.contains("COUNT and MATCH"));
+        // A scan of the wrong shape is a WRONGTYPE, and of a missing key
+        // an empty page.
+        let wrong_shape: &[&[&[u8]]] = &[
+            &[b"HSCAN", b"s", b"0"],
+            &[b"SSCAN", b"z", b"0"],
+            &[b"ZSCAN", b"s", b"0"],
+            &[b"HSCAN", b"alpha", b"0"],
+        ];
+        for request in wrong_shape {
+            assert!(
+                state
+                    .execute_request(command(request))
+                    .unwrap_err()
+                    .to_string()
+                    .starts_with("WRONGTYPE"),
+                "{request:?}"
+            );
+        }
+        assert_eq!(
+            state
+                .execute_request(command(&[b"HSCAN", b"missing", b"0", b"COUNT", b"3"]))
+                .unwrap()
+                .1,
+            Frame::Array(vec![Frame::bulk_string("0"), Frame::Array(Vec::new())])
+        );
     }
 
     #[test]
