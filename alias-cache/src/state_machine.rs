@@ -182,15 +182,15 @@ const COMMANDS: &[(&[u8], usize, usize, bool)] = &[
     (b"LTRIM", 4, 4, true),
     (b"SADD", 3, ANY_ARGS, true),
     (b"SREM", 3, ANY_ARGS, true),
-    (b"SPOP", 2, 3, true),
-    (b"SRANDMEMBER", 2, 3, false),
-    (b"HRANDFIELD", 2, 4, false),
+    (b"SPOP", 2, ANY_ARGS, true),
+    (b"SRANDMEMBER", 2, ANY_ARGS, false),
+    (b"HRANDFIELD", 2, ANY_ARGS, false),
     (b"SMEMBERS", 2, 2, false),
     (b"SISMEMBER", 3, 3, false),
     (b"SCARD", 2, 2, false),
-    (b"SDIFF", 3, ANY_ARGS, false),
-    (b"SINTER", 3, ANY_ARGS, false),
-    (b"SUNION", 3, ANY_ARGS, false),
+    (b"SDIFF", 2, ANY_ARGS, false),
+    (b"SINTER", 2, ANY_ARGS, false),
+    (b"SUNION", 2, ANY_ARGS, false),
     (b"SINTERSTORE", 3, ANY_ARGS, true),
     (b"SUNIONSTORE", 3, ANY_ARGS, true),
     (b"SDIFFSTORE", 3, ANY_ARGS, true),
@@ -203,9 +203,9 @@ const COMMANDS: &[(&[u8], usize, usize, bool)] = &[
     (b"ZRANGEBYSCORE", 4, ANY_ARGS, false),
     (b"ZREVRANGEBYSCORE", 4, ANY_ARGS, false),
     (b"ZCOUNT", 4, 4, false),
-    (b"ZPOPMIN", 2, 3, true),
-    (b"ZPOPMAX", 2, 3, true),
-    (b"ZREVRANGE", 4, 5, false),
+    (b"ZPOPMIN", 2, ANY_ARGS, true),
+    (b"ZPOPMAX", 2, ANY_ARGS, true),
+    (b"ZREVRANGE", 4, ANY_ARGS, false),
     (b"ZRANK", 3, 3, false),
     (b"ZREVRANK", 3, 3, false),
     (b"TYPE", 2, 2, false),
@@ -4629,7 +4629,9 @@ impl StateMachine {
     fn execute_mset(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
         expect_min_arity("MSET", &arguments, 3)?;
         if !(arguments.len() - 1).is_multiple_of(2) {
-            return Err(Error::protocol("MSET requires key/value pairs"));
+            return Err(Error::protocol(
+                "wrong number of arguments for 'mset' command",
+            ));
         }
         let mut pairs = Vec::with_capacity((arguments.len() - 1) / 2);
         for pair in arguments[1..].chunks_exact(2) {
@@ -5150,7 +5152,9 @@ impl StateMachine {
         }
         let rest = &arguments[index..];
         if rest.len() < 3 || rest.len() % 2 == 0 {
-            return Err(Error::protocol("ERR wrong number of arguments for XADD"));
+            return Err(Error::protocol(
+                "ERR wrong number of arguments for 'xadd' command",
+            ));
         }
         if limit.is_some() && !approximate {
             return Err(Error::protocol(
@@ -5872,11 +5876,11 @@ impl StateMachine {
         arguments: Vec<Bytes>,
         return_simple: bool,
     ) -> Result<(Option<Operation>, Frame)> {
-        let command = if return_simple { "HMSET" } else { "HSET" };
+        let command = if return_simple { "hmset" } else { "hset" };
         expect_min_arity(command, &arguments, 4)?;
         if !(arguments.len() - 2).is_multiple_of(2) {
             return Err(Error::protocol(format!(
-                "{command} requires field/value pairs"
+                "wrong number of arguments for '{command}' command"
             )));
         }
         let key = arguments[1].clone();
@@ -6392,10 +6396,8 @@ impl StateMachine {
     }
 
     fn execute_set_pop(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
-        if arguments.len() < 2 || arguments.len() > 3 {
-            return Err(Error::protocol(
-                "wrong number of arguments for 'SPOP'".to_string(),
-            ));
+        if arguments.len() > 3 {
+            return Err(syntax_error());
         }
         let key = arguments[1].clone();
         let count = match arguments.get(2) {
@@ -6434,10 +6436,8 @@ impl StateMachine {
         &self,
         arguments: Vec<Bytes>,
     ) -> Result<(Option<Operation>, Frame)> {
-        if arguments.len() < 2 || arguments.len() > 3 {
-            return Err(Error::protocol(
-                "wrong number of arguments for 'SRANDMEMBER'".to_string(),
-            ));
+        if arguments.len() > 3 {
+            return Err(syntax_error());
         }
         let key = &arguments[1];
         let set = self.set_for_key(key)?;
@@ -6488,28 +6488,15 @@ impl StateMachine {
         &self,
         arguments: Vec<Bytes>,
     ) -> Result<(Option<Operation>, Frame)> {
-        if arguments.len() < 2 || arguments.len() > 4 {
-            return Err(Error::protocol(
-                "wrong number of arguments for 'HRANDFIELD'".to_string(),
-            ));
+        if arguments.len() > 4 {
+            return Err(syntax_error());
         }
         let key = &arguments[1];
         let with_values = match arguments.get(3) {
             None => false,
-            Some(flag) => {
-                if !flag.eq_ignore_ascii_case(b"WITHVALUES") {
-                    return Err(Error::protocol(
-                        "ERR syntax error, WITHVALUES is the only HRANDFIELD option".to_string(),
-                    ));
-                }
-                true
-            }
+            Some(flag) if flag.eq_ignore_ascii_case(b"WITHVALUES") => true,
+            Some(_) => return Err(syntax_error()),
         };
-        if with_values && arguments.len() < 3 {
-            return Err(Error::protocol(
-                "ERR WITHVALUES requires a count argument".to_string(),
-            ));
-        }
         let hash = self.hash_for_key(key)?;
         let Some(count_bytes) = arguments.get(2) else {
             return Ok((
@@ -6909,6 +6896,9 @@ impl StateMachine {
         arguments: Vec<Bytes>,
     ) -> Result<(Option<Operation>, Frame)> {
         expect_min_arity("ZREVRANGE", &arguments, 4)?;
+        if arguments.len() > 5 {
+            return Err(syntax_error());
+        }
         let with_scores = match arguments.get(4) {
             None => false,
             Some(option) if option.eq_ignore_ascii_case(b"WITHSCORES") => true,
@@ -6936,13 +6926,6 @@ impl StateMachine {
             &arguments,
             4,
         )?;
-        let first = parse_score_bound(&arguments[2])?;
-        let second = parse_score_bound(&arguments[3])?;
-        let (min, max) = if reverse {
-            (second, first)
-        } else {
-            (first, second)
-        };
         let mut with_scores = false;
         let mut limit = None;
         let mut index = 4;
@@ -6965,6 +6948,13 @@ impl StateMachine {
                 return Err(syntax_error());
             }
         }
+        let first = parse_score_bound(&arguments[2])?;
+        let second = parse_score_bound(&arguments[3])?;
+        let (min, max) = if reverse {
+            (second, first)
+        } else {
+            (first, second)
+        };
         let mut members = self.sorted_set_score_window(&arguments[1], min, max, reverse)?;
         apply_limit(&mut members, limit);
         Ok((None, score_range_reply(members, with_scores)))
@@ -6990,6 +6980,9 @@ impl StateMachine {
         arguments: Vec<Bytes>,
         greatest: bool,
     ) -> Result<(Option<Operation>, Frame)> {
+        if arguments.len() > 3 {
+            return Err(syntax_error());
+        }
         let count = match arguments.get(2) {
             None => None,
             Some(value) => Some(
@@ -7953,7 +7946,7 @@ fn unique_keys(keys: &[Bytes]) -> Vec<Bytes> {
 fn expect_arity(command: &str, arguments: &[Bytes], expected: usize) -> Result<()> {
     if arguments.len() != expected {
         return Err(Error::protocol(format!(
-            "wrong number of arguments for '{command}'"
+            "wrong number of arguments for '{command}' command"
         )));
     }
     Ok(())
@@ -7962,7 +7955,7 @@ fn expect_arity(command: &str, arguments: &[Bytes], expected: usize) -> Result<(
 fn expect_min_arity(command: &str, arguments: &[Bytes], minimum: usize) -> Result<()> {
     if arguments.len() < minimum {
         return Err(Error::protocol(format!(
-            "wrong number of arguments for '{command}'"
+            "wrong number of arguments for '{command}' command"
         )));
     }
     Ok(())
@@ -10101,7 +10094,7 @@ mod tests {
         // Rejections, each with the text Redis answers with.
         let limit_without_tilde =
             "ERR syntax error, LIMIT cannot be used without the special ~ option";
-        let wrong_number = "ERR wrong number of arguments for XADD";
+        let wrong_number = "ERR wrong number of arguments for 'xadd' command";
         let cases: &[(&[&[u8]], &str)] = &[
             (
                 &[
@@ -12424,6 +12417,129 @@ mod tests {
         assert_eq!(
             replica.apply(operation.expect("SDIFFSTORE replicates")),
             ApplyResult::Response(reply)
+        );
+    }
+
+    #[test]
+    fn too_much_is_a_syntax_error_and_one_key_is_a_set_operation() {
+        let mut state = StateMachine::default();
+        // A dangling half pair is an arity error, whatever came before it.
+        let dangling: &[&[&[u8]]] = &[
+            &[b"MSET", b"k"],
+            &[b"MSET", b"k", b"v", b"k2"],
+            &[b"HSET", b"h", b"f"],
+            &[b"HSET", b"h", b"f", b"v", b"g"],
+            &[b"HMSET", b"h", b"f"],
+        ];
+        for parts in dangling {
+            let error = committed_error(&mut state, parts);
+            assert!(
+                error.starts_with("ERR wrong number of arguments for '")
+                    && error.ends_with("' command"),
+                "{parts:?}: {error}"
+            );
+        }
+        assert_eq!(state.memory_usage(), 0);
+
+        // What Redis lists as variadic turns anything past what it takes
+        // into a syntax error.
+        committed(&mut state, &[b"SADD", b"s", b"a"]);
+        committed(&mut state, &[b"ZADD", b"z", b"1", b"a"]);
+        committed(&mut state, &[b"HSET", b"h", b"f", b"v"]);
+        let too_much: &[&[&[u8]]] = &[
+            &[b"SPOP", b"s", b"1", b"2"],
+            &[b"SRANDMEMBER", b"s", b"1", b"2"],
+            &[b"HRANDFIELD", b"h", b"1", b"WITHVALUES", b"x"],
+            &[b"HRANDFIELD", b"h", b"1", b"x"],
+            &[b"ZPOPMIN", b"z", b"1", b"2"],
+            &[b"ZPOPMIN", b"z", b"COUNT", b"1"],
+            &[b"ZPOPMAX", b"z", b"1", b"x"],
+            &[b"ZREVRANGE", b"z", b"0", b"-1", b"WITHSCORES", b"x"],
+            &[b"ZREVRANGE", b"z", b"0", b"-1", b"x"],
+        ];
+        for parts in too_much {
+            assert_eq!(
+                committed_error(&mut state, parts),
+                "ERR syntax error",
+                "{parts:?}"
+            );
+        }
+        // None of that moved anything.
+        assert_eq!(committed(&mut state, &[b"SCARD", b"s"]), Frame::Integer(1));
+        assert_eq!(committed(&mut state, &[b"ZCARD", b"z"]), Frame::Integer(1));
+        assert_eq!(committed(&mut state, &[b"HLEN", b"h"]), Frame::Integer(1));
+
+        // The range commands read their options before their bounds, so an
+        // unknown one is a syntax error even over bad bounds, and a good one
+        // leaves the bound error to show.
+        let option_first: &[&[&[u8]]] = &[
+            &[b"ZRANGEBYSCORE", b"z", b"x", b"2", b"FOO"],
+            &[b"ZRANGEBYSCORE", b"z", b"x", b"2", b"REV"],
+            &[b"ZREVRANGEBYSCORE", b"z", b"x", b"2", b"REV"],
+        ];
+        for parts in option_first {
+            assert_eq!(
+                committed_error(&mut state, parts),
+                "ERR syntax error",
+                "{parts:?}"
+            );
+        }
+        assert_eq!(
+            committed_error(
+                &mut state,
+                &[b"ZRANGEBYSCORE", b"z", b"x", b"2", b"WITHSCORES"]
+            ),
+            "ERR min or max is not a float"
+        );
+
+        // One key is a whole set operation: the set itself, or nothing.
+        committed(&mut state, &[b"SADD", b"s", b"b", b"c"]);
+        let names = |frame: &Frame| {
+            let (Frame::Set(items) | Frame::Array(items)) = frame else {
+                panic!("{frame:?}")
+            };
+            let mut names = items
+                .iter()
+                .map(|item| match item {
+                    Frame::BulkString(value) => String::from_utf8_lossy(value).into_owned(),
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let alone: &[&[&[u8]]] = &[&[b"SDIFF", b"s"], &[b"SINTER", b"s"], &[b"SUNION", b"s"]];
+        for parts in alone {
+            assert_eq!(
+                names(&committed(&mut state, parts)),
+                ["a", "b", "c"],
+                "{parts:?}"
+            );
+        }
+        let missing: &[&[&[u8]]] = &[
+            &[b"SDIFF", b"missing"],
+            &[b"SINTER", b"missing"],
+            &[b"SUNION", b"missing"],
+        ];
+        for parts in missing {
+            assert_eq!(
+                committed(&mut state, parts),
+                Frame::Set(Vec::new()),
+                "{parts:?}"
+            );
+        }
+        assert_eq!(committed_error(&mut state, &[b"SUNION", b"h"]), WRONG_TYPE);
+        assert_eq!(
+            committed_error(&mut state, &[b"SINTER", b"s", b"h"]),
+            WRONG_TYPE
+        );
+        assert_eq!(
+            committed_error(&mut state, &[b"SINTER"]),
+            "ERR wrong number of arguments for 'sinter' command"
+        );
+        assert_eq!(
+            committed_error(&mut state, &[b"SUNIONSTORE", b"dest"]),
+            "ERR wrong number of arguments for 'sunionstore' command"
         );
     }
 
