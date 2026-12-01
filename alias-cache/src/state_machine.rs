@@ -10,7 +10,7 @@ use crate::collections::{
     SortedSet, SortedSetMode,
 };
 use crate::error::{Error, Result};
-use crate::protocol::{Frame, Request, format_double};
+use crate::protocol::{Frame, Request, Resp2MapEncoding, format_double};
 
 pub type ClientRequestId = u128;
 
@@ -136,6 +136,8 @@ const COMMANDS: &[(&[u8], usize, usize, bool)] = &[
     (b"GETSET", 3, 3, true),
     (b"PSETEX", 4, 4, true),
     (b"STRLEN", 2, 2, false),
+    (b"GETRANGE", 4, 4, false),
+    (b"SUBSTR", 4, 4, false),
     (b"SETBIT", 4, 4, true),
     (b"GETBIT", 3, 3, false),
     (b"BITCOUNT", 2, 5, false),
@@ -175,6 +177,7 @@ const COMMANDS: &[(&[u8], usize, usize, bool)] = &[
     (b"LPOP", 2, 3, true),
     (b"RPOP", 2, 3, true),
     (b"LINDEX", 3, 3, false),
+    (b"LPOS", 3, 9, false),
     (b"LRANGE", 4, 4, false),
     (b"LLEN", 2, 2, false),
     (b"LREM", 4, 4, true),
@@ -3752,6 +3755,9 @@ impl StateMachine {
         if command.eq_ignore_ascii_case(b"STRLEN") {
             return self.execute_strlen(&arguments);
         }
+        if command.eq_ignore_ascii_case(b"GETRANGE") || command.eq_ignore_ascii_case(b"SUBSTR") {
+            return self.execute_string_range(arguments);
+        }
         if command.eq_ignore_ascii_case(b"SETBIT") {
             return self.execute_set_bit(arguments);
         }
@@ -3868,6 +3874,9 @@ impl StateMachine {
         }
         if command.eq_ignore_ascii_case(b"LINDEX") {
             return self.execute_list_index(arguments);
+        }
+        if command.eq_ignore_ascii_case(b"LPOS") {
+            return self.execute_list_position(arguments);
         }
         if command.eq_ignore_ascii_case(b"LRANGE") {
             return self.execute_list_range(arguments);
@@ -4960,10 +4969,18 @@ impl StateMachine {
                 },
             ),
         ];
-        if let Some(wanted) = wanted {
-            fields = vec![fields.swap_remove(wanted)];
-        }
-        Ok((None, Frame::Map(fields)))
+        Ok((
+            None,
+            match wanted {
+                None => Frame::Map(fields),
+                // Asked for one field, a RESP2 client gets the value alone
+                // and a RESP3 one a map with the one entry.
+                Some(wanted) => Frame::MapWithResp2 {
+                    pairs: vec![fields.swap_remove(wanted)],
+                    resp2: Resp2MapEncoding::Values,
+                },
+            },
+        ))
     }
 
     /// BF.CARD key
@@ -5409,7 +5426,12 @@ impl StateMachine {
         let response = if pairs.is_empty() {
             Frame::NullArray
         } else {
-            Frame::Map(pairs)
+            // One `[name, entries]` pair per stream for a RESP2 client, a
+            // map from name to entries for a RESP3 one.
+            Frame::MapWithResp2 {
+                pairs,
+                resp2: Resp2MapEncoding::Pairs,
+            }
         };
         Ok((None, response))
     }
@@ -6191,6 +6213,121 @@ impl StateMachine {
             .cloned()
             .map_or(Frame::Null, Frame::BulkString);
         Ok((None, value))
+    }
+
+    /// GETRANGE key start end, by byte: a negative end counts from the
+    /// back, both ends stop at the string, and an empty stretch is empty.
+    fn execute_string_range(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
+        let name = String::from_utf8_lossy(&arguments[0]).to_ascii_lowercase();
+        expect_arity(&name, &arguments, 4)?;
+        let start = parse_signed_i64(&arguments[2], &name)?;
+        let end = parse_signed_i64(&arguments[3], &name)?;
+        let text = self.string_bytes(&arguments[1])?.unwrap_or_default();
+        let length = text.len() as i64;
+        let empty = Frame::BulkString(Bytes::new());
+        if start < 0 && end < 0 && start > end {
+            return Ok((None, empty));
+        }
+        // A negative end counts from the back, and nothing reaches past
+        // the string: `end` names a byte, so it stops one short of it.
+        let from_the_back = |index: i64| {
+            if index < 0 {
+                length.saturating_add(index)
+            } else {
+                index
+            }
+        };
+        let (start, end) = (from_the_back(start).max(0), from_the_back(end).max(0));
+        let end = if end as u64 >= text.len() as u64 {
+            length - 1
+        } else {
+            end
+        };
+        if start > end || text.is_empty() {
+            return Ok((None, empty));
+        }
+        Ok((
+            None,
+            Frame::BulkString(Bytes::copy_from_slice(&text[start as usize..=end as usize])),
+        ))
+    }
+
+    /// LPOS key element [RANK rank] [COUNT num-matches] [MAXLEN len].
+    /// The rank-th match from the head, or from the tail for a negative
+    /// rank; with COUNT, that many from the rank-th match on.
+    fn execute_list_position(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
+        if !(3..=9).contains(&arguments.len()) {
+            return Err(Error::protocol(
+                "wrong number of arguments for 'lpos' command",
+            ));
+        }
+        let (mut rank, mut count, mut max_length) = (1_i64, -1_i64, 0_i64);
+        let mut index = 3;
+        while index < arguments.len() {
+            let option = &arguments[index];
+            let value = arguments.get(index + 1).ok_or_else(syntax_error)?;
+            if option.eq_ignore_ascii_case(b"RANK") {
+                rank = parse_signed_i64(value, "LPOS")?;
+                if rank == 0 {
+                    return Err(Error::protocol(
+                        "ERR RANK can't be zero: use 1 to start from the first match, 2 from the second, ...",
+                    ));
+                }
+            } else if option.eq_ignore_ascii_case(b"COUNT") {
+                count = parse_signed_i64(value, "LPOS")
+                    .ok()
+                    .filter(|count| *count >= 0)
+                    .ok_or_else(|| Error::protocol("ERR COUNT can't be negative"))?;
+            } else if option.eq_ignore_ascii_case(b"MAXLEN") {
+                max_length = parse_signed_i64(value, "LPOS")
+                    .ok()
+                    .filter(|max_length| *max_length >= 0)
+                    .ok_or_else(|| Error::protocol("ERR MAXLEN can't be negative"))?;
+            } else {
+                return Err(syntax_error());
+            }
+            index += 2;
+        }
+        let Some(list) = self.list_for_key(&arguments[1])? else {
+            return Ok((None, Frame::Null));
+        };
+        let from_the_head = rank > 0;
+        let rank = rank.unsigned_abs();
+        let scanned = usize::try_from(max_length)
+            .ok()
+            .filter(|max_length| *max_length > 0)
+            .unwrap_or(list.len())
+            .min(list.len());
+        let (mut matches, mut found) = (0_u64, Vec::new());
+        for step in 0..scanned {
+            let at = if from_the_head {
+                step
+            } else {
+                list.len() - 1 - step
+            };
+            if !list[at].eq(&arguments[2]) {
+                continue;
+            }
+            matches += 1;
+            if matches < rank {
+                continue;
+            }
+            if count < 0 {
+                return Ok((None, Frame::Integer(at as i64)));
+            }
+            found.push(Frame::Integer(at as i64));
+            if count > 0 && found.len() as i64 >= count {
+                break;
+            }
+        }
+        Ok((
+            None,
+            if count < 0 {
+                Frame::Null
+            } else {
+                Frame::Array(found)
+            },
+        ))
     }
 
     fn execute_list_range(&self, arguments: Vec<Bytes>) -> Result<(Option<Operation>, Frame)> {
@@ -9258,6 +9395,15 @@ mod tests {
         }
     }
 
+    /// `BF.INFO key FIELD`: the value alone for a RESP2 client, a map with
+    /// the one entry for a RESP3 one.
+    fn one(field: Frame, value: Frame) -> Frame {
+        Frame::MapWithResp2 {
+            pairs: vec![(field, value)],
+            resp2: Resp2MapEncoding::Values,
+        }
+    }
+
     #[test]
     fn bloom_filters_scale_and_answer_like_redisbloom() {
         let mut state = StateMachine::default();
@@ -9290,7 +9436,7 @@ mod tests {
         );
         assert_eq!(
             committed(&mut state, &[b"BF.INFO", b"bf", b"CAPACITY"]),
-            Frame::Map(vec![(text("Capacity"), int(100))])
+            one(text("Capacity"), int(100))
         );
         assert_eq!(committed(&mut state, &[b"BF.CARD", b"bf"]), int(1));
 
@@ -9308,15 +9454,12 @@ mod tests {
             }
             assert_eq!(
                 committed(&mut state, &[b"BF.INFO", b"bf", b"ITEMS"]),
-                Frame::Map(vec![(text("Number of items inserted"), int(items as i64))]),
+                one(text("Number of items inserted"), int(items as i64)),
                 "item {index}"
             );
             assert_eq!(
                 committed(&mut state, &[b"BF.INFO", b"bf", b"FILTERS"]),
-                Frame::Map(vec![(
-                    text("Number of filters"),
-                    int(layers_at(items) as i64)
-                )]),
+                one(text("Number of filters"), int(layers_at(items) as i64)),
                 "item {index}"
             );
         }
@@ -9327,10 +9470,10 @@ mod tests {
         }
         assert_eq!(
             committed(&mut state, &[b"BF.INFO", b"bf", b"CAPACITY"]),
-            Frame::Map(vec![(
+            one(
                 text("Capacity"),
                 int([100, 300, 700][(layers_at(items) - 1) as usize])
-            )])
+            )
         );
         assert_eq!(
             committed(&mut state, &[b"BF.CARD", b"bf"]),
@@ -9338,7 +9481,7 @@ mod tests {
         );
         // Past 300 items the third layer opens, wide enough for all three.
         for index in 0.. {
-            let filters = Frame::Map(vec![(text("Number of filters"), int(3))]);
+            let filters = one(text("Number of filters"), int(3));
             if committed(&mut state, &[b"BF.INFO", b"bf", b"FILTERS"]) == filters {
                 break;
             }
@@ -9348,7 +9491,7 @@ mod tests {
         }
         assert_eq!(
             committed(&mut state, &[b"BF.INFO", b"bf", b"CAPACITY"]),
-            Frame::Map(vec![(text("Capacity"), int(700))])
+            one(text("Capacity"), int(700))
         );
         // The counter followed every layer.
         let mut recount = state.clone();
@@ -9416,11 +9559,11 @@ mod tests {
         );
         assert_eq!(
             committed(&mut state, &[b"BF.INFO", b"ins", b"CAPACITY"]),
-            Frame::Map(vec![(text("Capacity"), int(1000))])
+            one(text("Capacity"), int(1000))
         );
         assert_eq!(
             committed(&mut state, &[b"BF.INFO", b"ins", b"EXPANSION"]),
-            Frame::Map(vec![(text("Expansion rate"), int(2))])
+            one(text("Expansion rate"), int(2))
         );
         assert_eq!(
             committed_error(
@@ -9450,11 +9593,11 @@ mod tests {
         );
         assert_eq!(
             committed(&mut state, &[b"BF.INFO", b"ns", b"EXPANSION"]),
-            Frame::Map(vec![(text("Expansion rate"), Frame::Null)])
+            one(text("Expansion rate"), Frame::Null)
         );
         assert_eq!(
             committed(&mut state, &[b"BF.INFO", b"ns", b"SIZE"]),
-            Frame::Map(vec![(text("Size"), int(own_bytes + 16))])
+            one(text("Size"), int(own_bytes + 16))
         );
         // EXPANSION 0 says the same thing.
         assert_eq!(
@@ -9466,7 +9609,7 @@ mod tests {
         );
         assert_eq!(
             committed(&mut state, &[b"BF.INFO", b"zero", b"EXPANSION"]),
-            Frame::Map(vec![(text("Expansion rate"), Frame::Null)])
+            one(text("Expansion rate"), Frame::Null)
         );
         // A rate above the ceiling is sized as the ceiling.
         for (key, rate) in [(b"capped".as_slice(), "0.9"), (b"ceiling", "0.25")] {
@@ -9815,11 +9958,11 @@ mod tests {
         );
         assert_eq!(
             committed(&mut old, &[b"BF.INFO", b"old", b"FILTERS"]),
-            Frame::Map(vec![(text("Number of filters"), int(2))])
+            one(text("Number of filters"), int(2))
         );
         assert_eq!(
             committed(&mut old, &[b"BF.INFO", b"old", b"CAPACITY"]),
-            Frame::Map(vec![(text("Capacity"), int(100))])
+            one(text("Capacity"), int(100))
         );
         assert_eq!(committed(&mut old, &[b"BF.CARD", b"old"]), int(2));
         let mut recount = old.clone();
@@ -10471,12 +10614,13 @@ mod tests {
             ])
         }
         fn streams(streams: Vec<(&'static str, Vec<Frame>)>) -> Frame {
-            Frame::Map(
-                streams
+            Frame::MapWithResp2 {
+                pairs: streams
                     .into_iter()
                     .map(|(key, entries)| (Frame::bulk_string(key), Frame::Array(entries)))
                     .collect(),
-            )
+                resp2: Resp2MapEncoding::Pairs,
+            }
         }
         fn both(streams_in_r: Vec<Frame>, streams_in_s: Vec<Frame>) -> Frame {
             streams(vec![("r", streams_in_r), ("s", streams_in_s)])
@@ -10611,13 +10755,16 @@ mod tests {
             ApplyResult::Response(Frame::Array(vec![
                 Frame::bulk_string("1-0"),
                 Frame::Integer(1),
-                Frame::Map(vec![(
-                    Frame::bulk_string("t"),
-                    Frame::Array(vec![Frame::Array(vec![
-                        Frame::bulk_string("1-0"),
-                        Frame::Array(vec![Frame::bulk_string("a"), Frame::bulk_string("1"),]),
-                    ])]),
-                )]),
+                Frame::MapWithResp2 {
+                    pairs: vec![(
+                        Frame::bulk_string("t"),
+                        Frame::Array(vec![Frame::Array(vec![
+                            Frame::bulk_string("1-0"),
+                            Frame::Array(vec![Frame::bulk_string("a"), Frame::bulk_string("1"),]),
+                        ])]),
+                    )],
+                    resp2: Resp2MapEncoding::Pairs,
+                },
                 Frame::Integer(1),
                 Frame::Integer(0),
                 Frame::Integer(0),
@@ -10627,6 +10774,214 @@ mod tests {
             ]))
         );
         assert_eq!(reply(&mut state, &[b"EXISTS", b"t"]), Frame::Integer(1));
+    }
+
+    #[test]
+    fn getrange_and_lpos_answer_like_redis() {
+        let mut state = StateMachine::default();
+        let bulk = |text: &'static str| Frame::bulk_string(text);
+        let seeds: &[&[&[u8]]] = &[
+            &[b"SET", b"s", b"Hello, World!"],
+            &[b"RPUSH", b"l", b"a", b"b", b"c", b"a", b"d", b"a"],
+            &[b"INCR", b"n"],
+        ];
+        for request in seeds {
+            reply(&mut state, request);
+        }
+        reply(&mut state, &[b"SET", b"empty", b""]);
+        let cases: &[(&[&[u8]], Frame)] = &[
+            (&[b"GETRANGE", b"s", b"0", b"4"], bulk("Hello")),
+            (&[b"GETRANGE", b"s", b"-6", b"-1"], bulk("World!")),
+            (&[b"GETRANGE", b"s", b"7", b"100"], bulk("World!")),
+            (&[b"GETRANGE", b"s", b"-100", b"-90"], bulk("H")),
+            (&[b"GETRANGE", b"s", b"5", b"2"], bulk("")),
+            (&[b"GETRANGE", b"nope", b"0", b"1"], bulk("")),
+            (&[b"getrange", b"s", b"-1", b"-1"], bulk("!")),
+            (&[b"SUBSTR", b"s", b"0", b"4"], bulk("Hello")),
+            (&[b"GETRANGE", b"n", b"0", b"0"], bulk("1")),
+            (&[b"LPOS", b"l", b"a"], Frame::Integer(0)),
+            (&[b"LPOS", b"l", b"x"], Frame::Null),
+            (&[b"LPOS", b"nope", b"a"], Frame::Null),
+            (&[b"LPOS", b"l", b"a", b"RANK", b"2"], Frame::Integer(3)),
+            (&[b"LPOS", b"l", b"a", b"RANK", b"-1"], Frame::Integer(5)),
+            (&[b"LPOS", b"l", b"a", b"RANK", b"-2"], Frame::Integer(3)),
+            (&[b"LPOS", b"l", b"z", b"RANK", b"-1"], Frame::Null),
+            (
+                &[b"LPOS", b"l", b"a", b"COUNT", b"2"],
+                Frame::Array(vec![Frame::Integer(0), Frame::Integer(3)]),
+            ),
+            (
+                &[b"LPOS", b"l", b"a", b"COUNT", b"0"],
+                Frame::Array(vec![
+                    Frame::Integer(0),
+                    Frame::Integer(3),
+                    Frame::Integer(5),
+                ]),
+            ),
+            (
+                &[b"LPOS", b"l", b"a", b"COUNT", b"10"],
+                Frame::Array(vec![
+                    Frame::Integer(0),
+                    Frame::Integer(3),
+                    Frame::Integer(5),
+                ]),
+            ),
+            (
+                &[b"LPOS", b"l", b"x", b"COUNT", b"2"],
+                Frame::Array(Vec::new()),
+            ),
+            (&[b"LPOS", b"l", b"a", b"MAXLEN", b"2"], Frame::Integer(0)),
+            (
+                &[b"LPOS", b"l", b"a", b"RANK", b"2", b"COUNT", b"2"],
+                Frame::Array(vec![Frame::Integer(3), Frame::Integer(5)]),
+            ),
+            (
+                &[b"LPOS", b"l", b"a", b"COUNT", b"2", b"RANK", b"2"],
+                Frame::Array(vec![Frame::Integer(3), Frame::Integer(5)]),
+            ),
+            (
+                &[b"LPOS", b"l", b"a", b"RANK", b"2", b"COUNT", b"0"],
+                Frame::Array(vec![Frame::Integer(3), Frame::Integer(5)]),
+            ),
+            (
+                &[b"LPOS", b"l", b"a", b"MAXLEN", b"1", b"COUNT", b"2"],
+                Frame::Array(vec![Frame::Integer(0)]),
+            ),
+            (
+                &[b"LPOS", b"l", b"a", b"RANK", b"-2", b"COUNT", b"2"],
+                Frame::Array(vec![Frame::Integer(3), Frame::Integer(0)]),
+            ),
+            (
+                &[b"LPOS", b"l", b"a", b"RANK", b"-1", b"COUNT", b"0"],
+                Frame::Array(vec![
+                    Frame::Integer(5),
+                    Frame::Integer(3),
+                    Frame::Integer(0),
+                ]),
+            ),
+            (
+                &[b"LPOS", b"l", b"a", b"MAXLEN", b"0", b"COUNT", b"2"],
+                Frame::Array(vec![Frame::Integer(0), Frame::Integer(3)]),
+            ),
+            (
+                &[
+                    b"LPOS", b"l", b"a", b"RANK", b"2", b"COUNT", b"2", b"MAXLEN", b"4",
+                ],
+                Frame::Array(vec![Frame::Integer(3)]),
+            ),
+            (
+                &[b"LPOS", b"l", b"a", b"MAXLEN", b"2", b"RANK", b"2"],
+                Frame::Null,
+            ),
+            (&[b"GETRANGE", b"s", b"-5", b"-2"], bulk("orld")),
+            (&[b"GETRANGE", b"s", b"-2", b"-5"], bulk("")),
+            (
+                &[b"GETRANGE", b"s", b"0", b"9223372036854775807"],
+                bulk("Hello, World!"),
+            ),
+            (
+                &[
+                    b"GETRANGE",
+                    b"s",
+                    b"-9223372036854775808",
+                    b"-9223372036854775808",
+                ],
+                bulk("H"),
+            ),
+            (&[b"GETRANGE", b"empty", b"-1", b"-1"], bulk("")),
+            (
+                &[
+                    b"GETRANGE",
+                    b"s",
+                    b"9223372036854775807",
+                    b"9223372036854775807",
+                ],
+                bulk(""),
+            ),
+            (&[b"GETRANGE", b"empty", b"0", b"3"], bulk("")),
+            (
+                &[b"LPOS", b"l", b"a", b"RANK", b"2", b"RANK", b"3"],
+                Frame::Integer(5),
+            ),
+        ];
+        for (request, expected) in cases {
+            assert_eq!(reply(&mut state, request), *expected, "{request:?}");
+        }
+        let errors: &[(&[&[u8]], &str)] = &[
+            (
+                &[b"GETRANGE", b"s", b"x", b"2"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[b"GETRANGE", b"s", b"0"],
+                "ERR wrong number of arguments for 'getrange' command",
+            ),
+            (
+                &[b"GETRANGE", b"s", b"0", b"1", b"2"],
+                "ERR wrong number of arguments for 'getrange' command",
+            ),
+            (
+                &[b"SUBSTR", b"s"],
+                "ERR wrong number of arguments for 'substr' command",
+            ),
+            (
+                &[b"GETRANGE", b"s", b"9223372036854775808", b"2"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[b"GETRANGE", b"s", b"-9223372036854775809", b"2"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[b"GETRANGE", b"s", b"1.5", b"2"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[b"GETRANGE", b"l", b"0", b"1"],
+                "WRONGTYPE Operation against a key holding the wrong kind of value",
+            ),
+            (
+                &[b"LPOS", b"l"],
+                "ERR wrong number of arguments for 'lpos' command",
+            ),
+            (&[b"LPOS", b"l", b"a", b"BOGUS", b"1"], "ERR syntax error"),
+            (&[b"LPOS", b"l", b"a", b"RANK"], "ERR syntax error"),
+            (&[b"LPOS", b"l", b"a", b"COUNT"], "ERR syntax error"),
+            (
+                &[b"LPOS", b"l", b"a", b"RANK", b"0"],
+                "ERR RANK can't be zero: use 1 to start from the first match, 2 from the second, ...",
+            ),
+            (
+                &[b"LPOS", b"l", b"a", b"RANK", b"x"],
+                "ERR value is not an integer or out of range",
+            ),
+            (
+                &[b"LPOS", b"l", b"a", b"COUNT", b"-1"],
+                "ERR COUNT can't be negative",
+            ),
+            (
+                &[b"LPOS", b"l", b"a", b"COUNT", b"x"],
+                "ERR COUNT can't be negative",
+            ),
+            (
+                &[b"LPOS", b"l", b"a", b"MAXLEN", b"-1"],
+                "ERR MAXLEN can't be negative",
+            ),
+            (
+                &[b"LPOS", b"s", b"a"],
+                "WRONGTYPE Operation against a key holding the wrong kind of value",
+            ),
+        ];
+        for (request, expected) in errors {
+            assert_eq!(
+                state
+                    .execute_request(command(request))
+                    .unwrap_err()
+                    .to_string(),
+                *expected,
+                "{request:?}"
+            );
+        }
     }
 
     #[test]

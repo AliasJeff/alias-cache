@@ -32,6 +32,23 @@ pub enum Frame {
     /// string would be the wrong type. Kept last: frames ride in raft
     /// replies and snapshots as bincode variant indices.
     NullArray,
+    /// A map for a RESP3 client that a RESP2 one reads another way: XREAD
+    /// answers an array of `[name, entries]` pairs, and `BF.INFO key FIELD`
+    /// the one value asked for. Last for the same reason as `NullArray`.
+    MapWithResp2 {
+        pairs: Vec<(Frame, Frame)>,
+        resp2: Resp2MapEncoding,
+    },
+}
+
+/// What a map with another RESP2 shape than the flat key-value list comes
+/// to on RESP2.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Resp2MapEncoding {
+    /// An array of `[key, value]` arrays.
+    Pairs,
+    /// An array of the values alone.
+    Values,
 }
 
 impl PartialEq for Frame {
@@ -50,6 +67,16 @@ impl PartialEq for Frame {
             | (Self::Set(left), Self::Set(right))
             | (Self::Push(left), Self::Push(right)) => left == right,
             (Self::Map(left), Self::Map(right)) => left == right,
+            (
+                Self::MapWithResp2 {
+                    pairs: left,
+                    resp2: left_as,
+                },
+                Self::MapWithResp2 {
+                    pairs: right,
+                    resp2: right_as,
+                },
+            ) => left == right && left_as == right_as,
             (
                 Self::VerbatimString {
                     format: left_format,
@@ -221,6 +248,32 @@ impl Frame {
                 output.extend_from_slice(values.len().to_string().as_bytes());
                 output.extend_from_slice(b"\r\n");
                 for value in values {
+                    value.encode_for(version, output)?;
+                }
+                Ok(())
+            }
+            Self::MapWithResp2 {
+                pairs,
+                resp2: read_as,
+            } => {
+                if version == RespVersion::Resp3 {
+                    output.extend_from_slice(b"%");
+                    output.extend_from_slice(pairs.len().to_string().as_bytes());
+                    output.extend_from_slice(b"\r\n");
+                    for (key, value) in pairs {
+                        key.encode_for(version, output)?;
+                        value.encode_for(version, output)?;
+                    }
+                    return Ok(());
+                }
+                output.extend_from_slice(b"*");
+                output.extend_from_slice(pairs.len().to_string().as_bytes());
+                output.extend_from_slice(b"\r\n");
+                for (key, value) in pairs {
+                    if *read_as == Resp2MapEncoding::Pairs {
+                        output.extend_from_slice(b"*2\r\n");
+                        key.encode_for(version, output)?;
+                    }
                     value.encode_for(version, output)?;
                 }
                 Ok(())
@@ -810,6 +863,7 @@ impl fmt::Display for Frame {
             Self::Boolean(value) => write!(formatter, "#{value}"),
             Self::Double(value) => write!(formatter, ",{value}"),
             Self::Map(values) => write!(formatter, "%{} pairs", values.len()),
+            Self::MapWithResp2 { pairs, .. } => write!(formatter, "%{} pairs", pairs.len()),
             Self::Set(values) => write!(formatter, "~{} elements", values.len()),
             Self::Push(values) => write!(formatter, ">{} elements", values.len()),
             Self::BigNumber(value) => write!(formatter, "({} bytes)", value.len()),
@@ -867,6 +921,24 @@ const ERROR_CODES: &[&str] = &[
     "INDEXOUTOFRANGE",
     "NOTBUSY",
 ];
+
+/// An integer the way Redis reads one: an optional minus, then digits, no
+/// leading zero and nothing else. `03` and `+3` are strings.
+pub fn integer(value: &[u8]) -> Option<i64> {
+    let digits = value.strip_prefix(b"-").unwrap_or(value);
+    if digits.is_empty()
+        || !digits.iter().all(u8::is_ascii_digit)
+        || (digits.len() > 1 && digits[0] == b'0')
+    {
+        return None;
+    }
+    let magnitude = std::str::from_utf8(digits).ok()?.parse::<u64>().ok()?;
+    if digits.len() < value.len() {
+        i64::try_from(-(magnitude as i128)).ok()
+    } else {
+        i64::try_from(magnitude).ok()
+    }
+}
 
 /// Build a client error reply from a message, adding `ERR` unless the
 /// message already carries an error code.

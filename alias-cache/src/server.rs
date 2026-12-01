@@ -1662,7 +1662,7 @@ async fn handle_transaction_command(
         };
         let mut expectations = std::mem::take(watched);
         if transaction.dirty {
-            return Frame::error("EXECABORT Transaction discarded because previous errors.");
+            return Frame::error("EXECABORT Transaction discarded because of previous errors.");
         }
         // UNWATCH queued inside MULTI drops every WATCH before the CAS
         // check, exactly as it does at top level, and answers nothing.
@@ -2669,7 +2669,7 @@ stand_in_client(),
         )
         .await;
         assert!(
-            reply.starts_with(b"*2\r\n$1\r\ns\r\n*1\r\n"),
+            reply.starts_with(b"*1\r\n*2\r\n$1\r\ns\r\n*1\r\n"),
             "reply is not one entry of stream s: {reply:?}"
         );
         assert!(
@@ -4420,7 +4420,7 @@ stand_in_client(),
         );
         assert_eq!(
             round(&mut client, &mut frames, &[b"EXEC"]).await,
-            Frame::error("EXECABORT Transaction discarded because previous errors.")
+            Frame::error("EXECABORT Transaction discarded because of previous errors.")
         );
         assert_eq!(
             round(&mut client, &mut frames, &[b"EXISTS", b"a", b"b"]).await,
@@ -4433,7 +4433,7 @@ stand_in_client(),
         );
         assert_eq!(
             round(&mut client, &mut frames, &[b"EXEC"]).await,
-            Frame::error("EXECABORT Transaction discarded because previous errors.")
+            Frame::error("EXECABORT Transaction discarded because of previous errors.")
         );
 
         // A runtime failure is one error element; the rest still commit.
@@ -4497,7 +4497,7 @@ stand_in_client(),
         );
         assert_eq!(
             round(&mut client, &mut frames, &[b"EXEC"]).await,
-            Frame::error("EXECABORT Transaction discarded because previous errors.")
+            Frame::error("EXECABORT Transaction discarded because of previous errors.")
         );
         assert_eq!(
             round(&mut client, &mut frames, &[b"MULTI", b"x"]).await,
@@ -5245,7 +5245,7 @@ stand_in_client(),
         );
 
         // The wrong shape is reported when queued and dooms the transaction.
-        let aborted = Frame::error("EXECABORT Transaction discarded because previous errors.");
+        let aborted = Frame::error("EXECABORT Transaction discarded because of previous errors.");
         let wrong_shape: &[(&[&[u8]], &str)] = &[
             (
                 &[b"CLIENT", b"ID", b"x"],
