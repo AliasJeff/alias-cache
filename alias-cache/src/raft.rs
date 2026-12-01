@@ -412,6 +412,19 @@ fn delta_file_path(snapshot_path: &Path) -> PathBuf {
     snapshot_path.with_extension("deltas")
 }
 
+/// When this node last wrote its snapshot, the base or a delta record, in
+/// Unix seconds; zero if it never has.
+pub fn last_snapshot_seconds(data_dir: &Path) -> i64 {
+    let base = data_dir.join("raft").join("snapshot");
+    [base.clone(), delta_file_path(&base)]
+        .into_iter()
+        .filter_map(|path| std::fs::metadata(path).ok())
+        .filter_map(|metadata| metadata.modified().ok())
+        .max()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |passed| passed.as_secs() as i64)
+}
+
 fn remove_delta_file(snapshot_path: &Path) {
     let path = delta_file_path(snapshot_path);
     let _ = fs::remove_file(path);
@@ -4012,6 +4025,35 @@ pub async fn trigger_raft_snapshot(raft: &RaftHandle) -> CacheResult<()> {
         .snapshot()
         .await
         .map_err(|error| Error::server(format!("trigger raft snapshot: {error}")))?;
+    Ok(())
+}
+
+/// How long SAVE waits for its snapshot: a full rebuild of a very large
+/// state is a clone and a serialize, and it is the client that asked.
+const SNAPSHOT_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// SAVE: build a snapshot holding everything applied so far, and return
+/// once it is there.
+pub async fn save_raft_snapshot(raft: &RaftHandle) -> CacheResult<()> {
+    use openraft::rt::WatchReceiver;
+    let applied = raft.metrics().borrow_watched().last_applied;
+    trigger_raft_snapshot(raft).await?;
+    // Nothing applied is nothing a snapshot has to cover.
+    let Some(applied) = applied else {
+        return Ok(());
+    };
+    // A snapshot already covering the log ends the wait at once.
+    raft.wait(Some(SNAPSHOT_WAIT_LIMIT))
+        .metrics(
+            |metrics| {
+                metrics
+                    .snapshot
+                    .is_some_and(|saved| saved.index >= applied.index)
+            },
+            format!("wait for the snapshot covering log {}", applied.index),
+        )
+        .await
+        .map_err(|error| Error::protocol(format!("ERR Error saving RDB: {error}")))?;
     Ok(())
 }
 

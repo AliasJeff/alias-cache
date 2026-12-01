@@ -7,7 +7,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use openraft::rt::WatchReceiver;
@@ -30,6 +30,9 @@ pub struct StatsContext {
     pub requests_served: Arc<AtomicU64>,
     /// Raft WAL append and fsync counters for this node.
     pub log_store_metrics: Arc<LogStoreMetrics>,
+    /// An on-demand snapshot (SAVE or BGSAVE) is being written, which is
+    /// what `Background save already in progress` is about.
+    pub saving: Arc<AtomicBool>,
 }
 
 impl StatsContext {
@@ -45,6 +48,7 @@ impl StatsContext {
             data_dir: data_dir.into(),
             requests_served: Arc::new(AtomicU64::new(0)),
             log_store_metrics: Arc::new(LogStoreMetrics::default()),
+            saving: Arc::new(AtomicBool::new(false)),
         }
     }
 

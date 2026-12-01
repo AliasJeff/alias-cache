@@ -18,9 +18,9 @@ use crate::raft::{
     current_time_millis, enable_raft_runtime, execute_client_request_with_id,
     execute_transaction_request_with_id, new_client_request_id,
     new_tcp_raft_for_server_with_metrics, open_single_node_with_metrics, run_clock_observer,
-    run_expiration_worker, send_client_batch_request_with_ids, send_client_request_with_id,
-    send_transaction_request_with_id, serve_raft_rpc_with_tls, split_client_batch_requests,
-    wait_for_any_leader, watch_key_versions,
+    run_expiration_worker, save_raft_snapshot, send_client_batch_request_with_ids,
+    send_client_request_with_id, send_transaction_request_with_id, serve_raft_rpc_with_tls,
+    split_client_batch_requests, wait_for_any_leader, watch_key_versions,
 };
 use crate::sentinel::{self, SentinelContext};
 use crate::state_machine::{
@@ -129,6 +129,8 @@ impl Server {
         );
         stats.log_store_metrics = log_store_metrics;
         let live_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // What SHUTDOWN raises: the listener stops and the node goes down.
+        let stop_server = Arc::new(tokio::sync::Notify::new());
         tokio::spawn(async move {
             run_expiration_worker(
                 expiration_worker_raft,
@@ -166,6 +168,12 @@ impl Server {
                     let connection_committer = batch_committer.clone();
                     let max_connections = self.config.max_connections as usize;
                     let live_connections = Arc::clone(&live_connections);
+                    let child_stop = Arc::clone(&stop_server);
+                    let endpoints = stream
+                        .peer_addr()
+                        .ok()
+                        .zip(stream.local_addr().ok())
+                        .map(|(peer, local)| (peer.to_string(), local.to_string()));
                     tokio::spawn(async move {
                         // Connection cap: a rejected peer gets the Redis
                         // error reply and an immediate close.
@@ -182,6 +190,7 @@ impl Server {
                             return;
                         }
                         live_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let client = ClientState::new(endpoints, child_stop);
                         let result = match tls_acceptor {
                             Some(acceptor) => match acceptor.accept(stream).await {
                                 Ok(stream) => {
@@ -195,6 +204,7 @@ impl Server {
                                         tls_connector.clone(),
                                         connection_stats.clone(),
                                         connection_committer.clone(),
+                                        client,
                                     )
                                     .await
                                 }
@@ -213,6 +223,7 @@ impl Server {
                                     tls_connector.clone(),
                                     connection_stats,
                                     connection_committer,
+                                    client,
                                 )
                                 .await
                             }
@@ -222,6 +233,13 @@ impl Server {
                         }
                         live_connections.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                     });
+                }
+                _ = stop_server.notified() => {
+                    info!("shutdown asked for by a client");
+                    raft.shutdown()
+                        .await
+                        .map_err(|error| Error::server(format!("shutdown raft node: {error}")))?;
+                    return Ok(());
                 }
                 result = wait_for_shutdown(shutdown.clone()) => {
                     result?;
@@ -256,6 +274,7 @@ async fn handle_connection(
     let mut decoder = Decoder::new(limits);
     let mut resp_version = RespVersion::Resp2;
     let mut authenticated = password.is_none();
+    let client = ClientState::new(None, Arc::new(tokio::sync::Notify::new()));
     let mut input = [0_u8; 8 * 1024];
     loop {
         tokio::select! {
@@ -279,8 +298,11 @@ async fn handle_connection(
                 for frame in frames {
                     let response = match command_from_frame(frame) {
                         Ok(request) => {
+                            let resp = if resp_version == RespVersion::Resp3 { 3 } else { 2 };
+                            client.note_command(&request, resp, false);
                             if let Some(response) = connection_command(
                                 &request,
+                                &client,
                                 &mut resp_version,
                                 &mut authenticated,
                                 password.as_deref(),
@@ -296,14 +318,15 @@ async fn handle_connection(
                         }
                         Err(error) => crate::protocol::error_frame(error),
                     };
+                    if client.closing.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        return close_connection(&mut stream).await;
+                    }
                     write_frame(&mut stream, response, resp_version).await?;
                 }
             }
             result = wait_for_shutdown(shutdown.clone()) => {
                 result?;
-                stream.shutdown().await
-                    .map_err(|source| Error::io("close client connection", source))?;
-                return Ok(());
+                return close_connection(&mut stream).await;
             }
         }
     }
@@ -320,6 +343,7 @@ async fn handle_raft_connection(
     tls_connector: Option<TlsConnector>,
     stats: crate::info::StatsContext,
     batch_committer: BatchCommitterHandle,
+    client: ClientState,
 ) -> Result<()> {
     let mut decoder = Decoder::new(limits);
     let mut input = [0_u8; 8 * 1024];
@@ -351,6 +375,10 @@ async fn handle_raft_connection(
                 // segment, then write replies back in request order. Segments
                 // with transaction or connection state stay strictly ordered.
                 let mut parsed: Vec<_> = frames.into_iter().map(command_from_frame).collect();
+                for request in parsed.iter().flatten() {
+                    let resp = if resp_version == RespVersion::Resp3 { 3 } else { 2 };
+                    client.note_command(request, resp, transaction.is_some());
+                }
                 // QUIT answers +OK and closes the connection; nothing
                 // queued behind it in the same segment runs.
                 let quit = parsed
@@ -372,7 +400,7 @@ async fn handle_raft_connection(
                     && (password.is_none() || authenticated)
                     && parsed.iter().all(|result| {
                         matches!(result, Ok(request) if is_pipeline_safe(request))
-                });
+                    });
                 // Replies encode into one per-segment buffer and flush with a
                 // single write; each frame encodes with the RESP version
                 // current at its production point.
@@ -471,6 +499,7 @@ async fn handle_raft_connection(
                                 &raft,
                                 &mut transaction,
                                 &mut watched,
+                                &client,
                                 request,
                                 &sentinel_context,
                                 &stats,
@@ -483,24 +512,32 @@ async fn handle_raft_connection(
                         }
                         Err(error) => crate::protocol::error_frame(error),
                     };
+                    // SHUTDOWN answers by closing.
+                    if client.closing.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        flush_buffered(&mut stream, &mut output).await?;
+                        return close_connection(&mut stream).await;
+                    }
                     buffer_response(&mut stream, &mut output, &response, resp_version).await?;
                 }
                 flush_buffered(&mut stream, &mut output).await?;
                 if quit {
-                    stream.shutdown().await.map_err(|source| {
-                        Error::io("close client connection", source)
-                    })?;
-                    return Ok(());
+                    return close_connection(&mut stream).await;
                 }
             }
             result = wait_for_shutdown(shutdown.clone()) => {
                 result?;
-                stream.shutdown().await
-                    .map_err(|source| Error::io("close client connection", source))?;
-                return Ok(());
+                return close_connection(&mut stream).await;
             }
+            _ = client.killed() => return close_connection(&mut stream).await,
         }
     }
+}
+
+async fn close_connection(stream: &mut (impl tokio::io::AsyncWrite + Unpin)) -> Result<()> {
+    stream
+        .shutdown()
+        .await
+        .map_err(|source| Error::io("close client connection", source))
 }
 
 /// Whether a request can be submitted without observing connection state.
@@ -532,6 +569,9 @@ const ORDERED_COMMAND_NAMES: &[&[u8]] = &[
     b"UNWATCH",
     b"SENTINEL",
     b"INFO",
+    b"SAVE",
+    b"BGSAVE",
+    b"LASTSAVE",
     // Lua executes on the leader through the ordered path's handler;
     // the parallel staging has no branch for it.
     b"EVAL",
@@ -540,18 +580,25 @@ const ORDERED_COMMAND_NAMES: &[&[u8]] = &[
 ];
 
 /// Connection-level command names that must stay on the ordered path.
-const fn connection_command_names() -> &'static [&'static [u8]; 7] {
+const fn connection_command_names() -> &'static [&'static [u8]; 11] {
     &[
-        b"HELLO", b"AUTH", b"QUIT", b"SELECT", b"PING", b"ECHO", b"CONFIG",
+        b"HELLO",
+        b"AUTH",
+        b"QUIT",
+        b"SELECT",
+        b"PING",
+        b"ECHO",
+        b"CONFIG",
+        b"CLIENT",
+        b"TIME",
+        b"SHUTDOWN",
+        b"RESET",
     ]
 }
 
-/// Connection-level commands that never touch the replicated state machine.
-///
-/// PING and ECHO observe no state, so any node answers them locally without
-/// leader redirection; a follower must stay usable as a liveness endpoint.
 fn connection_command(
     request: &crate::protocol::Request,
+    client: &ClientState,
     resp_version: &mut RespVersion,
     authenticated: &mut bool,
     configured_password: Option<&[u8]>,
@@ -561,6 +608,7 @@ fn connection_command(
     if command.eq_ignore_ascii_case(b"HELLO") {
         return Some(hello_command(
             arguments,
+            client,
             resp_version,
             authenticated,
             configured_password,
@@ -579,11 +627,7 @@ fn connection_command(
         return Some(Frame::error("NOAUTH Authentication required."));
     }
     if command.eq_ignore_ascii_case(b"SELECT") {
-        // The store is deliberately single-database; only index 0 exists.
-        return Some(match arguments.len() {
-            2 if arguments[1].as_ref() == b"0" => Frame::simple_string("OK"),
-            _ => Frame::error("ERR DB index is out of range"),
-        });
+        return Some(select_command(arguments));
     }
     if command.eq_ignore_ascii_case(b"PING") {
         return Some(match arguments.len() {
@@ -600,6 +644,18 @@ fn connection_command(
     }
     if command.eq_ignore_ascii_case(b"CONFIG") {
         return Some(config_command(arguments));
+    }
+    if command.eq_ignore_ascii_case(b"CLIENT") {
+        return Some(client_command(arguments, client));
+    }
+    if command.eq_ignore_ascii_case(b"TIME") {
+        return Some(match arguments.len() {
+            1 => time_command(),
+            _ => Frame::error("ERR wrong number of arguments for 'time' command"),
+        });
+    }
+    if command.eq_ignore_ascii_case(b"SHUTDOWN") {
+        return Some(shutdown_command(arguments, client));
     }
     None
 }
@@ -627,82 +683,749 @@ fn config_command(arguments: &[Bytes]) -> Frame {
     Frame::Array(response)
 }
 
+/// SELECT index: one database exists, so only 0 is taken. The index is
+/// read the way Redis reads it, as a C int.
+fn select_command(arguments: &[Bytes]) -> Frame {
+    let [_, index] = arguments else {
+        return Frame::error("ERR wrong number of arguments for 'select' command");
+    };
+    match integer(index).and_then(|index| i32::try_from(index).ok()) {
+        Some(0) => Frame::simple_string("OK"),
+        Some(_) => Frame::error("ERR DB index is out of range"),
+        None => Frame::error("ERR value is not an integer or out of range"),
+    }
+}
+
+/// TIME: seconds and microseconds past the epoch, as Redis prints them.
+fn time_command() -> Frame {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    Frame::Array(vec![
+        Frame::bulk_string(now.as_secs().to_string()),
+        Frame::bulk_string(now.subsec_micros().to_string()),
+    ])
+}
+
+/// SHUTDOWN [NOSAVE|SAVE|NOW|FORCE|ABORT]: there is no reply, the server
+/// stops. SAVE and NOSAVE name an RDB there is no equivalent of: the log
+/// is the durability, and stopping is what they both come to.
+fn shutdown_command(arguments: &[Bytes], client: &ClientState) -> Frame {
+    // What of SAVE and NOSAVE was asked for, and whether anything was.
+    let (mut saving, mut flags, mut abort) = (None, false, false);
+    for argument in &arguments[1..] {
+        if argument.eq_ignore_ascii_case(b"ABORT") {
+            abort = true;
+        } else if argument.eq_ignore_ascii_case(b"SAVE") || argument.eq_ignore_ascii_case(b"NOSAVE")
+        {
+            let save = argument.eq_ignore_ascii_case(b"SAVE");
+            if saving.is_some_and(|before| before != save) {
+                return Frame::error("ERR syntax error");
+            }
+            saving = Some(save);
+            flags = true;
+        } else if argument.eq_ignore_ascii_case(b"NOW") || argument.eq_ignore_ascii_case(b"FORCE") {
+            flags = true;
+        } else {
+            return Frame::error("ERR syntax error");
+        }
+    }
+    // A shutdown here is over before it could be aborted.
+    if abort {
+        return if flags {
+            Frame::error("ERR syntax error")
+        } else {
+            Frame::error("ERR No shutdown in progress.")
+        };
+    }
+    client.stop_server.notify_one();
+    client
+        .closing
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    Frame::Null
+}
+
+/// An integer the way Redis reads one: an optional minus, then digits, no
+/// leading zero and nothing else. `03` and `+3` are strings.
+fn integer(value: &[u8]) -> Option<i64> {
+    let digits = value.strip_prefix(b"-").unwrap_or(value);
+    if digits.is_empty()
+        || !digits.iter().all(u8::is_ascii_digit)
+        || (digits.len() > 1 && digits[0] == b'0')
+    {
+        return None;
+    }
+    let magnitude = std::str::from_utf8(digits).ok()?.parse::<u64>().ok()?;
+    if digits.len() < value.len() {
+        i64::try_from(-(magnitude as i128)).ok()
+    } else {
+        i64::try_from(magnitude).ok()
+    }
+}
+
+/// Text a client may put on its own line in CLIENT LIST: printable ASCII
+/// and no space, so the line still splits by fields.
+fn plain_client_text(value: &[u8]) -> bool {
+    value.iter().all(|byte| (b'!'..=b'~').contains(byte))
+}
+
+const BAD_CLIENT_TEXT: &str =
+    "ERR Client names cannot contain spaces, newlines or special characters.";
+
+fn text(value: &[u8]) -> String {
+    String::from_utf8_lossy(value).into_owned()
+}
+
+/// CLIENT subcommand [arguments...]: what the server knows about its own
+/// connections.
+fn client_command(arguments: &[Bytes], client: &ClientState) -> Frame {
+    let [_, name, rest @ ..] = arguments else {
+        return Frame::error("ERR wrong number of arguments for 'client' command");
+    };
+    let is = |subcommand: &[u8]| name.eq_ignore_ascii_case(subcommand);
+    // on|off, as CLIENT NO-EVICT and CLIENT NO-TOUCH read it.
+    let switch = |flag: &std::sync::atomic::AtomicBool| match rest {
+        [value] if value.eq_ignore_ascii_case(b"on") => {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            Frame::simple_string("OK")
+        }
+        [value] if value.eq_ignore_ascii_case(b"off") => {
+            flag.store(false, std::sync::atomic::Ordering::Relaxed);
+            Frame::simple_string("OK")
+        }
+        [_] => Frame::error("ERR syntax error"),
+        _ => client_arity_error(name),
+    };
+    if is(b"ID") {
+        return match rest {
+            [] => Frame::Integer(client.id() as i64),
+            _ => client_arity_error(name),
+        };
+    }
+    if is(b"GETNAME") {
+        return match rest {
+            // No name, or a name removed with an empty one, reads as nil.
+            [] => match client.name() {
+                name if name.is_empty() => Frame::Null,
+                name => Frame::BulkString(name),
+            },
+            _ => client_arity_error(name),
+        };
+    }
+    if is(b"SETNAME") {
+        return match rest {
+            [proposed] if !plain_client_text(proposed) => Frame::error(BAD_CLIENT_TEXT),
+            [proposed] => {
+                client.set_name(proposed.clone());
+                Frame::simple_string("OK")
+            }
+            _ => client_arity_error(name),
+        };
+    }
+    if is(b"SETINFO") {
+        let [option, value] = rest else {
+            return client_arity_error(name);
+        };
+        // An empty value clears the field.
+        let library = match option.to_ascii_lowercase().as_slice() {
+            b"lib-name" => (Some(value.clone()), None),
+            b"lib-ver" => (None, Some(value.clone())),
+            _ => return Frame::error(format!("ERR Unrecognized option '{}'", text(option))),
+        };
+        if !plain_client_text(value) {
+            return Frame::error(format!(
+                "ERR {} cannot contain spaces, newlines or special characters.",
+                text(option)
+            ));
+        }
+        client.set_library(library.0, library.1);
+        return Frame::simple_string("OK");
+    }
+    if is(b"INFO") {
+        return match rest {
+            [] => verbatim(client.line()),
+            _ => client_arity_error(name),
+        };
+    }
+    if is(b"LIST") {
+        return client_list(rest);
+    }
+    if is(b"KILL") {
+        return client_kill(rest, client.id());
+    }
+    if is(b"NO-EVICT") {
+        return switch(&client.no_evict);
+    }
+    if is(b"NO-TOUCH") {
+        return switch(&client.no_touch);
+    }
+    if is(b"UNPAUSE") {
+        return match rest {
+            // Nothing here is ever paused, so there is nothing to undo.
+            [] => Frame::simple_string("OK"),
+            _ => client_arity_error(name),
+        };
+    }
+    Frame::error(format!(
+        "ERR Unknown subcommand or wrong number of arguments for '{}'. Try CLIENT HELP.",
+        text(name)
+    ))
+}
+
+/// The arity error of a CLIENT subcommand, worded the way Redis words a
+/// subcommand's.
+fn client_arity_error(subcommand: &[u8]) -> Frame {
+    Frame::error(format!(
+        "ERR wrong number of arguments for 'client|{}' command",
+        text(subcommand).to_lowercase()
+    ))
+}
+
+/// A multi-line reply the way CLIENT LIST and CLIENT INFO send it: a
+/// verbatim text string on RESP3, a bulk string on RESP2.
+fn verbatim(lines: String) -> Frame {
+    Frame::VerbatimString {
+        format: Bytes::from_static(b"txt"),
+        data: Bytes::from(lines),
+    }
+}
+
+/// CLIENT LIST [TYPE type | ID id...]: a line for every matching connection.
+fn client_list(filters: &[Bytes]) -> Frame {
+    if let [keyword, kind] = filters {
+        if keyword.eq_ignore_ascii_case(b"TYPE") {
+            if !is_client_kind(kind) {
+                return Frame::error(format!("ERR Unknown client type '{}'", text(kind)));
+            }
+            return verbatim(
+                live_clients()
+                    .iter()
+                    .filter(|record| is_of_kind(record, kind))
+                    .map(|record| line_of(record))
+                    .collect(),
+            );
+        }
+    }
+    if filters.len() > 1 && filters[0].eq_ignore_ascii_case(b"ID") {
+        let live = live_clients();
+        let mut lines = String::new();
+        for id in &filters[1..] {
+            // Any integer is an id; one that names nobody adds no line.
+            let Some(id) = integer(id) else {
+                return Frame::error("ERR Invalid client ID");
+            };
+            if let Some(record) = live.iter().find(|record| record.id as i64 == id) {
+                lines.push_str(&line_of(record));
+            }
+        }
+        return verbatim(lines);
+    }
+    if !filters.is_empty() {
+        return Frame::error("ERR syntax error");
+    }
+    verbatim(
+        live_clients()
+            .iter()
+            .map(|record| line_of(record))
+            .collect(),
+    )
+}
+
+/// The client types CLIENT LIST and CLIENT KILL name.
+fn is_client_kind(kind: &[u8]) -> bool {
+    matches!(
+        kind.to_ascii_lowercase().as_slice(),
+        b"normal" | b"master" | b"replica" | b"pubsub"
+    )
+}
+
+/// Whether a connection is of a CLIENT LIST type. Every connection here is
+/// normal or a subscriber: nothing is a master or a replica of a client.
+fn is_of_kind(record: &ClientRecord, kind: &[u8]) -> bool {
+    let subscribed = details_of(record).subscribed;
+    match kind.to_ascii_lowercase().as_slice() {
+        b"normal" => !subscribed,
+        b"pubsub" => subscribed,
+        _ => false,
+    }
+}
+
+/// CLIENT KILL [filters...]: close every connection the filters all name,
+/// and answer how many. One address on its own is the form the command
+/// began with: the caller may be the one killed, and the reply is OK or an
+/// error, not a count.
+fn client_kill(filters: &[Bytes], caller: u64) -> Frame {
+    if filters.is_empty() {
+        return Frame::error("ERR syntax error");
+    }
+    let old_form = filters.len() == 1;
+    let (mut id, mut kind, mut address, mut local) = (0_u64, None, None, None);
+    // The old form can kill its own caller; the filter form spares it
+    // unless SKIPME NO says otherwise.
+    let mut skipme = !old_form;
+    if old_form {
+        address = Some(text(&filters[0]));
+    }
+    let mut index = 0;
+    while !old_form && index < filters.len() {
+        let keyword = filters[index].to_ascii_uppercase();
+        let Some(value) = filters.get(index + 1) else {
+            return Frame::error("ERR syntax error");
+        };
+        match keyword.as_slice() {
+            b"ID" => {
+                let Some(parsed) = integer(value).filter(|id| *id > 0) else {
+                    return Frame::error("ERR client-id should be greater than 0");
+                };
+                id = parsed as u64;
+            }
+            b"TYPE" => {
+                if !is_client_kind(value) {
+                    return Frame::error(format!("ERR Unknown client type '{}'", text(value)));
+                }
+                kind = Some(text(value).to_ascii_lowercase());
+            }
+            b"ADDR" => address = Some(text(value)),
+            b"LADDR" => local = Some(text(value)),
+            // The default user is the only user there is, spelled just so;
+            // a connection by it is every connection.
+            b"USER" if value.as_ref() == &b"default"[..] => {}
+            b"USER" => return Frame::error(format!("ERR No such user '{}'", text(value))),
+            b"SKIPME" if value.eq_ignore_ascii_case(b"yes") => skipme = true,
+            b"SKIPME" if value.eq_ignore_ascii_case(b"no") => skipme = false,
+            b"SKIPME" => return Frame::error("ERR syntax error"),
+            _ => return Frame::error("ERR syntax error"),
+        }
+        index += 2;
+    }
+    let targets: Vec<Arc<ClientRecord>> = live_clients()
+        .into_iter()
+        .filter(|record| {
+            address.as_ref().is_none_or(|known| known == &record.addr)
+                && local.as_ref().is_none_or(|known| known == &record.laddr)
+                && kind
+                    .as_ref()
+                    .is_none_or(|kind| is_of_kind(record, kind.as_bytes()))
+                && (id == 0 || record.id == id)
+                && !(skipme && record.id == caller)
+        })
+        .collect();
+    for record in &targets {
+        record.kill.notify_one();
+    }
+    if old_form {
+        return if targets.is_empty() {
+            Frame::error("ERR No such client")
+        } else {
+            Frame::simple_string("OK")
+        };
+    }
+    Frame::Integer(targets.len() as i64)
+}
+
+/// Unix time in milliseconds.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |passed| {
+            u64::try_from(passed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// The listed client connections, for CLIENT LIST and CLIENT KILL. The
+/// entries are weak: a connection that ended drops out with its task.
+static CLIENTS: std::sync::OnceLock<std::sync::Mutex<Vec<std::sync::Weak<ClientRecord>>>> =
+    std::sync::OnceLock::new();
+static NEXT_CLIENT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// One connection's line in CLIENT LIST, and how CLIENT KILL reaches it.
+struct ClientRecord {
+    id: u64,
+    /// The peer and the local end, as text; empty on a connection that is
+    /// not on a socket of its own.
+    addr: String,
+    laddr: String,
+    connected_at_ms: u64,
+    /// Signalled by CLIENT KILL; the connection's loop waits on it.
+    kill: tokio::sync::Notify,
+    details: std::sync::Mutex<ClientDetails>,
+}
+
+/// The parts of that line that change while the connection lives.
+#[derive(Default)]
+struct ClientDetails {
+    name: Bytes,
+    lib_name: Bytes,
+    lib_ver: Bytes,
+    /// The last command seen, lower case, its subcommand joined with `|`.
+    command: String,
+    resp: u8,
+    in_multi: bool,
+    subscribed: bool,
+    seen_at_ms: u64,
+}
+
+/// What the server knows about one client connection besides the wire.
+struct ClientState {
+    record: Arc<ClientRecord>,
+    /// What SHUTDOWN raises: the server stops once this fires.
+    stop_server: Arc<tokio::sync::Notify>,
+    /// The reply in hand is not written: the connection just closes.
+    closing: std::sync::atomic::AtomicBool,
+    /// Set by CLIENT NO-EVICT and CLIENT NO-TOUCH. Nothing here evicts or
+    /// touches LRU clocks on a client's behalf, so the flags only read back.
+    no_evict: std::sync::atomic::AtomicBool,
+    no_touch: std::sync::atomic::AtomicBool,
+}
+
+/// Commands whose second word is a subcommand, as CLIENT LIST prints them.
+const CONTAINER_COMMANDS: &[&[u8]] = &[
+    b"CLIENT",
+    b"COMMAND",
+    b"CONFIG",
+    b"FUNCTION",
+    b"LATENCY",
+    b"MEMORY",
+    b"OBJECT",
+    b"PUBSUB",
+    b"SCRIPT",
+    b"SLOWLOG",
+    b"XINFO",
+];
+
+impl ClientState {
+    /// Open the connection's line. With addresses it is one of the listed
+    /// connections; without (an in-memory test connection) it is on no list.
+    fn new(endpoints: Option<(String, String)>, stop_server: Arc<tokio::sync::Notify>) -> Self {
+        let record = Arc::new(ClientRecord {
+            id: NEXT_CLIENT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            addr: endpoints
+                .as_ref()
+                .map_or_else(String::new, |(addr, _)| addr.clone()),
+            laddr: endpoints
+                .as_ref()
+                .map_or_else(String::new, |(_, laddr)| laddr.clone()),
+            connected_at_ms: now_ms(),
+            kill: tokio::sync::Notify::new(),
+            details: std::sync::Mutex::new(ClientDetails {
+                seen_at_ms: now_ms(),
+                ..Default::default()
+            }),
+        });
+        if endpoints.is_some() {
+            let mut clients = clients();
+            // Ended connections are dropped as they are passed over.
+            clients.retain(|known| known.strong_count() > 0);
+            clients.push(Arc::downgrade(&record));
+        }
+        Self {
+            record,
+            stop_server,
+            closing: std::sync::atomic::AtomicBool::new(false),
+            no_evict: std::sync::atomic::AtomicBool::new(false),
+            no_touch: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn id(&self) -> u64 {
+        self.record.id
+    }
+
+    fn name(&self) -> Bytes {
+        details_of(&self.record).name.clone()
+    }
+
+    fn set_name(&self, name: Bytes) {
+        details_of(&self.record).name = name;
+    }
+
+    fn set_library(&self, name: Option<Bytes>, version: Option<Bytes>) {
+        let mut details = details_of(&self.record);
+        if let Some(name) = name {
+            details.lib_name = name;
+        }
+        if let Some(version) = version {
+            details.lib_ver = version;
+        }
+    }
+
+    /// RESET: the name and the client's switches go. The library fields
+    /// stay; they describe what is on the other end of the socket.
+    fn reset(&self) {
+        self.set_name(Bytes::new());
+        for flag in [&self.no_evict, &self.no_touch] {
+            flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Remember the command a reply answers, for the `cmd` and `idle`
+    /// fields of CLIENT LIST.
+    fn note_command(&self, request: &crate::protocol::Request, resp: u8, in_multi: bool) {
+        let crate::protocol::Request::Command(arguments) = request;
+        let container = arguments
+            .first()
+            .is_some_and(|name| CONTAINER_COMMANDS.contains(&name.as_ref()));
+        let mut command = String::new();
+        for (position, argument) in arguments
+            .iter()
+            .take(if container { 2 } else { 1 })
+            .enumerate()
+        {
+            if position == 1 {
+                command.push('|');
+            }
+            command.push_str(&text(argument).to_lowercase());
+        }
+        let mut details = details_of(&self.record);
+        details.command = command;
+        details.resp = resp;
+        details.in_multi = in_multi;
+        details.seen_at_ms = now_ms();
+    }
+
+    /// The connection's line in CLIENT LIST, newline included.
+    fn line(&self) -> String {
+        line_of(&self.record)
+    }
+
+    /// Resolves once CLIENT KILL names this connection.
+    async fn killed(&self) {
+        self.record.kill.notified().await
+    }
+}
+
+fn clients() -> std::sync::MutexGuard<'static, Vec<std::sync::Weak<ClientRecord>>> {
+    CLIENTS
+        .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Drop for ClientState {
+    /// A connection that ended is off the list at once: CLIENT LIST and
+    /// CLIENT KILL do not name it in the moment before its task returns.
+    fn drop(&mut self) {
+        let mut clients = clients();
+        clients.retain(|known| known.as_ptr() != Arc::as_ptr(&self.record));
+    }
+}
+
+/// Every connection that is still open.
+fn live_clients() -> Vec<Arc<ClientRecord>> {
+    let mut clients = clients();
+    clients.retain(|known| known.strong_count() > 0);
+    clients
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect()
+}
+
+fn details_of(record: &ClientRecord) -> std::sync::MutexGuard<'_, ClientDetails> {
+    record
+        .details
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// One connection as CLIENT LIST prints it, newline included.
+fn line_of(record: &ClientRecord) -> String {
+    let details = details_of(record);
+    let now = now_ms();
+    format!(
+        "id={} addr={} laddr={} fd=-1 name={} age={} idle={} flags={} db=0 sub=0 psub=0 multi={} qbuf=0 qbuf-free=0 argv-mem=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd={} user=default redir=-1 resp={} lib-name={} lib-ver={}\n",
+        record.id,
+        record.addr,
+        record.laddr,
+        text(&details.name),
+        now.saturating_sub(record.connected_at_ms) / 1000,
+        now.saturating_sub(details.seen_at_ms) / 1000,
+        if details.in_multi { "x" } else { "N" },
+        if details.in_multi { 0 } else { -1 },
+        details.command,
+        details.resp,
+        text(&details.lib_name),
+        text(&details.lib_ver),
+    )
+}
+
+/// A connection that is on no list and has nothing on it: what in-memory
+/// tests run against, and what a queued command is checked on.
+fn stand_in_client() -> ClientState {
+    ClientState::new(None, Arc::new(tokio::sync::Notify::new()))
+}
+
+/// SAVE, BGSAVE and LASTSAVE: a snapshot of this node, on demand.
+async fn snapshot_command(
+    raft: &RaftHandle,
+    stats: &crate::info::StatsContext,
+    request: &crate::protocol::Request,
+) -> Option<Frame> {
+    let crate::protocol::Request::Command(arguments) = request;
+    let command = arguments.first()?;
+    if command.eq_ignore_ascii_case(b"LASTSAVE") {
+        return Some(if arguments.len() != 1 {
+            Frame::error("ERR wrong number of arguments for 'lastsave' command")
+        } else {
+            Frame::Integer(crate::raft::last_snapshot_seconds(&stats.data_dir))
+        });
+    }
+    if command.eq_ignore_ascii_case(b"SAVE") {
+        return Some(if arguments.len() != 1 {
+            Frame::error("ERR wrong number of arguments for 'save' command")
+        } else {
+            // Synchronous, as in Redis: one save at a time, and OK once
+            // the snapshot is there.
+            match stats.saving.compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Err(_) => Frame::error("ERR Background save already in progress"),
+                Ok(_) => {
+                    let result = save_raft_snapshot(raft).await;
+                    stats
+                        .saving
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    match result {
+                        Ok(()) => Frame::simple_string("OK"),
+                        Err(error) => crate::protocol::error_frame(error),
+                    }
+                }
+            }
+        });
+    }
+    if command.eq_ignore_ascii_case(b"BGSAVE") {
+        if !bgsave_understood(arguments) {
+            return Some(Frame::error("ERR syntax error"));
+        }
+        if stats
+            .saving
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return Some(Frame::error("ERR Background save already in progress"));
+        }
+        let raft = raft.clone();
+        let saving = Arc::clone(&stats.saving);
+        tokio::spawn(async move {
+            if let Err(error) = save_raft_snapshot(&raft).await {
+                warn!(%error, "background snapshot failed");
+            }
+            saving.store(false, std::sync::atomic::Ordering::Release);
+        });
+        return Some(Frame::simple_string("Background saving started"));
+    }
+    None
+}
+
+/// The one shape BGSAVE takes: nothing, or SCHEDULE.
+fn bgsave_understood(arguments: &[Bytes]) -> bool {
+    arguments.len() == 1 || (arguments.len() == 2 && arguments[1].eq_ignore_ascii_case(b"SCHEDULE"))
+}
+
 fn auth_command(
     arguments: &[Bytes],
     authenticated: &mut bool,
     configured_password: Option<&[u8]>,
 ) -> Frame {
-    let password = match arguments {
-        [command, password] if command.eq_ignore_ascii_case(b"AUTH") => password.as_ref(),
-        [command, username, password]
-            if command.eq_ignore_ascii_case(b"AUTH")
-                && username.eq_ignore_ascii_case(b"default") =>
-        {
-            password.as_ref()
-        }
-        [command, _, _] if command.eq_ignore_ascii_case(b"AUTH") => {
-            return Frame::error("WRONGPASS invalid username-password pair");
-        }
-        _ => return Frame::error("ERR wrong number of arguments for 'auth' command"),
+    const WRONG: &str = "WRONGPASS invalid username-password pair or user is disabled.";
+    let (named, username, password) = match arguments {
+        [_, password] => (false, &b"default"[..], password.as_ref()),
+        [_, username, password] => (true, username.as_ref(), password.as_ref()),
+        [_] => return Frame::error("ERR wrong number of arguments for 'auth' command"),
+        _ => return Frame::error("ERR syntax error"),
     };
-    let Some(configured_password) = configured_password else {
-        return Frame::error(
-            "ERR AUTH <password> called without any password configured for the default user.",
-        );
-    };
-    if password == configured_password {
-        *authenticated = true;
-        Frame::simple_string("OK")
-    } else {
-        Frame::error("WRONGPASS invalid username-password pair")
+    if username != b"default" {
+        return Frame::error(WRONG);
     }
+    match configured_password {
+        // Nothing is configured: a default user that is named takes any
+        // password, the same as Redis' default user.
+        None if named => *authenticated = true,
+        None => {
+            return Frame::error(
+                "ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?",
+            );
+        }
+        Some(configured) if configured == password => *authenticated = true,
+        Some(_) => return Frame::error(WRONG),
+    }
+    Frame::simple_string("OK")
 }
 
 fn hello_command(
     arguments: &[Bytes],
+    client: &ClientState,
     resp_version: &mut RespVersion,
     authenticated: &mut bool,
     configured_password: Option<&[u8]>,
 ) -> Frame {
+    const WRONG: &str = "WRONGPASS invalid username-password pair or user is disabled.";
+    // What went wrong is named by the argument it went wrong at.
+    let syntax = |at: usize| {
+        let option = arguments
+            .get(at)
+            .map_or_else(String::new, |argument| text(argument));
+        Frame::error(format!("ERR Syntax error in HELLO option '{option}'"))
+    };
     let requested = match arguments.get(1) {
-        None => *resp_version,
-        Some(value) => match value.as_ref() {
-            b"2" => RespVersion::Resp2,
-            b"3" => RespVersion::Resp3,
-            _ => return Frame::error("NOPROTO unsupported protocol version"),
+        None => None,
+        // Any integer is a version; only 2 and 3 are ones this server speaks.
+        Some(value) => match integer(value) {
+            Some(2) => Some(RespVersion::Resp2),
+            Some(3) => Some(RespVersion::Resp3),
+            Some(_) => return Frame::error("NOPROTO unsupported protocol version"),
+            None => return Frame::error("ERR Protocol version is not an integer or out of range"),
         },
     };
-    let mut index = usize::from(arguments.len() > 1) + 1;
+    // The options are read to the end before anything takes effect: the
+    // last AUTH is the one that counts, and a bad option later on leaves
+    // the name alone.
+    let (mut credentials, mut name) = (None, None);
+    let mut index = 2;
     while index < arguments.len() {
-        if arguments[index].eq_ignore_ascii_case(b"SETNAME") {
-            if index + 1 >= arguments.len() {
-                return Frame::error("ERR syntax error");
-            }
-            index += 2;
-        } else if arguments[index].eq_ignore_ascii_case(b"AUTH") {
-            if index + 2 >= arguments.len()
-                || !arguments[index + 1].eq_ignore_ascii_case(b"default")
-            {
-                return Frame::error("WRONGPASS invalid username-password pair");
-            }
-            let Some(configured_password) = configured_password else {
-                return Frame::error("ERR AUTH is not configured");
-            };
-            if arguments[index + 2].as_ref() != configured_password {
-                return Frame::error("WRONGPASS invalid username-password pair");
-            }
-            *authenticated = true;
+        let following = arguments.len() - index - 1;
+        if arguments[index].eq_ignore_ascii_case(b"AUTH") && following >= 2 {
+            credentials = Some((&arguments[index + 1], &arguments[index + 2]));
             index += 3;
+        } else if arguments[index].eq_ignore_ascii_case(b"SETNAME") && following >= 1 {
+            let proposed = &arguments[index + 1];
+            if !plain_client_text(proposed) {
+                return Frame::error(BAD_CLIENT_TEXT);
+            }
+            name = Some(proposed.clone());
+            index += 2;
         } else {
-            return Frame::error("ERR Syntax error");
+            return syntax(index);
         }
+    }
+    if let Some((username, password)) = credentials {
+        if !username.eq_ignore_ascii_case(b"default")
+            || configured_password.is_some_and(|configured| configured != password.as_ref())
+        {
+            return Frame::error(WRONG);
+        }
+        // With nothing configured the named default user takes any
+        // password, the same as AUTH.
+        *authenticated = true;
     }
     if configured_password.is_some() && !*authenticated {
         return Frame::error(
-            "NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO AUTH <user> <pass> option can be used",
+            "NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time",
         );
     }
-    *resp_version = requested;
+    if let Some(name) = name {
+        client.set_name(name);
+    }
+    if let Some(requested) = requested {
+        *resp_version = requested;
+    }
     Frame::Map(vec![
         (
             Frame::bulk_string("server"),
@@ -714,25 +1437,141 @@ fn hello_command(
         ),
         (
             Frame::bulk_string("proto"),
-            Frame::Integer(if requested == RespVersion::Resp3 {
+            Frame::Integer(if *resp_version == RespVersion::Resp3 {
                 3
             } else {
                 2
             }),
         ),
-        (Frame::bulk_string("id"), Frame::Integer(0)),
+        (Frame::bulk_string("id"), Frame::Integer(client.id() as i64)),
         (Frame::bulk_string("mode"), Frame::bulk_string("standalone")),
         (Frame::bulk_string("role"), Frame::bulk_string("master")),
         (Frame::bulk_string("modules"), Frame::Array(Vec::new())),
     ])
 }
 
-/// A connection's MULTI state: the queued commands, and whether one of
-/// them was rejected at queue time (EXEC then answers EXECABORT).
+/// A connection's MULTI state: what EXEC runs, and whether one queued
+/// command was rejected at queue time (EXEC then answers EXECABORT).
 #[derive(Default)]
 struct TransactionState {
-    queue: Vec<crate::protocol::Request>,
+    queue: Vec<Queued>,
     dirty: bool,
+}
+
+/// One command waiting for EXEC.
+enum Queued {
+    /// A command the state machine runs, replicated with the rest of the
+    /// transaction as one entry.
+    Replicated(crate::protocol::Request),
+    /// A command only this connection or this node can answer. It runs at
+    /// EXEC, where Redis runs it, in its place in the reply.
+    Local(crate::protocol::Request),
+}
+
+/// What the ordered path answers for this node alone, besides the
+/// connection commands.
+const NODE_COMMAND_NAMES: &[&[u8]] = &[b"INFO", b"SENTINEL", b"BGSAVE", b"LASTSAVE"];
+
+/// What MULTI refuses outright: a synchronous save would hold the
+/// transaction open for its whole duration, and a shutdown ends it all.
+const NO_MULTI_NAMES: &[&[u8]] = &[b"SAVE", b"SHUTDOWN"];
+
+/// Whether a command is answered by this connection or this node, so that
+/// inside MULTI it waits for EXEC without going through the log.
+fn is_local_command(command: &[u8]) -> bool {
+    connection_command_names()
+        .iter()
+        .chain(NODE_COMMAND_NAMES.iter())
+        .chain(NO_MULTI_NAMES.iter())
+        .any(|name| command.eq_ignore_ascii_case(name))
+}
+
+/// The handlers that answer for this connection or this node without the
+/// log: what the ordered path tries first, and what MULTI runs at EXEC.
+#[allow(clippy::too_many_arguments)]
+async fn local_command(
+    raft: &RaftHandle,
+    client: &ClientState,
+    request: &crate::protocol::Request,
+    sentinel_context: &SentinelContext,
+    stats: &crate::info::StatsContext,
+    resp_version: &mut RespVersion,
+    authenticated: &mut bool,
+    configured_password: Option<&[u8]>,
+) -> Option<Frame> {
+    if let Some(response) = connection_command(
+        request,
+        client,
+        resp_version,
+        authenticated,
+        configured_password,
+    ) {
+        return Some(response);
+    }
+    if let Some(response) = sentinel::execute(raft, sentinel_context, request).await {
+        return Some(response);
+    }
+    if let Some(response) = crate::info::execute(raft, stats, request).await {
+        return Some(response);
+    }
+    snapshot_command(raft, stats, request).await
+}
+
+/// Queue-time check for a command this node answers by itself: what is
+/// wrong with its shape is reported as it is queued, the way Redis reports
+/// it, and nothing runs.
+fn check_local_command(request: &crate::protocol::Request) -> std::result::Result<(), Frame> {
+    let crate::protocol::Request::Command(arguments) = request;
+    let Some(command) = arguments.first() else {
+        return Err(Frame::error("ERR unknown command ''"));
+    };
+    if command.eq_ignore_ascii_case(b"CLIENT")
+        && arguments
+            .get(1)
+            .is_some_and(|subcommand| subcommand.eq_ignore_ascii_case(b"KILL"))
+    {
+        // The filters are read at EXEC: CLIENT KILL acts on other
+        // connections, so it is not run on a stand-in.
+        return if arguments.len() == 2 {
+            Err(client_arity_error(b"KILL"))
+        } else {
+            Ok(())
+        };
+    }
+    // AUTH and HELLO read the connection and the server's configuration:
+    // only their shape is checked here.
+    if command.eq_ignore_ascii_case(b"AUTH") {
+        return if arguments.len() == 1 {
+            Err(Frame::error(
+                "ERR wrong number of arguments for 'auth' command",
+            ))
+        } else {
+            Ok(())
+        };
+    }
+    if command.eq_ignore_ascii_case(b"HELLO") {
+        return Ok(());
+    }
+    if command.eq_ignore_ascii_case(b"BGSAVE") && !bgsave_understood(arguments) {
+        return Err(Frame::error("ERR syntax error"));
+    }
+    if command.eq_ignore_ascii_case(b"LASTSAVE") && arguments.len() != 1 {
+        return Err(Frame::error(
+            "ERR wrong number of arguments for 'lastsave' command",
+        ));
+    }
+    // The rest are answered on a stand-in connection: a name or a switch
+    // set on it is set on nothing.
+    match connection_command(
+        request,
+        &stand_in_client(),
+        &mut RespVersion::Resp2,
+        &mut true,
+        None,
+    ) {
+        Some(error @ Frame::Error(_)) => Err(error),
+        _ => Ok(()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -740,6 +1579,7 @@ async fn handle_transaction_command(
     raft: &RaftHandle,
     transaction: &mut Option<TransactionState>,
     watched: &mut BTreeMap<Bytes, Option<u64>>,
+    client: &ClientState,
     request: crate::protocol::Request,
     sentinel_context: &SentinelContext,
     stats: &crate::info::StatsContext,
@@ -748,36 +1588,51 @@ async fn handle_transaction_command(
     configured_password: Option<&[u8]>,
     tls_connector: Option<TlsConnector>,
 ) -> Frame {
-    let command = match &request {
-        crate::protocol::Request::Command(arguments) => {
-            arguments.first().map(|argument| argument.as_ref())
-        }
-    };
+    let crate::protocol::Request::Command(arguments) = &request;
+    let command = arguments.first().map(|argument| argument.as_ref());
     if configured_password.is_some()
         && !*authenticated
         && !command.is_some_and(|command| {
             command.eq_ignore_ascii_case(b"AUTH")
                 || command.eq_ignore_ascii_case(b"HELLO")
                 || command.eq_ignore_ascii_case(b"QUIT")
+                || command.eq_ignore_ascii_case(b"RESET")
         })
     {
         return Frame::error("NOAUTH Authentication required.");
     }
-    if transaction.is_none() {
-        if let Some(response) =
-            connection_command(&request, resp_version, authenticated, configured_password)
+    if command.is_some_and(|command| command.eq_ignore_ascii_case(b"RESET")) {
+        if arguments.len() != 1 {
+            return Frame::error("ERR wrong number of arguments for 'reset' command");
+        }
+        // A fresh connection on the same socket: no transaction, nothing
+        // watched, RESP2, no name, and the access a new connection gets.
+        *transaction = None;
+        watched.clear();
+        *resp_version = RespVersion::Resp2;
+        *authenticated = configured_password.is_none();
+        client.reset();
+        return Frame::simple_string("RESET");
+    }
+    // QUIT does not wait for EXEC either: it closes the connection the
+    // moment it arrives. AUTH and HELLO are queued like the rest.
+    let immediate = command.is_some_and(|command| command.eq_ignore_ascii_case(b"QUIT"));
+    if transaction.is_none() || immediate {
+        if let Some(response) = local_command(
+            raft,
+            client,
+            &request,
+            sentinel_context,
+            stats,
+            resp_version,
+            authenticated,
+            configured_password,
+        )
+        .await
         {
             return response;
         }
-        if let Some(response) = sentinel::execute(raft, sentinel_context, &request).await {
-            return response;
-        }
-        if let Some(response) = crate::info::execute(raft, stats, &request).await {
-            return response;
-        }
     }
-    let crate::protocol::Request::Command(arguments) = &request;
-    let command = arguments.first().map(|argument| argument.as_ref());
     if command.is_some_and(|command| command.eq_ignore_ascii_case(b"MULTI")) {
         if arguments.len() != 1 {
             return Frame::error("ERR wrong number of arguments for 'multi' command");
@@ -810,24 +1665,67 @@ async fn handle_transaction_command(
             return Frame::error("EXECABORT Transaction discarded because previous errors.");
         }
         // UNWATCH queued inside MULTI drops every WATCH before the CAS
-        // check, exactly as it does at top level.
-        let unwatches = transaction
-            .queue
-            .iter()
-            .any(|request| request.command_name() == b"UNWATCH");
+        // check, exactly as it does at top level, and answers nothing.
+        let unwatches = transaction.queue.iter().any(|queued| {
+            matches!(queued, Queued::Replicated(request) if request.command_name() == b"UNWATCH")
+        });
         if unwatches {
             expectations.clear();
         }
-        let requests: Vec<crate::protocol::Request> = transaction
+        let queued: Vec<Queued> = transaction
             .queue
             .into_iter()
-            .filter(|request| request.command_name() != b"UNWATCH")
+            .filter(|queued| {
+                !matches!(queued, Queued::Replicated(request) if request.command_name() == b"UNWATCH")
+            })
             .collect();
-        if requests.is_empty() {
-            return Frame::Array(Vec::new());
+        // Each reply's place in the answer, and what fills it.
+        let mut replies = vec![Frame::Null; queued.len()];
+        let (mut requests, mut replicated_at, mut locals) = (Vec::new(), Vec::new(), Vec::new());
+        for (position, queued) in queued.into_iter().enumerate() {
+            match queued {
+                Queued::Replicated(request) => {
+                    requests.push(request);
+                    replicated_at.push(position);
+                }
+                Queued::Local(request) => locals.push((position, request)),
+            }
         }
-        let expectations = expectations.into_iter().collect();
-        return execute_transaction_with_tls(raft, requests, expectations, tls_connector).await;
+        if !requests.is_empty() {
+            let expectations = expectations.into_iter().collect();
+            let replicated =
+                match execute_transaction_with_tls(raft, requests, expectations, tls_connector)
+                    .await
+                {
+                    Frame::Array(replicated) => replicated,
+                    other => return other,
+                };
+            for (position, reply) in replicated_at.into_iter().zip(replicated) {
+                replies[position] = reply;
+            }
+        }
+        // The node's own commands run once the transaction is in the log,
+        // so INFO reports it and TIME is after it.
+        for (position, request) in locals {
+            replies[position] = local_command(
+                raft,
+                client,
+                &request,
+                sentinel_context,
+                stats,
+                resp_version,
+                authenticated,
+                configured_password,
+            )
+            .await
+            .unwrap_or_else(|| {
+                Frame::error(format!(
+                    "ERR unknown command '{}'",
+                    String::from_utf8_lossy(request.command_name())
+                ))
+            });
+        }
+        return Frame::Array(replies);
     }
     if let Some(transaction) = transaction.as_mut() {
         // Queue time: a command that can never run is reported here and
@@ -845,15 +1743,31 @@ async fn handle_transaction_command(
             transaction.dirty = true;
             return Frame::error("ERR script commands are not supported inside MULTI");
         }
+        if transaction.queue.len() >= 1_024 {
+            return Frame::error("ERR transaction command limit exceeded");
+        }
+        if command.is_some_and(|command| {
+            NO_MULTI_NAMES
+                .iter()
+                .any(|name| command.eq_ignore_ascii_case(name))
+        }) {
+            transaction.dirty = true;
+            return Frame::error("ERR Command not allowed inside a transaction");
+        }
+        if command.is_some_and(is_local_command) {
+            if let Err(response) = check_local_command(&request) {
+                transaction.dirty = true;
+                return response;
+            }
+            transaction.queue.push(Queued::Local(request));
+            return Frame::simple_string("QUEUED");
+        }
         if let Err(message) = crate::state_machine::StateMachine::validate_queued_command(&request)
         {
             transaction.dirty = true;
             return Frame::error(message);
         }
-        if transaction.queue.len() >= 1_024 {
-            return Frame::error("ERR transaction command limit exceeded");
-        }
-        transaction.queue.push(request);
+        transaction.queue.push(Queued::Replicated(request));
         return Frame::simple_string("QUEUED");
     }
     if command.is_some_and(|command| command.eq_ignore_ascii_case(b"UNWATCH")) {
@@ -1331,6 +2245,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Duration;
 
+    use std::sync::atomic::Ordering;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
     use tokio::time::timeout;
@@ -1468,7 +2383,8 @@ mod tests {
                                     None,
                                     crate::info::StatsContext::new("target/stats-test", 0, None),
                                     BatchCommitterHandle::direct(),
-                                )
+stand_in_client(),
+        )
                                 .await;
                             });
                         }
@@ -2083,6 +2999,7 @@ mod tests {
                 None,
                 crate::info::StatsContext::new("target/stats-test", 0, None),
                 BatchCommitterHandle::direct(),
+                stand_in_client(),
             )
             .await
         });
@@ -2146,6 +3063,7 @@ mod tests {
                 bytes::Bytes::from_static(b"HELLO"),
                 bytes::Bytes::from_static(b"3"),
             ],
+            &stand_in_client(),
             &mut version,
             &mut authenticated,
             None,
@@ -2162,6 +3080,7 @@ mod tests {
                 bytes::Bytes::from_static(b"HELLO"),
                 bytes::Bytes::from_static(b"2"),
             ],
+            &stand_in_client(),
             &mut version,
             &mut authenticated,
             None,
@@ -2174,37 +3093,194 @@ mod tests {
     }
 
     #[test]
-    fn hello_rejects_unsupported_versions_and_auth_without_configuration() {
+    fn hello_reads_versions_and_options_the_way_redis_does() {
+        // A listed connection: the name SETNAME leaves is what gets checked.
+        let listed = ClientState::new(
+            Some(("127.0.0.1:1".to_string(), "127.0.0.1:2".to_string())),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let client = &listed;
+        let id = client.id() as i64;
         let mut version = RespVersion::Resp2;
         let mut authenticated = true;
+        let wrong = "WRONGPASS invalid username-password pair or user is disabled.";
+        let not_a_number = "ERR Protocol version is not an integer or out of range";
+
+        // Only an integer is a version, and a minus sign is still an integer.
+        for text in ["x", "+3", "03", "3.0", "", "99999999999999999999"] {
+            assert_eq!(
+                hello_command(
+                    &words(&["HELLO", text]),
+                    client,
+                    &mut version,
+                    &mut authenticated,
+                    None
+                ),
+                Frame::error(not_a_number),
+                "{text:?}"
+            );
+        }
+        for number in ["4", "1", "0", "-1"] {
+            assert_eq!(
+                hello_command(
+                    &words(&["HELLO", number]),
+                    client,
+                    &mut version,
+                    &mut authenticated,
+                    None
+                ),
+                Frame::error("NOPROTO unsupported protocol version"),
+                "{number}"
+            );
+        }
+        assert_eq!((version, authenticated), (RespVersion::Resp2, true));
+
+        // The option that went wrong is named by the word that went wrong.
+        for (parts, option) in [
+            (vec!["HELLO", "3", "AUTH", "default"], "AUTH"),
+            (vec!["HELLO", "3", "SETNAME"], "SETNAME"),
+            (vec!["HELLO", "3", "FOO"], "FOO"),
+            (
+                vec!["HELLO", "3", "SETNAME", "ok", "AUTH", "default"],
+                "AUTH",
+            ),
+            (vec!["HELLO", "2", "extra"], "extra"),
+        ] {
+            assert_eq!(
+                hello_command(
+                    &words(&parts),
+                    client,
+                    &mut version,
+                    &mut authenticated,
+                    None
+                ),
+                Frame::error(format!("ERR Syntax error in HELLO option '{option}'")),
+                "{parts:?}"
+            );
+        }
+        assert_eq!(
+            version,
+            RespVersion::Resp2,
+            "a refused HELLO changes nothing"
+        );
+
+        // A name is checked where it stands, and only kept once the whole
+        // line holds.
+        for name in ["a b", "a\tb", "a\nb", "a\u{0}b"] {
+            assert_eq!(
+                hello_command(
+                    &words(&["HELLO", "3", "SETNAME", name]),
+                    client,
+                    &mut version,
+                    &mut authenticated,
+                    None
+                ),
+                Frame::error(BAD_CLIENT_TEXT),
+                "{name:?}"
+            );
+        }
         assert_eq!(
             hello_command(
-                &[
-                    bytes::Bytes::from_static(b"HELLO"),
-                    bytes::Bytes::from_static(b"4"),
-                ],
+                &words(&["HELLO", "3", "SETNAME", "kept", "AUTH", "default"]),
+                client,
                 &mut version,
                 &mut authenticated,
-                None,
+                None
             ),
-            Frame::error("NOPROTO unsupported protocol version")
+            Frame::error("ERR Syntax error in HELLO option 'AUTH'")
         );
+        assert!(
+            client.name().is_empty(),
+            "a HELLO that ends in an error sets no name"
+        );
+
+        // AUTH through HELLO is AUTH: default is the only user, and with
+        // nothing configured it takes any password.
+        let mut fresh = false;
+        assert!(matches!(
+            hello_command(
+                &words(&["HELLO", "3", "AUTH", "default", "anything"]),
+                client,
+                &mut version,
+                &mut fresh,
+                None
+            ),
+            Frame::Map(_)
+        ));
+        assert_eq!((version, fresh), (RespVersion::Resp3, true));
+        for parts in [
+            vec!["HELLO", "3", "AUTH", "nobody", "anything"],
+            vec!["HELLO", "3", "AUTH", "default", "wrong"],
+        ] {
+            assert_eq!(
+                hello_command(
+                    &words(&parts),
+                    client,
+                    &mut version,
+                    &mut authenticated,
+                    Some(b"secret")
+                ),
+                Frame::error(wrong),
+                "{parts:?}"
+            );
+        }
+
+        // The map carries the connection's own id and the protocol it now
+        // speaks, and the name arrives with it.
+        let response = hello_command(
+            &words(&["HELLO", "3", "SETNAME", "via-hello"]),
+            client,
+            &mut version,
+            &mut authenticated,
+            None,
+        );
+        assert!(matches!(
+            &response,
+            Frame::Map(pairs)
+                if pairs.contains(&(Frame::bulk_string("id"), Frame::Integer(id)))
+                    && pairs.contains(&(Frame::bulk_string("proto"), Frame::Integer(3)))
+        ));
+        assert_eq!(client.name(), Bytes::from_static(b"via-hello"));
+
+        // HELLO with no version reports the protocol and keeps it.
+        let response = hello_command(
+            &words(&["HELLO"]),
+            client,
+            &mut version,
+            &mut authenticated,
+            None,
+        );
+        assert!(matches!(
+            &response,
+            Frame::Map(pairs)
+                if pairs.contains(&(Frame::bulk_string("proto"), Frame::Integer(3)))
+        ));
+        assert_eq!(version, RespVersion::Resp3);
+
+        // On a server with a password, a connection that has not
+        // authenticated yet is told how to.
+        let mut fresh = false;
         assert_eq!(
             hello_command(
-                &[
-                    bytes::Bytes::from_static(b"HELLO"),
-                    bytes::Bytes::from_static(b"3"),
-                    bytes::Bytes::from_static(b"AUTH"),
-                    bytes::Bytes::from_static(b"default"),
-                    bytes::Bytes::from_static(b"secret"),
-                ],
+                &words(&["HELLO", "3"]),
+                client,
                 &mut version,
-                &mut authenticated,
-                None,
+                &mut fresh,
+                Some(b"secret")
             ),
-            Frame::error("ERR AUTH is not configured")
+            Frame::error(
+                "NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time"
+            )
         );
-        assert_eq!(version, RespVersion::Resp2);
+        assert!(!fresh);
+        let response = hello_command(
+            &words(&["HELLO", "3", "AUTH", "default", "secret"]),
+            client,
+            &mut version,
+            &mut fresh,
+            Some(b"secret"),
+        );
+        assert!(matches!(response, Frame::Map(_)) && fresh);
     }
 
     #[tokio::test]
@@ -2245,6 +3321,7 @@ mod tests {
                 None,
                 crate::info::StatsContext::new("target/stats-test", 0, None),
                 BatchCommitterHandle::direct(),
+                stand_in_client(),
             )
             .await
         });
@@ -2273,7 +3350,7 @@ mod tests {
         for (segment, expected) in [
             (
                 &b"*2\r\n$4\r\nAUTH\r\n$5\r\nwrong\r\n"[..],
-                Frame::error("WRONGPASS invalid username-password pair"),
+                Frame::error("WRONGPASS invalid username-password pair or user is disabled."),
             ),
             (
                 &b"*2\r\n$4\r\nAUTH\r\n$6\r\nsecret\r\n"[..],
@@ -2322,6 +3399,7 @@ mod tests {
                 Bytes::from_static(b"default"),
                 Bytes::from_static(b"secret"),
             ],
+            &stand_in_client(),
             &mut version,
             &mut false,
             Some(b"secret"),
@@ -2401,6 +3479,7 @@ mod tests {
                     None,
                     stats.clone(),
                     BatchCommitterHandle::direct(),
+                    stand_in_client(),
                 )
                 .await
                 .unwrap();
@@ -2483,42 +3562,43 @@ mod tests {
         let accept_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    accepted = listener.accept() => {
-                        let (stream, _) = accepted.unwrap();
-                        // Mirror the server accept loop's cap logic.
-                        if 1 > 0
-                            && accept_live.load(std::sync::atomic::Ordering::SeqCst) >= 1
-                        {
-                            let mut rejected = stream;
-                            let _ = rejected
-                                .write_all(b"-ERR max number of clients reached\r\n")
-                                .await;
-                            let _ = rejected.shutdown().await;
-                            continue;
-                        }
-                        accept_live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        let raft = raft.clone();
-                        let shutdown = shutdown.clone();
-                        let sentinel_context = sentinel_context.clone();
-                        let live_counter = Arc::clone(&accept_live);
-                        tokio::spawn(async move {
-                            let _ = handle_raft_connection(
-                                stream,
-                                shutdown,
-                                raft,
-                                limits,
-                                sentinel_context,
-                                None,
-                                None,
-                                crate::info::StatsContext::new("target/stats-test", 0, None),
-                                BatchCommitterHandle::direct(),
-                            )
-                            .await;
-                            live_counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                        });
-                    }
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => break,
-                }
+                                    accepted = listener.accept() => {
+                                        let (stream, _) = accepted.unwrap();
+                                        // Mirror the server accept loop's cap logic.
+                                        if 1 > 0
+                                            && accept_live.load(std::sync::atomic::Ordering::SeqCst) >= 1
+                                        {
+                                            let mut rejected = stream;
+                                            let _ = rejected
+                                                .write_all(b"-ERR max number of clients reached\r\n")
+                                                .await;
+                                            let _ = rejected.shutdown().await;
+                                            continue;
+                                        }
+                                        accept_live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                        let raft = raft.clone();
+                                        let shutdown = shutdown.clone();
+                                        let sentinel_context = sentinel_context.clone();
+                                        let live_counter = Arc::clone(&accept_live);
+                                        tokio::spawn(async move {
+                                            let _ = handle_raft_connection(
+                                                stream,
+                                                shutdown,
+                                                raft,
+                                                limits,
+                                                sentinel_context,
+                                                None,
+                                                None,
+                                                crate::info::StatsContext::new("target/stats-test", 0, None),
+                                                BatchCommitterHandle::direct(),
+                stand_in_client(),
+                        )
+                                            .await;
+                                            live_counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                        });
+                                    }
+                                    _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => break,
+                                }
             }
         });
 
@@ -2595,6 +3675,7 @@ mod tests {
                 None,
                 crate::info::StatsContext::new("target/stats-test", 0, None),
                 BatchCommitterHandle::direct(),
+                stand_in_client(),
             )
             .await
         });
@@ -2709,6 +3790,7 @@ mod tests {
                 None,
                 crate::info::StatsContext::new("target/stats-test", 0, None),
                 BatchCommitterHandle::direct(),
+                stand_in_client(),
             )
             .await
         });
@@ -2788,6 +3870,7 @@ mod tests {
                 None,
                 crate::info::StatsContext::new("target/stats-test", 0, None),
                 BatchCommitterHandle::direct(),
+                stand_in_client(),
             )
             .await
         });
@@ -2888,6 +3971,7 @@ mod tests {
                 None,
                 crate::info::StatsContext::new("target/stats-test", 0, None),
                 BatchCommitterHandle::direct(),
+                stand_in_client(),
             )
             .await
         });
@@ -2959,6 +4043,7 @@ mod tests {
                 None,
                 crate::info::StatsContext::new("target/stats-test", 0, None),
                 BatchCommitterHandle::direct(),
+                stand_in_client(),
             )
             .await
         });
@@ -3271,6 +4356,7 @@ mod tests {
                     None,
                     stats.clone(),
                     BatchCommitterHandle::direct(),
+                    stand_in_client(),
                 )));
             }
             for handler in handlers {
@@ -3429,5 +4515,1044 @@ mod tests {
         shutdown_tx.send(true).unwrap();
         let _ = task.await;
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    fn words(parts: &[&str]) -> Vec<Bytes> {
+        parts
+            .iter()
+            .map(|part| Bytes::copy_from_slice(part.as_bytes()))
+            .collect()
+    }
+
+    /// What CLIENT LIST and CLIENT INFO look like before the wire encodes them.
+    fn verbatim(lines: &str) -> Frame {
+        Frame::VerbatimString {
+            format: Bytes::from_static(b"txt"),
+            data: Bytes::from(lines.to_string()),
+        }
+    }
+
+    /// The fields of a CLIENT LIST line.
+    fn fields(line: &str) -> BTreeMap<String, String> {
+        line.trim_end()
+            .split(' ')
+            .map(|field| {
+                let (name, value) = field.split_once('=').expect("name=value");
+                (name.to_string(), value.to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn client_subcommands_answer_like_redis() {
+        fn run(client: &ClientState, parts: &[&str]) -> Frame {
+            client_command(&words(parts), client)
+        }
+        let listed = ClientState::new(
+            Some(("10.0.0.7:7777".to_string(), "10.0.0.9:6379".to_string())),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let client = &listed;
+        let id = client.id();
+        assert!(id > 0, "a listed connection has an id");
+        let ok = Frame::simple_string("OK");
+
+        // The wrong shape of a subcommand is an arity error under the
+        // container's name; a subcommand there is not gets named back.
+        for (parts, expected) in [
+            (
+                vec!["CLIENT"],
+                "ERR wrong number of arguments for 'client' command",
+            ),
+            (
+                vec!["CLIENT", "FOO"],
+                "ERR Unknown subcommand or wrong number of arguments for 'FOO'. Try CLIENT HELP.",
+            ),
+            // Named back the way it was written.
+            (
+                vec!["CLIENT", "nosuch"],
+                "ERR Unknown subcommand or wrong number of arguments for 'nosuch'. Try CLIENT HELP.",
+            ),
+            (
+                vec!["CLIENT", "ID", "x"],
+                "ERR wrong number of arguments for 'client|id' command",
+            ),
+            (
+                vec!["CLIENT", "getname", "x"],
+                "ERR wrong number of arguments for 'client|getname' command",
+            ),
+            (
+                vec!["CLIENT", "SETNAME"],
+                "ERR wrong number of arguments for 'client|setname' command",
+            ),
+            (
+                vec!["CLIENT", "SETNAME", "a", "b"],
+                "ERR wrong number of arguments for 'client|setname' command",
+            ),
+            (
+                vec!["CLIENT", "SETINFO", "LIB-NAME"],
+                "ERR wrong number of arguments for 'client|setinfo' command",
+            ),
+            (
+                vec!["CLIENT", "INFO", "x"],
+                "ERR wrong number of arguments for 'client|info' command",
+            ),
+            (
+                vec!["CLIENT", "NO-EVICT"],
+                "ERR wrong number of arguments for 'client|no-evict' command",
+            ),
+            (
+                vec!["CLIENT", "NO-EVICT", "on", "x"],
+                "ERR wrong number of arguments for 'client|no-evict' command",
+            ),
+            (
+                vec!["CLIENT", "NO-TOUCH"],
+                "ERR wrong number of arguments for 'client|no-touch' command",
+            ),
+            (vec!["CLIENT", "NO-TOUCH", "bogus"], "ERR syntax error"),
+            (vec!["CLIENT", "NO-EVICT", "bogus"], "ERR syntax error"),
+            (
+                vec!["CLIENT", "UNPAUSE", "x"],
+                "ERR wrong number of arguments for 'client|unpause' command",
+            ),
+            (
+                vec!["CLIENT", "SETINFO", "FOO", "x"],
+                "ERR Unrecognized option 'FOO'",
+            ),
+            (
+                vec!["CLIENT", "SETINFO", "LIB-NAME", "a b"],
+                "ERR LIB-NAME cannot contain spaces, newlines or special characters.",
+            ),
+            (vec!["CLIENT", "SETNAME", "a b"], BAD_CLIENT_TEXT),
+            (vec!["CLIENT", "SETNAME", "a\tb"], BAD_CLIENT_TEXT),
+            (vec!["CLIENT", "SETNAME", "a\nb"], BAD_CLIENT_TEXT),
+            (vec!["CLIENT", "SETNAME", "a\u{0}b"], BAD_CLIENT_TEXT),
+            (vec!["CLIENT", "LIST", "x"], "ERR syntax error"),
+            (vec!["CLIENT", "LIST", "TYPE"], "ERR syntax error"),
+            (
+                vec!["CLIENT", "LIST", "TYPE", "bogus"],
+                "ERR Unknown client type 'bogus'",
+            ),
+            (vec!["CLIENT", "LIST", "ID"], "ERR syntax error"),
+            (vec!["CLIENT", "LIST", "ID", "x"], "ERR Invalid client ID"),
+            (
+                vec!["CLIENT", "LIST", "TYPE", "normal", "x"],
+                "ERR syntax error",
+            ),
+            (
+                vec!["CLIENT", "LIST", "ID", "1", "TYPE", "normal"],
+                // Every word after ID is an id.
+                "ERR Invalid client ID",
+            ),
+        ] {
+            assert_eq!(run(client, &parts), Frame::error(expected), "{parts:?}");
+        }
+
+        // A name is set, read back, and removed with an empty one.
+        assert_eq!(run(client, &["CLIENT", "ID"]), Frame::Integer(id as i64));
+        assert_eq!(run(client, &["CLIENT", "GETNAME"]), Frame::Null);
+        assert_eq!(run(client, &["CLIENT", "SETNAME", "named"]), ok);
+        assert_eq!(
+            run(client, &["CLIENT", "GETNAME"]),
+            Frame::bulk_string("named")
+        );
+        assert_eq!(run(client, &["CLIENT", "SETNAME", ""]), ok);
+        assert_eq!(run(client, &["CLIENT", "GETNAME"]), Frame::Null);
+
+        // The library fields are the client's to say, and an empty value
+        // clears one.
+        assert_eq!(
+            run(client, &["CLIENT", "SETINFO", "LIB-NAME", "redis-py"]),
+            ok
+        );
+        assert_eq!(run(client, &["CLIENT", "SETINFO", "lib-ver", "5.0.3"]), ok);
+        assert_eq!(run(client, &["CLIENT", "SETINFO", "LIB-NAME", ""]), ok);
+        assert_eq!(run(client, &["CLIENT", "UNPAUSE"]), ok);
+
+        // NO-EVICT and NO-TOUCH are switches, read on the connection.
+        for (subcommand, flag) in [
+            ("NO-EVICT", &client.no_evict),
+            ("NO-TOUCH", &client.no_touch),
+        ] {
+            assert!(!flag.load(Ordering::Relaxed));
+            assert_eq!(run(client, &["CLIENT", subcommand, "on"]), ok);
+            assert!(flag.load(Ordering::Relaxed));
+            assert_eq!(run(client, &["CLIENT", subcommand, "OFF"]), ok);
+            assert!(!flag.load(Ordering::Relaxed));
+        }
+
+        // CLIENT INFO is one line in the order Redis prints it, with the
+        // command it answers already in it.
+        client.note_command(
+            &crate::protocol::Request::Command(words(&["CLIENT", "INFO"])),
+            3,
+            true,
+        );
+        let line = match run(client, &["CLIENT", "INFO"]) {
+            Frame::VerbatimString { format, data } => {
+                assert_eq!(format.as_ref(), b"txt");
+                String::from_utf8(data.to_vec()).unwrap()
+            }
+            other => panic!("CLIENT INFO answers a verbatim string, got {other:?}"),
+        };
+        assert!(line.ends_with('\n'), "{line:?}");
+        let shown = fields(&line);
+        for (name, value) in [
+            ("id", id.to_string()),
+            ("addr", "10.0.0.7:7777".to_string()),
+            ("laddr", "10.0.0.9:6379".to_string()),
+            ("name", String::new()),
+            ("cmd", "client|info".to_string()),
+            ("resp", "3".to_string()),
+            ("flags", "x".to_string()),
+            ("multi", "0".to_string()),
+            ("lib-name", String::new()),
+            ("lib-ver", "5.0.3".to_string()),
+        ] {
+            assert_eq!(shown.get(name), Some(&value), "{name} in {line:?}");
+        }
+        assert!(
+            line.starts_with(&format!(
+                "id={id} addr=10.0.0.7:7777 laddr=10.0.0.9:6379 fd=-1 name= "
+            )),
+            "{line:?}"
+        );
+
+        // CLIENT LIST: by id in the order asked, a line per id that exists.
+        let listed = match run(
+            client,
+            &[
+                "CLIENT",
+                "LIST",
+                "ID",
+                &id.to_string(),
+                "999999",
+                &id.to_string(),
+            ],
+        ) {
+            Frame::VerbatimString { data, .. } => String::from_utf8(data.to_vec()).unwrap(),
+            other => panic!("CLIENT LIST answers a verbatim string, got {other:?}"),
+        };
+        assert_eq!(listed.lines().count(), 2, "{listed:?}");
+        assert!(listed.starts_with(&format!("id={id} addr=")), "{listed:?}");
+        assert_eq!(
+            run(client, &["CLIENT", "LIST", "ID", "999999"]),
+            verbatim("")
+        );
+        assert_eq!(run(client, &["CLIENT", "LIST", "ID", "0"]), verbatim(""));
+        // And whole, or by type: this connection is a normal one.
+        for parts in [
+            vec!["CLIENT", "LIST"],
+            vec!["CLIENT", "LIST", "TYPE", "NORMAL"],
+        ] {
+            let shown = match run(client, &parts) {
+                Frame::VerbatimString { data, .. } => String::from_utf8(data.to_vec()).unwrap(),
+                other => panic!("{parts:?} answers a verbatim string, got {other:?}"),
+            };
+            assert!(
+                shown
+                    .lines()
+                    .any(|line| line.starts_with(&format!("id={id} "))),
+                "{parts:?}: {shown:?}"
+            );
+        }
+        for kind in ["pubsub", "master", "replica"] {
+            let shown = match run(client, &["CLIENT", "LIST", "TYPE", kind]) {
+                Frame::VerbatimString { data, .. } => String::from_utf8(data.to_vec()).unwrap(),
+                other => panic!("CLIENT LIST TYPE {kind} answers a verbatim string, got {other:?}"),
+            };
+            assert!(
+                !shown.contains(&format!("id={id} ")),
+                "a normal connection is no {kind}: {shown:?}"
+            );
+        }
+    }
+
+    /// Whether CLIENT KILL reached a connection.
+    async fn told_to_close(client: &ClientState) -> bool {
+        timeout(Duration::from_millis(50), client.killed())
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn client_kill_names_connections_the_way_redis_does() {
+        fn run(client: &ClientState, parts: &[&str]) -> Frame {
+            client_command(&words(parts), client)
+        }
+        let stop = Arc::new(tokio::sync::Notify::new());
+        // Two connections from one address, as behind a port-forwarding
+        // proxy: only their local addresses tell them apart.
+        let one = ClientState::new(
+            Some(("10.0.0.1:1111".to_string(), "10.0.0.9:6379".to_string())),
+            Arc::clone(&stop),
+        );
+        let two = ClientState::new(
+            Some(("10.0.0.1:1111".to_string(), "10.0.0.9:6380".to_string())),
+            stop,
+        );
+        let (one_id, two_id) = (one.id().to_string(), two.id().to_string());
+        let ok = Frame::simple_string("OK");
+
+        // What CLIENT KILL will not take.
+        for (parts, expected) in [
+            (vec!["CLIENT", "KILL"], "ERR syntax error"),
+            // One bare word is the old form: an address nobody is at.
+            (vec!["CLIENT", "KILL", "ID"], "ERR No such client"),
+            (
+                vec!["CLIENT", "KILL", "ID", "x"],
+                "ERR client-id should be greater than 0",
+            ),
+            (
+                vec!["CLIENT", "KILL", "ID", "0"],
+                "ERR client-id should be greater than 0",
+            ),
+            (
+                vec!["CLIENT", "KILL", "ID", "-1"],
+                "ERR client-id should be greater than 0",
+            ),
+            (vec!["CLIENT", "KILL", "FOO", "bar"], "ERR syntax error"),
+            (
+                vec!["CLIENT", "KILL", "ID", "1", "TYPE"],
+                "ERR syntax error",
+            ),
+            (
+                vec!["CLIENT", "KILL", "SKIPME", "maybe"],
+                "ERR syntax error",
+            ),
+            (
+                vec!["CLIENT", "KILL", "TYPE", "bogus"],
+                "ERR Unknown client type 'bogus'",
+            ),
+            (
+                vec!["CLIENT", "KILL", "USER", "nobody"],
+                "ERR No such user 'nobody'",
+            ),
+            (
+                vec!["CLIENT", "KILL", "USER", "DEFAULT"],
+                "ERR No such user 'DEFAULT'",
+            ),
+            (
+                vec!["CLIENT", "KILL", "10.0.0.1:2222"],
+                "ERR No such client",
+            ),
+        ] {
+            assert_eq!(run(&one, &parts), Frame::error(expected), "{parts:?}");
+        }
+        assert!(!told_to_close(&one).await && !told_to_close(&two).await);
+
+        // One address on its own is the form the command began with: OK
+        // rather than a count, and the caller is fair game.
+        assert_eq!(run(&one, &["CLIENT", "KILL", "10.0.0.1:1111"]), ok);
+        assert!(told_to_close(&one).await);
+        assert!(told_to_close(&two).await);
+
+        // A filter form spares the caller unless SKIPME NO.
+        assert_eq!(
+            run(&one, &["CLIENT", "KILL", "ID", &one_id]),
+            Frame::Integer(0)
+        );
+        assert!(!told_to_close(&one).await);
+        assert_eq!(
+            run(&one, &["CLIENT", "KILL", "ID", &one_id, "SKIPME", "no"]),
+            Frame::Integer(1)
+        );
+        assert!(told_to_close(&one).await);
+        assert_eq!(
+            run(&one, &["CLIENT", "KILL", "ID", &two_id, "SKIPME", "yes"]),
+            Frame::Integer(1)
+        );
+        assert!(told_to_close(&two).await);
+
+        // Filters all have to hold: both addresses, an address and a type.
+        assert_eq!(
+            run(
+                &one,
+                &[
+                    "CLIENT",
+                    "KILL",
+                    "ADDR",
+                    "10.0.0.1:1111",
+                    "LADDR",
+                    "10.0.0.9:6380"
+                ]
+            ),
+            Frame::Integer(1)
+        );
+        assert!(told_to_close(&two).await);
+        assert_eq!(
+            run(
+                &one,
+                &[
+                    "CLIENT",
+                    "KILL",
+                    "ADDR",
+                    "10.0.0.1:1111",
+                    "LADDR",
+                    "10.0.0.9:1"
+                ]
+            ),
+            Frame::Integer(0)
+        );
+        assert!(!told_to_close(&two).await);
+        assert_eq!(
+            run(
+                &one,
+                &[
+                    "CLIENT",
+                    "KILL",
+                    "TYPE",
+                    "pubsub",
+                    "ADDR",
+                    "10.0.0.1:1111",
+                    "SKIPME",
+                    "no"
+                ]
+            ),
+            Frame::Integer(0)
+        );
+        assert_eq!(
+            run(
+                &one,
+                &[
+                    "CLIENT",
+                    "KILL",
+                    "USER",
+                    "default",
+                    "TYPE",
+                    "NORMAL",
+                    "LADDR",
+                    "10.0.0.9:6380"
+                ]
+            ),
+            Frame::Integer(1)
+        );
+        assert!(told_to_close(&two).await);
+
+        // A filter given twice: the last one is the one that counts.
+        assert_eq!(
+            run(&one, &["CLIENT", "KILL", "ID", &one_id, "ID", &two_id]),
+            Frame::Integer(1)
+        );
+        assert!(told_to_close(&two).await);
+        assert!(!told_to_close(&one).await);
+    }
+
+    /// A single node behind a few live connections.
+    struct Connected {
+        data_dir: std::path::PathBuf,
+        stats: crate::info::StatsContext,
+        streams: Vec<(TcpStream, FrameReader)>,
+        shutdown: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Connected {
+        async fn open(
+            name: &str,
+            count: usize,
+            stop_server: Option<Arc<tokio::sync::Notify>>,
+        ) -> Self {
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let config = Config {
+                client_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                raft_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                data_dir: unique_server_dir(name),
+                ..Config::default()
+            };
+            let listener = TcpListener::bind(config.client_addr).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let shutdown = Arc::new(shutdown_rx);
+            let serving_raft = Arc::new(
+                open_single_node(
+                    config.node_id,
+                    &config.data_dir,
+                    config.raft_addr.to_string(),
+                    None,
+                    10_000,
+                )
+                .await
+                .unwrap(),
+            );
+            let limits = config.protocol_limits();
+            let sentinel_context = SentinelContext::from_config(&config);
+            let stats = crate::info::StatsContext::new(&config.data_dir, 0, None);
+            let serving_stats = stats.clone();
+            let stop_server = stop_server.unwrap_or_else(|| Arc::new(tokio::sync::Notify::new()));
+            let task = tokio::spawn(async move {
+                let mut handlers = Vec::new();
+                for _ in 0..count {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let endpoints = stream
+                        .peer_addr()
+                        .ok()
+                        .zip(stream.local_addr().ok())
+                        .map(|(peer, local)| (peer.to_string(), local.to_string()));
+                    let client = ClientState::new(endpoints, Arc::clone(&stop_server));
+                    handlers.push(tokio::spawn(handle_raft_connection(
+                        stream,
+                        Arc::clone(&shutdown),
+                        Arc::clone(&serving_raft),
+                        limits,
+                        sentinel_context.clone(),
+                        None,
+                        None,
+                        serving_stats.clone(),
+                        BatchCommitterHandle::direct(),
+                        client,
+                    )));
+                }
+                for handler in handlers {
+                    let _ = handler.await;
+                }
+            });
+            let mut streams = Vec::new();
+            for _ in 0..count {
+                let stream = TcpStream::connect(addr).await.unwrap();
+                streams.push((stream, FrameReader::new()));
+            }
+            Self {
+                data_dir: config.data_dir,
+                stats,
+                streams,
+                shutdown: shutdown_tx,
+                task,
+            }
+        }
+
+        /// Send one command on a connection and read its reply.
+        async fn round(&mut self, connection: usize, parts: &[&[u8]]) -> Frame {
+            let (stream, frames) = &mut self.streams[connection];
+            stream.write_all(&encode_command(parts)).await.unwrap();
+            frames.next_frame(stream).await
+        }
+
+        async fn finish(self) {
+            // A connection that already ended took its receiver with it.
+            let _ = self.shutdown.send(true);
+            let _ = self.task.await;
+            let _ = std::fs::remove_dir_all(&self.data_dir);
+        }
+    }
+
+    /// Whether the server closed a connection: a read says EOF.
+    async fn closed(stream: &mut TcpStream) -> bool {
+        let mut byte = [0_u8; 1];
+        matches!(
+            timeout(Duration::from_secs(2), stream.read(&mut byte)).await,
+            Ok(Ok(0))
+        )
+    }
+
+    #[tokio::test]
+    async fn client_list_and_kill_reach_other_connections() {
+        let mut node = Connected::open("client-list-kill", 3, None).await;
+        let id = match node.round(0, &[b"CLIENT", b"ID"]).await {
+            Frame::Integer(id) => id,
+            other => panic!("CLIENT ID answers an integer, got {other:?}"),
+        };
+        assert!(id > 0, "a served connection is listed");
+        let id_text = id.to_string();
+        let ok = Frame::simple_string("OK");
+        assert_eq!(node.round(0, &[b"CLIENT", b"SETNAME", b"alpha"]).await, ok);
+
+        // One connection by id: its line, name and all, and nothing else.
+        let line = match node
+            .round(1, &[b"CLIENT", b"LIST", b"ID", id_text.as_bytes()])
+            .await
+        {
+            Frame::BulkString(data) => String::from_utf8(data.to_vec()).unwrap(),
+            other => panic!("CLIENT LIST answers a bulk string on RESP2, got {other:?}"),
+        };
+        assert!(
+            line.starts_with(&format!("id={id} addr=127.0.0.1:")),
+            "{line:?}"
+        );
+        assert!(line.contains(" name=alpha "), "{line:?}");
+        assert_eq!(line.matches("id=").count(), 1, "{line:?}");
+        let address = line
+            .split(' ')
+            .find_map(|field| field.strip_prefix("addr="))
+            .unwrap()
+            .to_string();
+        let listings: &[&[&[u8]]] = &[
+            &[b"CLIENT", b"LIST"],
+            &[b"CLIENT", b"LIST", b"TYPE", b"normal"],
+        ];
+        for parts in listings {
+            let shown = match node.round(1, parts).await {
+                Frame::BulkString(data) => String::from_utf8(data.to_vec()).unwrap(),
+                other => panic!("{parts:?} answers a bulk string, got {other:?}"),
+            };
+            assert!(
+                shown
+                    .lines()
+                    .any(|line| line.starts_with(&format!("id={id} "))),
+                "{parts:?}: {shown:?}"
+            );
+        }
+        assert_eq!(
+            node.round(1, &[b"CLIENT", b"LIST", b"ID", b"999999"]).await,
+            Frame::BulkString(Bytes::new())
+        );
+        assert_eq!(
+            node.round(1, &[b"CLIENT", b"LIST", b"TYPE", b"bogus"])
+                .await,
+            Frame::error("ERR Unknown client type 'bogus'")
+        );
+
+        // CLIENT KILL closes the named connection: it reads EOF, and it
+        // cannot be killed twice.
+        assert_eq!(
+            node.round(1, &[b"CLIENT", b"KILL", b"ADDR", address.as_bytes()])
+                .await,
+            Frame::Integer(1)
+        );
+        assert!(closed(&mut node.streams[0].0).await);
+        // Its task has barely returned by the time the far end reads EOF.
+        let spared = timeout(Duration::from_secs(2), async {
+            loop {
+                if node
+                    .round(1, &[b"CLIENT", b"KILL", b"ID", id_text.as_bytes()])
+                    .await
+                    == Frame::Integer(0)
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(spared.is_ok(), "a closed connection stops being listed");
+
+        // The old form by the caller's own address, and SKIPME NO.
+        let own = match node.round(1, &[b"CLIENT", b"INFO"]).await {
+            Frame::BulkString(data) => fields(std::str::from_utf8(&data).unwrap()),
+            other => panic!("CLIENT INFO answers a bulk string, got {other:?}"),
+        };
+        let own_id = own["id"].parse::<i64>().unwrap();
+        assert_ne!(own_id, id, "connections are told apart");
+        assert_eq!(
+            node.round(1, &[b"CLIENT", b"KILL", own["addr"].as_bytes()])
+                .await,
+            ok
+        );
+        assert!(closed(&mut node.streams[1].0).await);
+        let third = match node.round(2, &[b"CLIENT", b"ID"]).await {
+            Frame::Integer(id) => id,
+            other => panic!("CLIENT ID answers an integer, got {other:?}"),
+        };
+        assert_eq!(
+            node.round(
+                2,
+                &[
+                    b"CLIENT",
+                    b"KILL",
+                    b"ID",
+                    third.to_string().as_bytes(),
+                    b"SKIPME",
+                    b"no"
+                ]
+            )
+            .await,
+            Frame::Integer(1)
+        );
+        assert!(closed(&mut node.streams[2].0).await);
+        node.finish().await;
+    }
+
+    #[tokio::test]
+    async fn connection_commands_wait_inside_multi_and_run_at_exec() {
+        let mut node = Connected::open("multi-connection-commands", 1, None).await;
+        let ok = Frame::simple_string("OK");
+        let queued = Frame::simple_string("QUEUED");
+        let id = match node.round(0, &[b"CLIENT", b"ID"]).await {
+            Frame::Integer(id) => id,
+            other => panic!("CLIENT ID answers an integer, got {other:?}"),
+        };
+
+        // What only this connection or node answers is queued like the
+        // rest, and answers in its place.
+        assert_eq!(node.round(0, &[b"MULTI"]).await, ok);
+        let in_transaction: &[&[&[u8]]] = &[
+            &[b"PING"],
+            &[b"ECHO", b"hi"],
+            &[b"SELECT", b"0"],
+            &[b"TIME"],
+            &[b"CLIENT", b"ID"],
+            &[b"CLIENT", b"SETNAME", b"queued"],
+            &[b"INFO"],
+            &[b"CONFIG", b"GET", b"save"],
+            &[b"SET", b"k", b"v"],
+            &[b"GET", b"k"],
+            &[b"LASTSAVE"],
+            &[b"DBSIZE"],
+        ];
+        for parts in in_transaction {
+            assert_eq!(node.round(0, parts).await, queued, "{parts:?}");
+        }
+        let replies = match node.round(0, &[b"EXEC"]).await {
+            Frame::Array(replies) => replies,
+            other => panic!("EXEC answers an array, got {other:?}"),
+        };
+        assert_eq!(replies.len(), 12, "{replies:?}");
+        assert_eq!(replies[0], Frame::simple_string("PONG"));
+        assert_eq!(replies[1], Frame::bulk_string("hi"));
+        assert_eq!(replies[2], ok);
+        match &replies[3] {
+            Frame::Array(time) => {
+                assert_eq!(time.len(), 2);
+                for part in time {
+                    match part {
+                        Frame::BulkString(digits) => {
+                            assert!(!digits.is_empty() && digits.iter().all(u8::is_ascii_digit))
+                        }
+                        other => panic!("TIME answers strings, got {other:?}"),
+                    }
+                }
+            }
+            other => panic!("TIME answers an array, got {other:?}"),
+        }
+        assert_eq!(replies[4], Frame::Integer(id));
+        assert_eq!(replies[5], ok);
+        match &replies[6] {
+            Frame::BulkString(info) => assert!(info.starts_with(b"# Health")),
+            other => panic!("INFO answers a bulk string, got {other:?}"),
+        }
+        assert_eq!(
+            replies[7],
+            Frame::Array(vec![Frame::bulk_string("save"), Frame::bulk_string("")])
+        );
+        assert_eq!(replies[8], ok);
+        assert_eq!(replies[9], Frame::bulk_string("v"));
+        assert!(matches!(replies[10], Frame::Integer(_)));
+        assert!(matches!(replies[11], Frame::Integer(1)));
+        assert_eq!(
+            node.round(0, &[b"CLIENT", b"GETNAME"]).await,
+            Frame::bulk_string("queued"),
+            "the name arrives with EXEC, not before"
+        );
+
+        // A discarded transaction never ran them.
+        assert_eq!(node.round(0, &[b"MULTI"]).await, ok);
+        assert_eq!(
+            node.round(0, &[b"CLIENT", b"SETNAME", b"later"]).await,
+            queued
+        );
+        assert_eq!(node.round(0, &[b"DISCARD"]).await, ok);
+        assert_eq!(
+            node.round(0, &[b"CLIENT", b"GETNAME"]).await,
+            Frame::bulk_string("queued")
+        );
+
+        // The wrong shape is reported when queued and dooms the transaction.
+        let aborted = Frame::error("EXECABORT Transaction discarded because previous errors.");
+        let wrong_shape: &[(&[&[u8]], &str)] = &[
+            (
+                &[b"CLIENT", b"ID", b"x"],
+                "ERR wrong number of arguments for 'client|id' command",
+            ),
+            (
+                &[b"CLIENT", b"KILL"],
+                "ERR wrong number of arguments for 'client|kill' command",
+            ),
+            (&[b"BGSAVE", b"x"], "ERR syntax error"),
+            (
+                &[b"LASTSAVE", b"x"],
+                "ERR wrong number of arguments for 'lastsave' command",
+            ),
+            (
+                &[b"TIME", b"x"],
+                "ERR wrong number of arguments for 'time' command",
+            ),
+            (&[b"CLIENT", b"SETNAME", b"a b"], BAD_CLIENT_TEXT),
+        ];
+        for (parts, expected) in wrong_shape {
+            assert_eq!(node.round(0, &[b"MULTI"]).await, ok);
+            assert_eq!(
+                node.round(0, parts).await,
+                Frame::error(*expected),
+                "{parts:?}"
+            );
+            assert_eq!(node.round(0, &[b"EXEC"]).await, aborted, "{parts:?}");
+        }
+
+        // A synchronous save and a shutdown have no place in a transaction.
+        let not_in_a_transaction: &[&[&[u8]]] = &[&[b"SAVE"], &[b"SHUTDOWN", b"NOSAVE"]];
+        for parts in not_in_a_transaction {
+            assert_eq!(node.round(0, &[b"MULTI"]).await, ok);
+            assert_eq!(
+                node.round(0, parts).await,
+                Frame::error("ERR Command not allowed inside a transaction"),
+                "{parts:?}"
+            );
+            assert_eq!(node.round(0, &[b"EXEC"]).await, aborted);
+        }
+        assert_eq!(
+            node.round(0, &[b"PING"]).await,
+            Frame::simple_string("PONG")
+        );
+
+        // AUTH and HELLO are queued like the rest, and answer at EXEC.
+        assert_eq!(node.round(0, &[b"MULTI"]).await, ok);
+        assert_eq!(node.round(0, &[b"AUTH", b"default", b"x"]).await, queued);
+        assert_eq!(node.round(0, &[b"PING"]).await, queued);
+        assert_eq!(
+            node.round(0, &[b"EXEC"]).await,
+            Frame::Array(vec![
+                Frame::simple_string("OK"),
+                Frame::simple_string("PONG")
+            ])
+        );
+        assert_eq!(node.round(0, &[b"MULTI"]).await, ok);
+        assert_eq!(node.round(0, &[b"HELLO", b"2"]).await, queued);
+        assert_eq!(node.round(0, &[b"PING"]).await, queued);
+        let replies = match node.round(0, &[b"EXEC"]).await {
+            Frame::Array(replies) => replies,
+            other => panic!("EXEC answers an array, got {other:?}"),
+        };
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert!(matches!(&replies[0], Frame::Array(reply) if reply.len() == 14));
+        assert_eq!(replies[1], Frame::simple_string("PONG"));
+        assert_eq!(node.round(0, &[b"MULTI"]).await, ok);
+        assert_eq!(
+            node.round(0, &[b"AUTH"]).await,
+            Frame::error("ERR wrong number of arguments for 'auth' command")
+        );
+        assert_eq!(node.round(0, &[b"EXEC"]).await, aborted);
+
+        // RESET closes the transaction wherever it stands, and leaves a
+        // fresh connection: RESP2, no name, nothing queued.
+        assert_eq!(node.round(0, &[b"CLIENT", b"SETNAME", b"keep"]).await, ok);
+        assert_eq!(node.round(0, &[b"MULTI"]).await, ok);
+        assert_eq!(node.round(0, &[b"SET", b"reset-key", b"1"]).await, queued);
+        assert_eq!(
+            node.round(0, &[b"RESET"]).await,
+            Frame::simple_string("RESET")
+        );
+        assert_eq!(
+            node.round(0, &[b"EXEC"]).await,
+            Frame::error("ERR EXEC without MULTI")
+        );
+        assert_eq!(
+            node.round(0, &[b"EXISTS", b"reset-key"]).await,
+            Frame::Integer(0)
+        );
+        assert_eq!(node.round(0, &[b"CLIENT", b"GETNAME"]).await, Frame::Null);
+        assert_eq!(
+            node.round(0, &[b"RESET", b"x"]).await,
+            Frame::error("ERR wrong number of arguments for 'reset' command")
+        );
+        assert_eq!(
+            node.round(0, &[b"RESET"]).await,
+            Frame::simple_string("RESET")
+        );
+
+        // RESP3 goes with the rest: a missing key is the RESP2 null again.
+        let (stream, _) = &mut node.streams[0];
+        stream
+            .write_all(b"*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n")
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        read_until(stream, &mut raw, b"*0\r\n", Duration::from_secs(2)).await;
+        assert!(raw.starts_with(b"%7\r\n"), "{raw:?}");
+        stream.write_all(b"*1\r\n$5\r\nRESET\r\n").await.unwrap();
+        let mut raw = Vec::new();
+        read_until(stream, &mut raw, b"+RESET\r\n", Duration::from_secs(2)).await;
+        stream
+            .write_all(&encode_command(&[b"GET", b"missing"]))
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        read_until(stream, &mut raw, b"$-1\r\n", Duration::from_secs(2)).await;
+        // QUIT does not wait for EXEC: it closes the connection where it
+        // stands.
+        stream
+            .write_all(&encode_command(&[b"MULTI"]))
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        read_until(stream, &mut raw, b"+OK\r\n", Duration::from_secs(2)).await;
+        stream.write_all(&encode_command(&[b"QUIT"])).await.unwrap();
+        let mut raw = Vec::new();
+        read_until(stream, &mut raw, b"+OK\r\n", Duration::from_secs(2)).await;
+        assert!(closed(stream).await);
+        node.finish().await;
+    }
+
+    #[tokio::test]
+    async fn select_and_time_read_their_arguments_like_redis() {
+        let mut node = Connected::open("select-time", 1, None).await;
+        assert_eq!(
+            node.round(0, &[b"SELECT", b"0"]).await,
+            Frame::simple_string("OK")
+        );
+        assert_eq!(
+            node.round(0, &[b"SELECT", b"00"]).await,
+            Frame::error("ERR value is not an integer or out of range")
+        );
+        assert_eq!(
+            node.round(0, &[b"SELECT", b"+0"]).await,
+            Frame::error("ERR value is not an integer or out of range")
+        );
+        assert_eq!(
+            node.round(0, &[b"SELECT", b"2147483648"]).await,
+            Frame::error("ERR value is not an integer or out of range")
+        );
+        // A negative index is an index: there is no database -1 either.
+        // Minus zero is still zero.
+        assert_eq!(
+            node.round(0, &[b"SELECT", b"-0"]).await,
+            Frame::simple_string("OK")
+        );
+        for index in ["-1", "1"] {
+            assert_eq!(
+                node.round(0, &[b"SELECT", index.as_bytes()]).await,
+                Frame::error("ERR DB index is out of range"),
+                "{index}"
+            );
+        }
+        assert_eq!(
+            node.round(0, &[b"SELECT"]).await,
+            Frame::error("ERR wrong number of arguments for 'select' command")
+        );
+        assert_eq!(
+            node.round(0, &[b"SELECT", b"0", b"1"]).await,
+            Frame::error("ERR wrong number of arguments for 'select' command")
+        );
+        assert_eq!(
+            node.round(0, &[b"TIME", b"x"]).await,
+            Frame::error("ERR wrong number of arguments for 'time' command")
+        );
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        match node.round(0, &[b"TIME"]).await {
+            Frame::Array(parts) => {
+                assert_eq!(parts.len(), 2);
+                let Frame::BulkString(seconds) = &parts[0] else {
+                    panic!("{parts:?}")
+                };
+                let seconds: u64 = std::str::from_utf8(seconds).unwrap().parse().unwrap();
+                assert!(seconds >= before, "{seconds} before {before}");
+                let Frame::BulkString(micros) = &parts[1] else {
+                    panic!("{parts:?}")
+                };
+                let micros: u32 = std::str::from_utf8(micros).unwrap().parse().unwrap();
+                assert!(micros < 1_000_000);
+            }
+            other => panic!("TIME answers an array, got {other:?}"),
+        }
+        node.finish().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_the_connection_and_stops_the_server() {
+        // Case and flags do not matter: what SHUTDOWN takes, it takes.
+        let taken: &[&[&[u8]]] = &[
+            &[b"SHUTDOWN"],
+            &[b"shutdown", b"save"],
+            &[b"SHUTDOWN", b"NOW", b"NOSAVE"],
+        ];
+        for parts in taken {
+            let stop_server = Arc::new(tokio::sync::Notify::new());
+            let mut node = Connected::open("shutdown", 1, Some(Arc::clone(&stop_server))).await;
+            assert_eq!(
+                node.round(0, &[b"SHUTDOWN", b"FOO"]).await,
+                Frame::error("ERR syntax error")
+            );
+            assert_eq!(
+                node.round(0, &[b"SHUTDOWN", b"NOSAVE", b"SAVE"]).await,
+                Frame::error("ERR syntax error")
+            );
+            assert_eq!(
+                node.round(0, &[b"SHUTDOWN", b"ABORT"]).await,
+                Frame::error("ERR No shutdown in progress.")
+            );
+            assert!(
+                timeout(Duration::from_millis(50), stop_server.notified())
+                    .await
+                    .is_err(),
+                "{parts:?}: a refused SHUTDOWN stops nothing"
+            );
+            // No reply: the connection ends and the server is told to stop.
+            let (stream, _) = &mut node.streams[0];
+            stream.write_all(&encode_command(parts)).await.unwrap();
+            assert!(
+                timeout(Duration::from_secs(2), stop_server.notified())
+                    .await
+                    .is_ok(),
+                "{parts:?}"
+            );
+            assert!(closed(&mut node.streams[0].0).await, "{parts:?}");
+            node.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn save_writes_a_snapshot_and_lastsave_reports_it() {
+        let mut node = Connected::open("save-lastsave", 1, None).await;
+        let ok = Frame::simple_string("OK");
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert_eq!(
+            node.round(0, &[b"LASTSAVE"]).await,
+            Frame::Integer(0),
+            "a node that never saved"
+        );
+        assert_eq!(
+            node.round(0, &[b"SAVE", b"x"]).await,
+            Frame::error("ERR wrong number of arguments for 'save' command")
+        );
+        assert_eq!(node.round(0, &[b"SAVE"]).await, ok);
+        let saved = match node.round(0, &[b"LASTSAVE"]).await {
+            Frame::Integer(seconds) => seconds,
+            other => panic!("LASTSAVE answers an integer, got {other:?}"),
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!(
+            saved >= before && saved <= now,
+            "saved at {saved}, now {now}"
+        );
+        assert_eq!(saved, crate::raft::last_snapshot_seconds(&node.data_dir));
+        assert!(
+            std::fs::metadata(node.data_dir.join("raft").join("snapshot"))
+                .unwrap()
+                .len()
+                > 0,
+            "the snapshot is on disk before SAVE answers"
+        );
+
+        // BGSAVE answers at once and writes behind the reply; one save runs
+        // at a time.
+        assert_eq!(
+            node.round(0, &[b"BGSAVE", b"x"]).await,
+            Frame::error("ERR syntax error")
+        );
+        assert_eq!(
+            node.round(0, &[b"BGSAVE", b"schedule"]).await,
+            Frame::simple_string("Background saving started")
+        );
+        let saving = Arc::clone(&node.stats.saving);
+        timeout(Duration::from_secs(5), async {
+            while saving.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(node.round(0, &[b"SAVE"]).await, ok);
+        assert_eq!(
+            node.round(0, &[b"LASTSAVE", b"x"]).await,
+            Frame::error("ERR wrong number of arguments for 'lastsave' command")
+        );
+        assert!(crate::raft::last_snapshot_seconds(&node.data_dir) >= saved);
+        node.finish().await;
     }
 }
