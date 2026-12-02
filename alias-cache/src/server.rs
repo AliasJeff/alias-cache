@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 #[cfg(test)]
 use crate::node_state::{NodeState, SharedNodeState};
-use crate::protocol::{Decoder, Frame, Request, RespVersion, command_from_frame};
+use crate::protocol::{Decoder, Frame, Request, RespVersion, command_from_frame, integer};
 use crate::raft::{
     BatchCommitterHandle, ClientBatchOutcome, ClientRequestOutcome, RaftHandle, client_batch_fits,
     current_time_millis, enable_raft_runtime, execute_client_request_with_id,
@@ -745,24 +745,6 @@ fn shutdown_command(arguments: &[Bytes], client: &ClientState) -> Frame {
     Frame::Null
 }
 
-/// An integer the way Redis reads one: an optional minus, then digits, no
-/// leading zero and nothing else. `03` and `+3` are strings.
-fn integer(value: &[u8]) -> Option<i64> {
-    let digits = value.strip_prefix(b"-").unwrap_or(value);
-    if digits.is_empty()
-        || !digits.iter().all(u8::is_ascii_digit)
-        || (digits.len() > 1 && digits[0] == b'0')
-    {
-        return None;
-    }
-    let magnitude = std::str::from_utf8(digits).ok()?.parse::<u64>().ok()?;
-    if digits.len() < value.len() {
-        i64::try_from(-(magnitude as i128)).ok()
-    } else {
-        i64::try_from(magnitude).ok()
-    }
-}
-
 /// Text a client may put on its own line in CLIENT LIST: printable ASCII
 /// and no space, so the line still splits by fields.
 fn plain_client_text(value: &[u8]) -> bool {
@@ -1466,6 +1448,34 @@ enum Queued {
     /// A command only this connection or this node can answer. It runs at
     /// EXEC, where Redis runs it, in its place in the reply.
     Local(crate::protocol::Request),
+    /// EVAL, EVALSHA or SCRIPT. It runs at EXEC in its place too, on the
+    /// same view of the state as every command queued with it.
+    Script(crate::protocol::Request),
+}
+
+fn is_script_command(command: &[u8]) -> bool {
+    command.eq_ignore_ascii_case(b"EVAL")
+        || command.eq_ignore_ascii_case(b"EVALSHA")
+        || command.eq_ignore_ascii_case(b"SCRIPT")
+}
+
+/// What Redis looks at when it queues a script command: the count of the
+/// arguments. Whether the script compiles, or is there at all, is EXEC's
+/// business.
+fn check_script_shape(request: &crate::protocol::Request) -> std::result::Result<(), Frame> {
+    let crate::protocol::Request::Command(arguments) = request;
+    let name = match arguments.first().map(|name| name.as_ref()) {
+        Some(command) if command.eq_ignore_ascii_case(b"SCRIPT") => "script",
+        Some(command) if command.eq_ignore_ascii_case(b"EVALSHA") => "evalsha",
+        _ => "eval",
+    };
+    let least = if name == "script" { 2 } else { 3 };
+    if arguments.len() < least {
+        return Err(Frame::error(format!(
+            "ERR wrong number of arguments for '{name}' command"
+        )));
+    }
+    Ok(())
 }
 
 /// What the ordered path answers for this node alone, besides the
@@ -1679,6 +1689,24 @@ async fn handle_transaction_command(
                 !matches!(queued, Queued::Replicated(request) if request.command_name() == b"UNWATCH")
             })
             .collect();
+        if queued
+            .iter()
+            .any(|queued| matches!(queued, Queued::Script(_)))
+        {
+            return exec_with_scripts(
+                raft,
+                client,
+                queued,
+                expectations,
+                sentinel_context,
+                stats,
+                resp_version,
+                authenticated,
+                configured_password,
+                tls_connector,
+            )
+            .await;
+        }
         // Each reply's place in the answer, and what fills it.
         let mut replies = vec![Frame::Null; queued.len()];
         let (mut requests, mut replicated_at, mut locals) = (Vec::new(), Vec::new(), Vec::new());
@@ -1688,6 +1716,8 @@ async fn handle_transaction_command(
                     requests.push(request);
                     replicated_at.push(position);
                 }
+                // A queue with a script in it took the path above.
+                Queued::Script(_) => unreachable!("a script in the queue ran the plain path"),
                 Queued::Local(request) => locals.push((position, request)),
             }
         }
@@ -1733,15 +1763,13 @@ async fn handle_transaction_command(
         if command.is_some_and(|command| command.eq_ignore_ascii_case(b"WATCH")) {
             return Frame::error("ERR WATCH inside MULTI is not allowed");
         }
-        if command.is_some_and(|command| {
-            command.eq_ignore_ascii_case(b"EVAL")
-                || command.eq_ignore_ascii_case(b"EVALSHA")
-                || command.eq_ignore_ascii_case(b"SCRIPT")
-        }) {
-            // Scripts run on the leader before the entry is proposed; they
-            // cannot run inside apply like a queued command.
-            transaction.dirty = true;
-            return Frame::error("ERR script commands are not supported inside MULTI");
+        if command.is_some_and(is_script_command) {
+            if let Err(response) = check_script_shape(&request) {
+                transaction.dirty = true;
+                return response;
+            }
+            transaction.queue.push(Queued::Script(request));
+            return Frame::simple_string("QUEUED");
         }
         if transaction.queue.len() >= 1_024 {
             return Frame::error("ERR transaction command limit exceeded");
@@ -1777,25 +1805,8 @@ async fn handle_transaction_command(
         watched.clear();
         return Frame::simple_string("OK");
     }
-    if command.is_some_and(|command| command.eq_ignore_ascii_case(b"EVALSHA")) {
-        // EVALSHA source lookup is out of scope for the first version; the
-        // stable error matches Redis so clients fall back to EVAL.
-        return Frame::error("NOSCRIPT No matching script. Please use EVAL.");
-    }
-    if command.is_some_and(|command| command.eq_ignore_ascii_case(b"SCRIPT")) {
-        return Frame::error("ERR SCRIPT is not supported; use EVAL directly");
-    }
-    if command.is_some_and(|command| command.eq_ignore_ascii_case(b"EVAL")) {
-        if arguments.len() < 3 {
-            return Frame::error("ERR wrong number of arguments for 'eval' command");
-        }
-        let (source, keys, args) = match crate::lua::parse_eval_arguments(arguments) {
-            Ok(parts) => parts,
-            Err(message) => return Frame::error(message),
-        };
-        return crate::lua::eval_on_leader(raft, source, &keys, &args)
-            .await
-            .unwrap_or_else(Frame::error);
+    if command.is_some_and(is_script_command) {
+        return script_command(raft, stats, tls_connector, request.clone(), resp_version).await;
     }
     if command.is_some_and(|command| command.eq_ignore_ascii_case(b"WATCH")) {
         if arguments.len() < 2 {
@@ -1816,6 +1827,132 @@ async fn handle_transaction_command(
         };
     }
     execute_client_command_with_tls(raft, request, tls_connector).await
+}
+
+/// An EXEC with a script in the queue. Redis runs the queue in order, so
+/// the plain commands and the scripts all run on one view of the state: a
+/// command sees what the script before it did, and the other way round.
+#[allow(clippy::too_many_arguments)]
+async fn exec_with_scripts(
+    raft: &RaftHandle,
+    client: &ClientState,
+    queued: Vec<Queued>,
+    expectations: BTreeMap<Bytes, Option<u64>>,
+    sentinel_context: &SentinelContext,
+    stats: &crate::info::StatsContext,
+    resp_version: &mut RespVersion,
+    authenticated: &mut bool,
+    configured_password: Option<&[u8]>,
+    tls_connector: Option<TlsConnector>,
+) -> Frame {
+    let (mut steps, mut locals) = (Vec::with_capacity(queued.len()), Vec::new());
+    for (position, queued) in queued.into_iter().enumerate() {
+        match queued {
+            Queued::Script(request) => {
+                let crate::protocol::Request::Command(arguments) = &request;
+                let step = if arguments[0].eq_ignore_ascii_case(b"SCRIPT") {
+                    crate::lua::ScriptStep::Cache(arguments[1..].to_vec())
+                } else {
+                    match crate::lua::eval_step(arguments) {
+                        Ok((_, step)) => step,
+                        // Not even a script the leader could run: the
+                        // answer is this, in its place.
+                        Err(frame) => crate::lua::ScriptStep::Failed(frame),
+                    }
+                };
+                steps.push(step);
+            }
+            Queued::Replicated(request) => steps.push(crate::lua::ScriptStep::Command(request)),
+            Queued::Local(request) => locals.push((position, request)),
+        }
+    }
+    let plan = crate::lua::ScriptPlan {
+        request_id: new_client_request_id(),
+        steps,
+        multi: true,
+        proto: if *resp_version == RespVersion::Resp3 {
+            3
+        } else {
+            2
+        },
+        watch_expectations: expectations.into_iter().collect(),
+    };
+    let mut replies = match run_script_plan(raft, stats, tls_connector, plan).await {
+        Frame::Array(replies) => replies,
+        frame => return frame,
+    };
+    // The node's own commands run once everything else is in the log, in
+    // the place they were queued.
+    for (position, request) in locals {
+        let reply = local_command(
+            raft,
+            client,
+            &request,
+            sentinel_context,
+            stats,
+            resp_version,
+            authenticated,
+            configured_password,
+        )
+        .await
+        .unwrap_or_else(|| {
+            Frame::error(format!(
+                "ERR unknown command '{}'",
+                String::from_utf8_lossy(request.command_name())
+            ))
+        });
+        replies.insert(position, reply);
+    }
+    Frame::Array(replies)
+}
+
+/// EVAL, EVALSHA and SCRIPT outside a MULTI. SCRIPT is this node's own
+/// business; a script runs where it can be lined up with the log.
+async fn script_command(
+    raft: &RaftHandle,
+    stats: &crate::info::StatsContext,
+    tls_connector: Option<TlsConnector>,
+    request: crate::protocol::Request,
+    resp_version: &RespVersion,
+) -> Frame {
+    let crate::protocol::Request::Command(arguments) = &request;
+    if arguments[0].eq_ignore_ascii_case(b"SCRIPT") {
+        return crate::lua::script_command(arguments[1..].to_vec()).await;
+    }
+    let step = match crate::lua::eval_step(arguments) {
+        Ok((_, step)) => step,
+        Err(frame) => return frame,
+    };
+    let plan = crate::lua::ScriptPlan {
+        request_id: new_client_request_id(),
+        steps: vec![step],
+        multi: false,
+        proto: if *resp_version == RespVersion::Resp3 {
+            3
+        } else {
+            2
+        },
+        watch_expectations: Vec::new(),
+    };
+    run_script_plan(raft, stats, tls_connector, plan).await
+}
+
+async fn run_script_plan(
+    raft: &RaftHandle,
+    stats: &crate::info::StatsContext,
+    tls_connector: Option<TlsConnector>,
+    plan: crate::lua::ScriptPlan,
+) -> Frame {
+    match crate::lua::run(raft, Some(stats), plan.clone()).await {
+        Ok(crate::lua::ScriptOutcome::Applied(frame)) => frame,
+        Ok(crate::lua::ScriptOutcome::Redirect(address)) => {
+            match crate::raft::send_script_request(&address, plan, tls_connector).await {
+                Ok(frame) => frame,
+                Err(error) => crate::protocol::error_frame(error),
+            }
+        }
+        Err(message) => Frame::error(message),
+    }
 }
 
 async fn execute_transaction_with_tls(
@@ -4488,16 +4625,51 @@ stand_in_client(),
             Frame::bulk_string("mine")
         );
 
-        // Scripts cannot be queued, control commands take no arguments,
-        // and an empty queue answers with an empty array.
+        // A script is queued like any command and runs at EXEC in its
+        // place, on the same state as the commands queued with it. Too few
+        // arguments is caught when it is queued.
         assert_eq!(round(&mut client, &mut frames, &[b"MULTI"]).await, ok());
         assert_eq!(
-            round(&mut client, &mut frames, &[b"EVAL", b"return 1", b"0"]).await,
-            Frame::error("ERR script commands are not supported inside MULTI")
+            round(&mut client, &mut frames, &[b"EVAL", b"return 1"]).await,
+            Frame::error("ERR wrong number of arguments for 'eval' command")
         );
         assert_eq!(
             round(&mut client, &mut frames, &[b"EXEC"]).await,
             Frame::error("EXECABORT Transaction discarded because of previous errors.")
+        );
+        assert_eq!(round(&mut client, &mut frames, &[b"MULTI"]).await, ok());
+        let returns: &[&[u8]] = &[b"EVAL", b"return {true, false, 1 + 1}", b"0"];
+        assert_eq!(round(&mut client, &mut frames, returns).await, queued);
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"SET", b"k", b"from a command"]).await,
+            queued
+        );
+        let writes: &[&[u8]] = &[
+            b"EVAL",
+            b"redis.call('SET', KEYS[1], 'from a script') return redis.call('GET', KEYS[1])",
+            b"1",
+            b"j",
+        ];
+        assert_eq!(round(&mut client, &mut frames, writes).await, queued);
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"GET", b"j"]).await,
+            queued
+        );
+        let unknown: &[&[u8]] = &[b"EVALSHA", b"nope", b"0"];
+        assert_eq!(round(&mut client, &mut frames, unknown).await, queued);
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"EXEC"]).await,
+            Frame::Array(vec![
+                Frame::Array(vec![Frame::Integer(1), Frame::Null, Frame::Integer(2)]),
+                ok(),
+                Frame::bulk_string("from a script"),
+                Frame::bulk_string("from a script"),
+                Frame::error("NOSCRIPT No matching script. Please use EVAL."),
+            ])
+        );
+        assert_eq!(
+            round(&mut client, &mut frames, &[b"GET", b"k"]).await,
+            Frame::bulk_string("from a command")
         );
         assert_eq!(
             round(&mut client, &mut frames, &[b"MULTI", b"x"]).await,
@@ -5161,7 +5333,262 @@ stand_in_client(),
     }
 
     #[tokio::test]
+    async fn scripts_answer_like_redis_scripts_on_the_wire() {
+        let _turn = crate::lua::take_turns().await;
+        let mut node = Connected::open("scripts-on-the-wire", 1, None).await;
+        let ok = Frame::simple_string("OK");
+        let bulk = Frame::bulk_string;
+
+        // What a script returns, in the client's protocol.
+        let both: &[&[u8]] = &[
+            b"EVAL",
+            b"return {true, false, 2.5, 'x', KEYS[1], ARGV[1]}",
+            b"1",
+            b"k",
+            b"a",
+        ];
+        assert_eq!(
+            node.round(0, both).await,
+            Frame::Array(vec![
+                Frame::Integer(1),
+                Frame::Null,
+                Frame::Integer(2),
+                bulk("x"),
+                bulk("k"),
+                bulk("a"),
+            ])
+        );
+
+        // A script reads what is there and what it wrote, and what it wrote
+        // is there afterwards.
+        let counter: &[&[u8]] = &[
+            b"EVAL",
+            b"redis.call('INCR', KEYS[1]) return redis.call('GET', KEYS[1])",
+            b"1",
+            b"hits",
+        ];
+        assert_eq!(node.round(0, &[b"SET", b"hits", b"41"]).await, ok);
+        assert_eq!(node.round(0, counter).await, bulk("42"));
+        assert_eq!(node.round(0, &[b"GET", b"hits"]).await, bulk("42"));
+
+        // SCRIPT LOAD, then EVALSHA by the name it gave.
+        let sha = match node.round(0, &[b"SCRIPT", b"LOAD", b"return 42"]).await {
+            Frame::BulkString(sha) => sha,
+            other => panic!("SCRIPT LOAD answers a bulk string, got {other:?}"),
+        };
+        assert_eq!(sha, "1fa00e76656cc152ad327c13fe365858fd7be306");
+        let by_name: &[&[u8]] = &[b"EVALSHA", &sha, b"0"];
+        assert_eq!(node.round(0, by_name).await, Frame::Integer(42));
+        let noscript = Frame::error("NOSCRIPT No matching script. Please use EVAL.");
+        assert_eq!(node.round(0, &[b"EVALSHA", b"nope", b"0"]).await, noscript);
+        let present: &[&[u8]] = &[b"SCRIPT", b"EXISTS", &sha, b"nope"];
+        assert_eq!(
+            node.round(0, present).await,
+            Frame::Array(vec![Frame::Integer(1), Frame::Integer(0)])
+        );
+        assert_eq!(node.round(0, &[b"SCRIPT", b"FLUSH"]).await, ok);
+        assert_eq!(node.round(0, by_name).await, noscript);
+        let debug: &[&[u8]] = &[b"SCRIPT", b"DEBUG", b"bogus"];
+        assert_eq!(
+            node.round(0, debug).await,
+            Frame::error("ERR Use SCRIPT DEBUG YES/SYNC/NO")
+        );
+        let no_script: &[&[u8]] = &[b"SCRIPT"];
+        assert_eq!(
+            node.round(0, no_script).await,
+            Frame::error("ERR wrong number of arguments for 'script' command")
+        );
+
+        // The answers to what will not run.
+        let compile: &[&[u8]] = &[b"EVAL", b"return 1 +", b"0"];
+        assert_eq!(
+            node.round(0, compile).await,
+            Frame::error(
+                "ERR Error compiling script (new function): user_script:1: unexpected symbol near '<eof>'"
+            )
+        );
+        let boom: &[&[u8]] = &[b"EVAL", b"error('boom')", b"0"];
+        assert_eq!(
+            node.round(0, boom).await,
+            Frame::error(format!(
+                "ERR Error running script (call to f_{}): @user_script:1: user_script:1: boom",
+                crate::lua::script_name(b"error('boom')")
+            ))
+        );
+        let config: &[&[u8]] = &[b"EVAL", b"return redis.call('CONFIG', 'GET', 'save')", b"0"];
+        assert_eq!(
+            node.round(0, config).await,
+            Frame::error(format!(
+                "ERR Error running script (call to f_{}): @user_script:1: @user_script: 1: This Redis command is not allowed from scripts",
+                crate::lua::script_name(b"return redis.call('CONFIG', 'GET', 'save')")
+            ))
+        );
+        let one: &[&[u8]] = &[b"EVAL", b"return 1"];
+        assert_eq!(
+            node.round(0, one).await,
+            Frame::error("ERR wrong number of arguments for 'eval' command")
+        );
+        let not_a_number: &[&[u8]] = &[b"EVAL", b"return 1", b"x"];
+        assert_eq!(
+            node.round(0, not_a_number).await,
+            Frame::error("ERR value is not an integer or out of range")
+        );
+        let negative: &[&[u8]] = &[b"EVAL", b"return 1", b"-1"];
+        assert_eq!(
+            node.round(0, negative).await,
+            Frame::error("ERR Number of keys can't be negative")
+        );
+        let too_many: &[&[u8]] = &[b"EVAL", b"return 1", b"5", b"a", b"b"];
+        assert_eq!(
+            node.round(0, too_many).await,
+            Frame::error("ERR Number of keys can't be greater than number of args")
+        );
+
+        // An error from the command itself carries no position inside the
+        // script, and INFO is this node's to answer.
+        let rename: &[&[u8]] = &[
+            b"EVAL",
+            b"return redis.call('RENAME', 'nope', 'nope2')",
+            b"0",
+        ];
+        assert_eq!(
+            node.round(0, rename).await,
+            Frame::error(format!(
+                "ERR Error running script (call to f_{}): @user_script:1: ERR no such key",
+                crate::lua::script_name(b"return redis.call('RENAME', 'nope', 'nope2')")
+            ))
+        );
+        let info: &[&[u8]] = &[
+            b"EVAL",
+            b"return redis.call('INFO', 'server', 'extra')",
+            b"0",
+        ];
+        assert_eq!(
+            node.round(0, info).await,
+            Frame::error(format!(
+                "ERR Error running script (call to f_{}): @user_script:1: ERR syntax error",
+                crate::lua::script_name(b"return redis.call('INFO', 'server', 'extra')")
+            ))
+        );
+        // The clock a script reads is its own.
+        let clock: &[&[u8]] = &[
+            b"EVAL",
+            b"local t = redis.call('TIME') return #t == 2 and type(t[1])",
+            b"0",
+        ];
+        assert_eq!(node.round(0, clock).await, bulk("string"));
+
+        // For a RESP3 client a boolean stays a boolean, inside a MULTI too.
+        let (stream, _) = &mut node.streams[0];
+        let mut wire = encode_command(&[b"HELLO", b"3"]);
+        wire.extend_from_slice(&encode_command(&[b"EVAL", b"return {true, false}", b"0"]));
+        stream.write_all(&wire).await.unwrap();
+        let mut raw = Vec::new();
+        read_until(
+            stream,
+            &mut raw,
+            b"*2\r\n#t\r\n#f\r\n",
+            Duration::from_secs(2),
+        )
+        .await;
+        let mut wire = encode_command(&[b"MULTI"]);
+        wire.extend_from_slice(&encode_command(&[b"EVAL", b"return true", b"0"]));
+        wire.extend_from_slice(&encode_command(&[b"EXEC"]));
+        stream.write_all(&wire).await.unwrap();
+        let mut raw = Vec::new();
+        read_until(
+            stream,
+            &mut raw,
+            b"+OK\r\n+QUEUED\r\n*1\r\n#t\r\n",
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(raw, b"+OK\r\n+QUEUED\r\n*1\r\n#t\r\n".as_slice());
+        node.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_script_asked_of_a_follower_is_run_by_the_leader() {
+        let _turn = crate::lua::take_turns().await;
+        let cluster = spawn_three_node_cluster("script-follower").await;
+        let leader = cluster.leader_index().await;
+        let follower = (leader + 1) % 3;
+        let mut conn = TcpStream::connect(cluster.client_addrs[follower])
+            .await
+            .unwrap();
+        let mut frames = FrameReader::new();
+
+        // A script with writes, asked of a follower: the leader runs it and
+        // the follower answers with what the leader got.
+        let script: &[&[u8]] = &[
+            b"EVAL",
+            b"redis.call('SET', KEYS[1], ARGV[1]) return redis.call('GET', KEYS[1])",
+            b"1",
+            b"handed",
+            b"over",
+        ];
+        conn.write_all(&encode_command(script)).await.unwrap();
+        assert_eq!(
+            frames.next_frame(&mut conn).await,
+            Frame::bulk_string("over")
+        );
+
+        // A script the follower has by name travels with its source, so the
+        // leader can run what the client meant.
+        let loaded =
+            match round_on(&mut conn, &mut frames, &[b"SCRIPT", b"LOAD", b"return 42"]).await {
+                Frame::BulkString(sha) => sha,
+                other => panic!("SCRIPT LOAD answers a bulk string, got {other:?}"),
+            };
+        let by_name: &[&[u8]] = &[b"EVALSHA", &loaded, b"0"];
+        assert_eq!(
+            round_on(&mut conn, &mut frames, by_name).await,
+            Frame::Integer(42)
+        );
+
+        // The same for a MULTI with a script in it.
+        for parts in [
+            encode_command(&[b"MULTI"]),
+            encode_command(&[b"SET", b"queued", b"1"]),
+            encode_command(&[
+                b"EVAL",
+                b"return redis.call('INCR', KEYS[1])",
+                b"1",
+                b"queued",
+            ]),
+            encode_command(&[b"EXEC"]),
+        ] {
+            conn.write_all(&parts).await.unwrap();
+        }
+        for expected in ["OK", "QUEUED", "QUEUED"] {
+            assert_eq!(
+                frames.next_frame(&mut conn).await,
+                Frame::simple_string(expected)
+            );
+        }
+        assert_eq!(
+            frames.next_frame(&mut conn).await,
+            Frame::Array(vec![Frame::simple_string("OK"), Frame::Integer(2)])
+        );
+        conn.write_all(&encode_command(&[b"MGET", b"handed", b"queued"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            frames.next_frame(&mut conn).await,
+            Frame::Array(vec![Frame::bulk_string("over"), Frame::bulk_string("2")])
+        );
+        cluster.shutdown().await;
+    }
+
+    /// One command on a connection that is not a `Connected` one.
+    async fn round_on(stream: &mut TcpStream, frames: &mut FrameReader, parts: &[&[u8]]) -> Frame {
+        stream.write_all(&encode_command(parts)).await.unwrap();
+        frames.next_frame(stream).await
+    }
+
+    #[tokio::test]
     async fn connection_commands_wait_inside_multi_and_run_at_exec() {
+        let _turn = crate::lua::take_turns().await;
         let mut node = Connected::open("multi-connection-commands", 1, None).await;
         let ok = Frame::simple_string("OK");
         let queued = Frame::simple_string("QUEUED");

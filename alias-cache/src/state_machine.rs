@@ -56,6 +56,62 @@ fn command_spec(command: &[u8]) -> Option<&'static (&'static [u8], usize, usize,
         .find(|(name, ..)| command.eq_ignore_ascii_case(name))
 }
 
+/// Which arguments of a command name keys.
+#[derive(Debug, Eq, PartialEq)]
+pub enum RequestKeys {
+    /// These keys, and no others.
+    Named(Vec<Bytes>),
+    /// The command reads or writes whatever keys there are.
+    EveryKey,
+}
+
+/// The keys a command names, laid out the way Redis's key specifications
+/// lay them out. `None` for a command the state machine does not have; a
+/// command there is no key where a key should be is left to fail its own
+/// arity check.
+pub fn request_keys(arguments: &[Bytes]) -> Option<RequestKeys> {
+    let command = arguments.first()?;
+    command_spec(command)?;
+    let name = command.to_ascii_uppercase();
+    let rest = &arguments[1..];
+    let named = |keys: Vec<Bytes>| Some(RequestKeys::Named(keys));
+    match name.as_slice() {
+        b"KEYS" | b"DBSIZE" | b"FLUSHALL" | b"FLUSHDB" | b"SCAN" => Some(RequestKeys::EveryKey),
+        b"PING" | b"ECHO" => named(Vec::new()),
+        b"DEL" | b"UNLINK" | b"EXISTS" | b"MGET" => named(rest.to_vec()),
+        // Every set named, the destination of a store first.
+        b"SDIFF" | b"SINTER" | b"SUNION" | b"SDIFFSTORE" | b"SINTERSTORE" | b"SUNIONSTORE" => {
+            named(rest.to_vec())
+        }
+        b"RENAME" | b"RENAMENX" => named(rest.iter().take(2).cloned().collect()),
+        // BITOP AND dest source...: the operation is not one.
+        b"BITOP" => named(rest.iter().skip(1).cloned().collect()),
+        b"MSET" => named(
+            rest.chunks(2)
+                .filter_map(|pair| pair.first().cloned())
+                .collect(),
+        ),
+        b"XREAD" => {
+            let Some(streams) = rest
+                .iter()
+                .position(|argument| argument.eq_ignore_ascii_case(b"STREAMS"))
+            else {
+                return named(Vec::new());
+            };
+            let after = &rest[streams + 1..];
+            named(after[..after.len() / 2].to_vec())
+        }
+        _ => named(rest.first().cloned().into_iter().collect()),
+    }
+}
+
+/// The argument counts a command takes, at least and at most, the way its
+/// table row gives them. `None` for a command the state machine does not
+/// have.
+pub fn command_arity(command: &[u8]) -> Option<(usize, usize)> {
+    command_spec(command).map(|(_, min_args, max_args, _)| (*min_args, *max_args))
+}
+
 /// Whether a write is safe to combine into a bounded batch RPC.
 ///
 /// SET GET, GETSET and list pops may return values that are much larger
@@ -4109,6 +4165,45 @@ impl StateMachine {
             }
         }
         Ok((operation, response))
+    }
+
+    /// A private, empty view of this state for a script to run against:
+    /// a key is brought over as the script first touches it, so the script
+    /// reads and writes what it alone has seen, and this state is not
+    /// touched. The view keeps this state's clocks.
+    pub fn script_view(&self) -> Self {
+        Self {
+            logical_time: self.logical_time,
+            replicated_time: self.replicated_time,
+            observed_now: ObservedNow(AtomicU64::new(self.observed_now.0.load(Ordering::Relaxed))),
+            ..Self::default()
+        }
+    }
+
+    /// Bring one key over from another state, as it is there: value, expiry
+    /// and all. A key that is gone or expired there is gone here.
+    pub fn take_key_from(&mut self, source: &StateMachine, key: &Bytes) {
+        match source
+            .values
+            .get(key)
+            .filter(|entry| !source.is_expired(entry))
+        {
+            Some(entry) => self.insert_entry(key.clone(), entry.clone()),
+            None => {
+                self.remove_entry(key);
+            }
+        }
+    }
+
+    /// The WATCH version of one key; `None` when the key does not exist,
+    /// which is itself a version to compare against.
+    pub fn key_version(&self, key: &Bytes) -> Option<u64> {
+        self.watch_token(key)
+    }
+
+    /// The name of every key there is, expired ones included.
+    pub fn key_names(&self) -> Vec<Bytes> {
+        self.values.keys().cloned().collect()
     }
 
     /// Current WATCH version of each key; `None` means the key does not

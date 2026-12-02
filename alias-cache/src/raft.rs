@@ -3,7 +3,7 @@
 use crate::error::{Error, Result as CacheResult};
 use crate::protocol::{Frame, Request};
 use crate::state_machine::{
-    ClientRequestId, Operation, StateMachine, batchable_write_has_bounded_response,
+    ApplyResult, ClientRequestId, Operation, StateMachine, batchable_write_has_bounded_response,
     is_replicated_write,
 };
 use bytes::Bytes;
@@ -214,6 +214,11 @@ pub enum NetworkRequest {
     ClientBatch {
         items: Vec<(ClientRequestId, Request)>,
     },
+    /// A script, or a MULTI with scripts in it, for the leader to run: a
+    /// follower has the script's reply and its effects both decided by the
+    /// one node that can line them up with the log. Kept last, since the
+    /// variants ride the wire as their position.
+    Script(Box<crate::lua::ScriptPlan>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1143,7 +1148,7 @@ pub async fn execute_client_request(
 /// Linearizable-read barrier: the leader lease when it holds, otherwise a
 /// quorum-confirmed ReadIndex round. `Ok(Err(..))` means the read must go
 /// to the leader named in the outcome.
-async fn linearizable_barrier(
+pub(crate) async fn linearizable_barrier(
     raft: &RaftHandle,
 ) -> Result<Result<(), ClientRequestOutcome>, String> {
     // The lease spans election_timeout_max and is renewed by follower
@@ -1832,6 +1837,207 @@ pub async fn execute_transaction_request_with_id(
             }
             Err(format!("transaction failed: {error}"))
         }
+    }
+}
+
+/// A script's own view of the leader's state. It starts empty and takes
+/// each key from the live state the moment a command first names it, so a
+/// script's reads see its own writes and nothing else, and the live state
+/// is never touched. What the script's commands did is kept as the concrete
+/// operations they resolved to: they go into the log as one transaction
+/// carrying `touched()`, and land only while every key taken still has the
+/// version it had when the view took it, so a script that raced another
+/// writer is run again rather than committed on what it no longer sees.
+pub struct ScriptView {
+    state: StateMachine,
+    source: Arc<RwLock<MemState>>,
+    /// Each key taken, with the version it had when it was taken.
+    touched: BTreeMap<Bytes, Option<u64>>,
+    /// The clock every command here runs under, the one the entry carries.
+    write_time: u64,
+    /// What the commands run here did, in the order they ran.
+    operations: Vec<Operation>,
+    /// Whether any of them wrote.
+    wrote: bool,
+}
+
+/// How many keys an everything-command in a script still pins down one by
+/// one. Past it the commands are replicated without those expectations: a
+/// KEYS or FLUSHALL in a script is as of commit, not as of the snapshot.
+const SCRIPT_WHOLE_KEYS_PINNED: usize = 1_000;
+
+/// How a transaction built from a view's operations landed.
+#[derive(Debug, Eq, PartialEq)]
+pub enum ScriptCommit {
+    Applied,
+    /// A key the view took, or one the client WATCHed, is not what it was.
+    Aborted,
+    /// This node no longer leads: the leader has to run the script itself.
+    NotLeader,
+}
+
+/// Put what ran on a view into the log as one transaction, under the
+/// clock the view ran on and guarded by the keys it took. The operations
+/// leave the view here, so a run that has to be repeated starts clean.
+pub async fn commit_view(
+    raft: &RaftHandle,
+    view: &mut ScriptView,
+    watch_expectations: Vec<(Bytes, Option<u64>)>,
+) -> Result<ScriptCommit, String> {
+    let mut watch_expectations = watch_expectations;
+    watch_expectations.extend(view.touched());
+    let operation = Operation::Transaction {
+        operations: std::mem::take(&mut view.operations),
+        write_time: view.write_time,
+        watch_expectations,
+    };
+    let operation = Operation::Client {
+        request_id: new_client_request_id(),
+        operation: Box::new(operation),
+    };
+    match raft.client_write(RaftRequest::Apply(operation)).await {
+        Ok(result) => match result.data {
+            RaftResponse::Applied(Frame::NullArray) => Ok(ScriptCommit::Aborted),
+            RaftResponse::Applied(_) => Ok(ScriptCommit::Applied),
+            RaftResponse::Noop => Err("script transaction produced no response".to_string()),
+        },
+        Err(error) => {
+            if let Some(forward) = error.forward_to_leader() {
+                if forward.leader_node.is_some() {
+                    return Ok(ScriptCommit::NotLeader);
+                }
+                return Err("raft leader is not known".to_string());
+            }
+            Err(format!("script transaction failed: {error}"))
+        }
+    }
+}
+
+impl ScriptView {
+    /// Open a view on this node's state. The caller has already taken the
+    /// read barrier: what the view takes is everything committed by then.
+    pub async fn open(raft: &RaftHandle, write_time: u64) -> Result<Self, String> {
+        let (source, state) = raft
+            .with_state_machine(move |state_machine| {
+                Box::pin(async move {
+                    let inner = state_machine.inner.read().await;
+                    (Arc::clone(&state_machine.inner), inner.state.script_view())
+                })
+            })
+            .await
+            .map_err(|error| format!("raft state machine: {error}"))?;
+        Ok(Self {
+            state,
+            source,
+            touched: BTreeMap::new(),
+            write_time,
+            operations: Vec::new(),
+            wrote: false,
+        })
+    }
+
+    fn take(&mut self, source: &MemState, keys: &[Bytes]) {
+        for key in keys {
+            if self.touched.contains_key(key) {
+                continue;
+            }
+            self.touched
+                .insert(key.clone(), source.state.key_version(key));
+            self.state.take_key_from(&source.state, key);
+        }
+    }
+
+    /// Bring keys over, on a runtime thread.
+    pub async fn load(&mut self, keys: &[Bytes]) {
+        let source = Arc::clone(&self.source);
+        let source = source.read().await;
+        self.take(&source, keys);
+    }
+
+    /// The same, on the blocking thread a script runs on.
+    pub fn load_blocking(&mut self, keys: &[Bytes]) {
+        let source = Arc::clone(&self.source);
+        let source = source.blocking_read();
+        self.take(&source, keys);
+    }
+
+    fn take_everything(&mut self, source: &MemState) {
+        // The keys the script already has keep what it has: a write made
+        // before this command is not undone by a later look at everything.
+        let mut whole = source.state.clone();
+        for key in self.touched.keys() {
+            whole.take_key_from(&self.state, key);
+        }
+        self.state = whole;
+        let keys = source.state.key_names();
+        if keys.len() <= SCRIPT_WHOLE_KEYS_PINNED {
+            let mut taken: BTreeMap<Bytes, Option<u64>> =
+                source.state.key_versions(&keys).into_iter().collect();
+            for (key, version) in &self.touched {
+                taken.insert(key.clone(), *version);
+            }
+            self.touched = taken;
+        }
+    }
+
+    /// Bring the whole state over, for a command that reads or writes
+    /// every key there is.
+    pub async fn load_everything(&mut self) {
+        let source = Arc::clone(&self.source);
+        let source = source.read().await;
+        self.take_everything(&source);
+    }
+
+    /// The same, on the blocking thread a script runs on.
+    pub fn load_everything_blocking(&mut self) {
+        let source = Arc::clone(&self.source);
+        let source = source.blocking_read();
+        self.take_everything(&source);
+    }
+
+    /// Run one command the way the entry will run it, on the clock the
+    /// entry carries: the reply is the one the script is told, and what the
+    /// command did is kept for the transaction. A command that fails here
+    /// fails the same way when the entry lands, so its error is a plain
+    /// reply and nothing is kept.
+    pub fn execute(&mut self, request: &Request) -> std::result::Result<Frame, Frame> {
+        if is_replicated_write(request.command_name()) {
+            self.state.advance_local_clock(self.write_time);
+        }
+        self.state.observe_now(current_time_millis());
+        let (operation, reply) = self
+            .state
+            .prepare_request(request.clone())
+            .map_err(crate::protocol::error_frame)?;
+        if let Some(operation) = operation.clone() {
+            let applied = self.state.apply(operation.clone());
+            debug_assert!(
+                matches!(&applied, ApplyResult::Response(applied) if applied == &reply),
+                "{request:?}: prepared {reply:?}, applied {applied:?}"
+            );
+            self.wrote |= is_replicated_write(request.command_name());
+            self.operations.push(operation);
+        }
+        Ok(reply)
+    }
+
+    /// What has to still hold when the entry lands: every key taken, at
+    /// the version it was taken at.
+    pub fn touched(&self) -> Vec<(Bytes, Option<u64>)> {
+        self.touched
+            .iter()
+            .map(|(key, version)| (key.clone(), *version))
+            .collect()
+    }
+
+    /// What the commands run here did.
+    pub fn operations(&self) -> &[Operation] {
+        &self.operations
+    }
+
+    /// Whether any command run here wrote.
+    pub fn wrote(&self) -> bool {
+        self.wrote
     }
 }
 
@@ -2759,6 +2965,30 @@ pub async fn send_transaction_request_with_id(
     }
 }
 
+/// Hand the leader a script to run for a client connected here. Scripts
+/// take up to their whole time budget, so this RPC waits longer than the
+/// ones that only carry plain commands.
+pub async fn send_script_request(
+    address: &str,
+    plan: crate::lua::ScriptPlan,
+    tls_connector: Option<TlsConnector>,
+) -> CacheResult<Frame> {
+    let option = RPCOption::new(crate::lua::script_rpc_timeout(&plan));
+    let response = send_rpc(
+        address,
+        NetworkRequest::Script(Box::new(plan)),
+        &option,
+        tls_connector,
+    )
+    .await
+    .map_err(|error| Error::server(format!("send script request: {error}")))?;
+    match response {
+        NetworkResponse::Client(Ok(frame)) => Ok(frame),
+        NetworkResponse::Client(Err(error)) => Err(Error::server(error)),
+        _ => Err(Error::server("unexpected script rpc response")),
+    }
+}
+
 pub async fn send_client_batch_request(
     address: &str,
     requests: Vec<Request>,
@@ -3173,6 +3403,18 @@ async fn handle_raft_rpc(
             NetworkRequest::ClientBatch { items } => NetworkResponse::ClientBatch(
                 execute_client_batch_request_with_ids(&raft, items).await,
             ),
+            NetworkRequest::Script(plan) => {
+                let response =
+                    crate::lua::run(&raft, None, *plan)
+                        .await
+                        .map(|outcome| match outcome {
+                            crate::lua::ScriptOutcome::Applied(frame) => frame,
+                            crate::lua::ScriptOutcome::Redirect(address) => {
+                                Frame::error(format!("MOVED {address}"))
+                            }
+                        });
+                NetworkResponse::Client(response)
+            }
             NetworkRequest::Snapshot {
                 vote,
                 snapshot,
@@ -6776,6 +7018,193 @@ mod tests {
         raft.shutdown().await.expect("raft should stop");
         shutdown_tx.send(true).expect("rpc shutdown should send");
         task.await.expect("rpc task should join");
+    }
+
+    #[tokio::test]
+    async fn a_follower_hands_a_script_to_the_leader() {
+        let _turn = crate::lua::take_turns().await;
+        let root = std::env::temp_dir().join(format!(
+            "alias-cache-script-rpc-{}-{}",
+            std::process::id(),
+            unique_test_id()
+        ));
+        let mut listeners = Vec::new();
+        let mut nodes = BTreeMap::new();
+        for index in 0..3 {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("rpc listener should bind");
+            let address = listener.local_addr().expect("rpc address should resolve");
+            listeners.push(listener);
+            nodes.insert(
+                (index + 1) as NodeId,
+                Node {
+                    addr: address.to_string(),
+                },
+            );
+        }
+        let leader = nodes[&1].addr.clone();
+
+        let mut rafts = Vec::new();
+        let mut rpc_tasks = Vec::new();
+        for (index, listener) in listeners.into_iter().enumerate() {
+            let raft = if index == 0 {
+                new_tcp_raft(1, root.join("node-1"), nodes.clone()).await
+            } else {
+                new_tcp_raft_joiner(
+                    (index + 1) as NodeId,
+                    root.join(format!("node-{}", index + 1)),
+                    nodes.clone(),
+                )
+                .await
+            }
+            .expect("raft node should start");
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let rpc_raft = raft.clone();
+            rpc_tasks.push((
+                shutdown_tx,
+                tokio::spawn(async move {
+                    serve_raft_rpc(listener, rpc_raft, shutdown_rx)
+                        .await
+                        .expect("rpc server should stop");
+                }),
+            ));
+            rafts.push(raft);
+        }
+        initialize_if_pristine(&rafts[0], nodes.clone())
+            .await
+            .expect("cluster should initialize");
+        for raft in &rafts[1..] {
+            enable_raft_runtime(raft);
+        }
+        timeout(
+            Duration::from_secs(5),
+            rafts[0]
+                .wait(None)
+                .current_leader(1, "leader should be elected"),
+        )
+        .await
+        .expect("leader election should finish")
+        .expect("leader election should succeed");
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if rafts[1].current_leader().await == Some(1) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("follower should observe leader");
+
+        // A script asked of a follower is named back to the leader, and
+        // the leader's answer is the client's.
+        let source = Bytes::from_static(
+            b"redis.call('SET', KEYS[1], ARGV[1]) return redis.call('GET', KEYS[1])",
+        );
+        let plan = crate::lua::ScriptPlan {
+            request_id: new_client_request_id(),
+            steps: vec![crate::lua::ScriptStep::Eval {
+                sha: crate::lua::script_name(&source),
+                source: Some(source),
+                keys: vec![Bytes::from_static(b"handed")],
+                args: vec![Bytes::from_static(b"over")],
+            }],
+            multi: false,
+            proto: 2,
+            watch_expectations: Vec::new(),
+        };
+        let address = match crate::lua::run(&rafts[1], None, plan.clone())
+            .await
+            .expect("follower should answer")
+        {
+            crate::lua::ScriptOutcome::Applied(frame) => {
+                panic!("a follower ran the script itself: {frame:?}")
+            }
+            crate::lua::ScriptOutcome::Redirect(address) => address,
+        };
+        assert_eq!(address, leader);
+        let reply = send_script_request(&address, plan, None)
+            .await
+            .expect("leader should run it");
+        assert_eq!(reply, Frame::bulk_string("over"));
+
+        // A MULTI with a script in it travels the same way.
+        let source = Bytes::from_static(b"return redis.call('INCR', KEYS[1])");
+        let plan = crate::lua::ScriptPlan {
+            request_id: new_client_request_id(),
+            steps: vec![
+                crate::lua::ScriptStep::Command(Request::Command(vec![
+                    Bytes::from_static(b"SET"),
+                    Bytes::from_static(b"handed"),
+                    Bytes::from_static(b"41"),
+                ])),
+                crate::lua::ScriptStep::Eval {
+                    sha: crate::lua::script_name(&source),
+                    source: Some(source),
+                    keys: vec![Bytes::from_static(b"handed")],
+                    args: Vec::new(),
+                },
+            ],
+            multi: true,
+            proto: 2,
+            watch_expectations: Vec::new(),
+        };
+        let address = match crate::lua::run(&rafts[2], None, plan.clone())
+            .await
+            .expect("follower should answer")
+        {
+            crate::lua::ScriptOutcome::Applied(frame) => {
+                panic!("a follower ran the queue itself: {frame:?}")
+            }
+            crate::lua::ScriptOutcome::Redirect(address) => address,
+        };
+        assert_eq!(
+            send_script_request(&address, plan, None)
+                .await
+                .expect("leader should run it"),
+            Frame::Array(vec![Frame::simple_string("OK"), Frame::Integer(42)])
+        );
+        // What the script did is in the log: every node has it.
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let mut seen = 0;
+                for raft in &rafts {
+                    let read = raft
+                        .with_state_machine(|state_machine| {
+                            Box::pin(async move {
+                                state_machine
+                                    .state()
+                                    .await
+                                    .execute_request(Request::Command(vec![
+                                        Bytes::from_static(b"GET"),
+                                        Bytes::from_static(b"handed"),
+                                    ]))
+                                    .map(|(_, frame)| frame)
+                            })
+                        })
+                        .await
+                        .expect("state machine should answer")
+                        .expect("GET should run");
+                    seen += usize::from(read == Frame::bulk_string("42"));
+                }
+                if seen == rafts.len() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the script's writes should reach every node");
+
+        for raft in rafts {
+            raft.shutdown().await.expect("raft node should stop");
+        }
+        for (shutdown_tx, task) in rpc_tasks {
+            shutdown_tx.send(true).expect("rpc shutdown should send");
+            task.await.expect("rpc task should join");
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

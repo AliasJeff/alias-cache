@@ -69,7 +69,7 @@ docker compose up --build --detach
 - **Full RESP2/RESP3 protocol** — pipelines, inline commands, `HELLO` negotiation. Standard Redis clients connect without modification.
 - **Rich data types** — Strings with the full SET option matrix, Hash, List, Set, Sorted Set, Bitmap (including BITOP), Streams, and Bloom filters with deterministic cross-replica hashing. Sets and hashes are insertion-ordered arrays with an O(1) side index: SPOP/SRANDMEMBER/HRANDFIELD sample at O(1), and the sampling seed rides in the Raft entry, so every replica pops the same members without replicating the choice.
 - **Transactions without races** — MULTI/EXEC with WATCH optimistic locking; the CAS check and the writes commit in the same log entry, so there is no check-then-write window on any replica.
-- **Lua scripting** — EVAL runs on the leader with a sandboxed interpreter (memory cap, instruction budget), and only the deterministic result is replicated.
+- **Lua scripting** — EVAL/EVALSHA/SCRIPT, inside MULTI too. A script runs on the leader against a private view of the state, so it reads what it wrote, and what its commands did goes into the log as one transaction of concrete operations: a random pop replays the same on every replica. A script asked of a follower is run by the leader, with its source attached. Sandboxed interpreter, memory cap, instruction budget, SCRIPT KILL.
 - **TTL done right** — a hierarchical timing wheel tracks every TTL'd key with O(1) amortized discovery; mass expiration is reclaimed in one log entry, and WAL fsync stays flat at ~0.3ms even as the log grows to gigabytes.
 - **Fast crash recovery** — incremental snapshots (base + delta segments) bring a restarted node back in seconds, not minutes.
 - **Security & operations** — password auth, client TLS, mTLS for replication traffic, max-memory and max-connection limits, five-section `INFO`, Sentinel-style discovery.
@@ -86,7 +86,7 @@ docker compose up --build --detach
 ## Verify it yourself
 
 ```bash
-cargo test --workspace --locked      # 210 tests, including OpenRaft's full storage contract suite
+cargo test --workspace --locked      # 268 tests, including OpenRaft's full storage contract suite
 python3 scripts/smoke_cluster.py     # real 3-node failover: kill the leader, watch recovery
 
 cargo build --release
