@@ -38,7 +38,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, RwLock, Semaphore, watch};
 use tokio::time::interval;
-use tokio::time::{timeout, timeout_at};
+use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 pub type NodeId = u64;
@@ -1520,39 +1520,21 @@ impl BatchCommitterHandle {
     pub fn spawn(raft: RaftHandle) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<QueuedBatch>(256);
         tokio::spawn(async move {
-            while let Some(QueuedBatch {
-                items,
-                response,
-                enqueued_at,
-            }) = rx.recv().await
-            {
-                // Coalescing window: give in-flight TCP segments a brief
-                // moment to land, then drain everything queued. The wait is
-                // bounded well under one millisecond so p50 impact stays
-                // negligible against multi-millisecond fsync latency.
-                // Size-or-time group commit: a group commits when it reaches
-                // RAFT_COMMIT_TARGET_ENTRIES operations, when
-                // RAFT_COMMIT_MAX_LATENCY has passed since its first op, or
-                // when the queue has been quiet for
-                // RAFT_COMMIT_IDLE_FLUSH — whichever comes first. Under
-                // dense arrivals (pure write) the window fills and the
-                // batching is unchanged; under sparse arrivals (a mixed
-                // pipeline's write bursts) the group flushes as soon as the
-                // burst ends, because every millisecond of window is a
-                // millisecond that read-your-pipeline-writes makes every
-                // subsequent read in that connection wait.
-                let mut group: Vec<QueuedBatch> = vec![QueuedBatch {
-                    items,
-                    response,
-                    enqueued_at,
-                }];
-                let mut group_entries = group[0].items.len();
-                let deadline = tokio::time::Instant::now() + RAFT_COMMIT_MAX_LATENCY;
+            let mut group: Vec<QueuedBatch> = Vec::new();
+            while let Some(queued) = rx.recv().await {
+                // Group commit, no timer: the batch that wakes the loop
+                // opens a group and everything already waiting behind it
+                // joins, and the group commits at once. What arrives while
+                // it commits is the next group, so under load the groups
+                // grow by themselves, one fsync to a round, while a lone
+                // write never waits for company it does not have. Waiting
+                // even a few milliseconds for more made every quiet-period
+                // write that much slower and bought no throughput: at
+                // saturation the rounds are already back to back.
+                let mut group_entries = queued.items.len();
+                group.push(queued);
                 while group_entries < RAFT_COMMIT_TARGET_ENTRIES {
-                    let wait_until =
-                        deadline.min(tokio::time::Instant::now() + RAFT_COMMIT_IDLE_FLUSH);
-                    let Some(queued) = timeout_at(wait_until, rx.recv()).await.ok().flatten()
-                    else {
+                    let Ok(queued) = rx.try_recv() else {
                         break;
                     };
                     group_entries += queued.items.len();
@@ -1576,7 +1558,7 @@ impl BatchCommitterHandle {
                 let mut chunks: Vec<CommitChunk> = Vec::new();
                 let mut current_items: Vec<(ClientRequestId, Request)> = Vec::new();
                 let mut current_group: Vec<(usize, QueuedBatch)> = Vec::new();
-                for queued in group {
+                for queued in std::mem::take(&mut group) {
                     let item_count = queued.items.len();
                     if current_items.len() + item_count > CLIENT_BATCH_MAX_ITEMS
                         && !current_items.is_empty()
@@ -1653,19 +1635,9 @@ impl BatchCommitterHandle {
     }
 }
 
-/// A commit group flushes once it holds this many operations: WAL fsyncs
-/// amortize over the whole group, so the fsync rate (the write ceiling)
-/// scales down as the entry rate scales up.
+/// A commit group takes at most this many operations; a longer backlog is
+/// the next group, which starts as soon as this one is handed off.
 const RAFT_COMMIT_TARGET_ENTRIES: usize = 65_536;
-/// Upper bound on how long the first operation of a group waits for more
-/// company before the group commits anyway.
-const RAFT_COMMIT_MAX_LATENCY: Duration = Duration::from_millis(20);
-/// Flush a forming group this soon after the last arrival when nothing new
-/// shows up: mixed pipelines alternate write bursts with read runs (which
-/// wait for the write to commit), so a quiet queue means the burst is over
-/// and waiting longer only adds latency. Dense arrivals never hit this —
-/// each recv returns immediately, reproducing the old full-window behavior.
-const RAFT_COMMIT_IDLE_FLUSH: Duration = Duration::from_millis(4);
 
 /// Commit one batch directly, without the leader coalescing queue.
 ///
@@ -5452,7 +5424,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coalescer_flushes_an_idle_group_before_the_window_deadline() {
+    async fn coalescer_commits_an_idle_group_without_waiting_for_company() {
         let peers = Arc::new(Mutex::new(BTreeMap::new()));
         let raft = new_mem_raft(1, Arc::clone(&peers))
             .await
@@ -5473,11 +5445,10 @@ mod tests {
         .expect("leader election should finish")
         .expect("leader election should succeed");
 
-        // One single-item batch on an otherwise idle cluster can only
-        // complete through the idle flush: the group must not ride the full
-        // RAFT_COMMIT_MAX_LATENCY deadline. This is the property mixed
-        // pipelines depend on — reads behind a sparse write burst wait
-        // ~RAFT_COMMIT_IDLE_FLUSH, not the whole window.
+        // One single-item batch on an otherwise idle cluster commits at
+        // once: the committer never holds a group open waiting for company.
+        // This is the property mixed pipelines depend on — reads behind a
+        // sparse write burst wait one commit round, not a window on top.
         let committer = BatchCommitterHandle::spawn(raft.clone());
         let batch = vec![(
             new_client_request_id(),
