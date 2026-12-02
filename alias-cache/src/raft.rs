@@ -530,8 +530,8 @@ const RAFT_SNAPSHOT_ENVELOPE_CHECKSUM_LEN: usize = 8;
 /// Assemble the incremental snapshot blob without touching the state machine:
 /// the validated base payload bytes followed by the raw delta records, wrapped
 /// in a checksummed envelope. This runs only when a snapshot blob is actually
-/// needed (openraft build bookkeeping, follower catch-up, startup install), so
-/// the steady-state snapshot cost stays at one small append plus a copy.
+/// needed (follower catch-up, startup install), never on a build, so the
+/// steady-state snapshot cost is one small append.
 fn build_snapshot_envelope(snapshot_path: &Path) -> io::Result<Vec<u8>> {
     // The envelope embeds the base file's raw payload bytes (a StoredSnapshot
     // serialization): pure file-to-blob copies, no deserialize on the build
@@ -2411,18 +2411,36 @@ impl MemStateMachine {
         coverage.membership = membership;
         coverage.delta_bytes += record_bytes;
         coverage.delta_count += 1;
-        let data = build_snapshot_envelope(&snapshot_path)?;
         {
             let mut inner = self.inner.write().await;
             inner.snapshot = Some(coverage.clone());
         }
-        Ok(openraft::Snapshot {
+        Ok(Self::built(coverage))
+    }
+
+    /// What a build hands back: the coverage it reached, and no blob.
+    ///
+    /// openraft keeps only the metadata of a snapshot it just built and
+    /// asks `get_current_snapshot` for the bytes when a node really needs
+    /// them, which is rare: a follower catching up, or a restart. A build
+    /// that assembled the whole envelope here read, copied and checksummed
+    /// the full base plus every delta on each policy trigger, a few times a
+    /// second under load, only for it to be dropped.
+    fn built(
+        coverage: SnapshotCoverage,
+    ) -> openraft::Snapshot<
+        <TypeConfig as RaftTypeConfig>::LeaderId,
+        NodeId,
+        Node,
+        std::io::Cursor<Vec<u8>>,
+    > {
+        openraft::Snapshot {
             meta: openraft::SnapshotMeta {
                 last_log_id: coverage.last_log_id,
                 last_membership: coverage.membership,
             },
-            snapshot: std::io::Cursor::new(data),
-        })
+            snapshot: std::io::Cursor::new(Vec::new()),
+        }
     }
     async fn build_snapshot_from_base(
         &self,
@@ -2458,14 +2476,14 @@ impl MemStateMachine {
         };
         let mut inner = self.inner.write().await;
         if let Some(path) = &self.snapshot_path {
-            if let Err(error) = persist_raft_snapshot(
-                path,
-                &StoredSnapshot {
-                    data: data.clone(),
-                    last_log_id,
-                    membership: membership.clone(),
-                },
-            ) {
+            // The base goes to disk once; the bytes are not kept in memory
+            // on a node that can read them back.
+            let stored = StoredSnapshot {
+                data,
+                last_log_id,
+                membership: membership.clone(),
+            };
+            if let Err(error) = persist_raft_snapshot(path, &stored) {
                 release_failed_build(&mut inner, pending_operations);
                 return Err(error);
             }
@@ -2473,25 +2491,21 @@ impl MemStateMachine {
             remove_delta_file(path);
             inner.snapshot_data = None;
         } else {
-            inner.snapshot_data = Some(data.clone());
+            // Pathless instances have nothing to read a blob back from.
+            inner.snapshot_data = Some(data);
         }
         inner.pending_deltas.clear();
         inner.snapshot_state = SnapshotState::End;
-        inner.snapshot = Some(SnapshotCoverage {
+        let coverage = SnapshotCoverage {
             last_log_id,
-            membership: membership.clone(),
+            membership,
             delta_bytes: 0,
             delta_count: 0,
-        });
+        };
+        inner.snapshot = Some(coverage.clone());
         inner.last_full_build = Some(std::time::Instant::now());
         drop(inner);
-        Ok(openraft::Snapshot {
-            meta: openraft::SnapshotMeta {
-                last_log_id,
-                last_membership: membership,
-            },
-            snapshot: std::io::Cursor::new(data),
-        })
+        Ok(Self::built(coverage))
     }
 }
 
@@ -5015,10 +5029,16 @@ mod tests {
             });
             inner.last_applied = Some(snapshot_log_id);
         }
-        let snapshot = state_machine
+        state_machine
             .build_snapshot()
             .await
             .expect("stable snapshot should build");
+        // A build hands back its metadata; the blob is read back on demand.
+        let snapshot = state_machine
+            .get_current_snapshot()
+            .await
+            .expect("stable snapshot should be readable")
+            .expect("stable snapshot should exist");
         state_machine
             .install_snapshot(&snapshot.meta, snapshot.snapshot)
             .await
@@ -5364,7 +5384,7 @@ mod tests {
 
     #[tokio::test]
     async fn raft_snapshot_replays_operations_collected_during_start() {
-        let state_machine = MemStateMachine::default();
+        let mut state_machine = MemStateMachine::default();
         let base_state = {
             let mut inner = state_machine.inner.write().await;
             inner.state.advance_logical_time(1_000);
@@ -5386,10 +5406,16 @@ mod tests {
             inner.state.clone()
         };
 
-        let snapshot = state_machine
+        state_machine
             .build_snapshot_from_base(base_state)
             .await
             .expect("snapshot with pending operations should build");
+        // A build hands back its metadata; the blob is read back on demand.
+        let snapshot = state_machine
+            .get_current_snapshot()
+            .await
+            .expect("snapshot with pending operations should be readable")
+            .expect("snapshot with pending operations should exist");
         let mut restored = MemStateMachine::default();
         restored
             .install_snapshot(&snapshot.meta, snapshot.snapshot)
