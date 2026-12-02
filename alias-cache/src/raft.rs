@@ -6,7 +6,7 @@ use crate::state_machine::{
     ApplyResult, ClientRequestId, Operation, StateMachine, batchable_write_has_bounded_response,
     is_replicated_write,
 };
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use futures_util::StreamExt;
 use openraft::entry::RaftEntry;
 use openraft::error::{RPCError, ReplicationClosed, StreamingError, Unreachable};
@@ -31,8 +31,8 @@ use std::io::{Read, Write};
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -2672,6 +2672,16 @@ async fn connect(
         .await
         .map_err(|error| RPCError::Unreachable(Unreachable::from_string(error.to_string())))?
         .map_err(|error| RPCError::Unreachable(Unreachable::from_string(error.to_string())))?;
+    // Nagle off on this end too; the accepting end already asks for it. A
+    // request goes out as a length and then a payload, and with Nagle on the
+    // second of two small writes waits for the first one's acknowledgement,
+    // which the peer holds back: tens of milliseconds on every exchange, on
+    // a persistent connection most of all.
+    stream.set_nodelay(true).map_err(|error| {
+        RPCError::Network(openraft::error::NetworkError::from_string(format!(
+            "enable TCP_NODELAY on raft rpc connection: {error}"
+        )))
+    })?;
     if let Some(connector) = tls_connector {
         let socket_addr = address.parse::<std::net::SocketAddr>().map_err(|error| {
             RPCError::Network(openraft::error::NetworkError::from_string(format!(
@@ -2697,13 +2707,144 @@ async fn connect(
     }
 }
 
+/// Connections to peers that finished an exchange and wait for the next one.
+///
+/// openraft asks for an exchange of its own per heartbeat, vote and forwarded
+/// client request, and each of those used to open a connection first: a TCP
+/// handshake on every idle heartbeat, and a TLS one as well where replication
+/// is encrypted. A connection that came through an exchange whole goes back
+/// here, and the next request to the same address takes it.
+#[derive(Default)]
+struct PeerConnections {
+    plain: std::sync::Mutex<HashMap<String, Vec<NetworkStream>>>,
+    tls: std::sync::Mutex<HashMap<String, Vec<NetworkStream>>>,
+}
+
+/// Idle connections kept per peer. A kept one costs a parked task and a
+/// socket; a dropped one costs a handshake for the request after it, and a
+/// port held for half a minute in TIME_WAIT. So the number is well above
+/// the concurrency a peer normally sees: with too few, requests that arrive
+/// together each open their own connection and find the pool full when they
+/// return, which under thousands of forwarded reads a second drained every
+/// ephemeral port on the machine and took the cluster down.
+const PEER_IDLE_CONNECTIONS: usize = 64;
+
+static PEER_CONNECTIONS: LazyLock<PeerConnections> = LazyLock::new(PeerConnections::default);
+
+fn idle_connections(tls: bool) -> &'static std::sync::Mutex<HashMap<String, Vec<NetworkStream>>> {
+    if tls {
+        &PEER_CONNECTIONS.tls
+    } else {
+        &PEER_CONNECTIONS.plain
+    }
+}
+
+/// The connection a request to `address` reuses, if one is waiting.
+fn take_connection(address: &str, tls: bool) -> Option<NetworkStream> {
+    let mut idle = idle_connections(tls)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let waiting = idle.get_mut(address)?;
+    let stream = waiting.pop();
+    if waiting.is_empty() {
+        idle.remove(address);
+    }
+    stream
+}
+
+fn keep_connection(address: &str, tls: bool, stream: NetworkStream) {
+    let mut idle = idle_connections(tls)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let waiting = idle.entry(address.to_owned()).or_default();
+    if waiting.len() < PEER_IDLE_CONNECTIONS {
+        waiting.push(stream);
+    }
+}
+
+/// How an exchange ended when the peer gave no response.
+enum Answered {
+    Response(NetworkResponse),
+    /// Nothing came back and nothing will: the request could not be written
+    /// whole, or the peer closed the connection before answering. Either
+    /// nothing ran, or what ran was a raft rpc, which says the same thing
+    /// twice, or a client request, which is answered again from its request
+    /// id. So the same bytes may go out once more on another connection.
+    Unanswered,
+}
+
+fn rpc_timed_out(what: &'static str) -> RPCError<TypeConfig> {
+    RPCError::Unreachable(Unreachable::from_string(what))
+}
+
+/// One request on one open connection, and its response. The length and the
+/// payload leave in a single write.
+async fn exchange(
+    stream: &mut NetworkStream,
+    payload: &[u8],
+    option: &RPCOption,
+) -> Result<Answered, RPCError<TypeConfig>> {
+    let unreachable =
+        |error: std::io::Error| RPCError::Unreachable(Unreachable::from_string(error.to_string()));
+    let header = u32::try_from(payload.len())
+        .map_err(|_| {
+            RPCError::Network(openraft::error::NetworkError::from_string(
+                "raft rpc request length overflows u32",
+            ))
+        })?
+        .to_be_bytes();
+    let mut frame = Buf::chain(&header[..], payload);
+    let written = timeout(option.soft_ttl(), async {
+        stream.write_all_buf(&mut frame).await?;
+        stream.flush().await
+    })
+    .await;
+    match written {
+        Ok(Ok(_)) => {}
+        // A request that did not leave whole never runs.
+        Ok(Err(_)) => return Ok(Answered::Unanswered),
+        Err(_) => {
+            return Err(rpc_timed_out("raft rpc request write timed out"));
+        }
+    }
+
+    let mut header = [0_u8; 4];
+    let read = timeout(option.soft_ttl(), stream.read_exact(&mut header)).await;
+    match read {
+        Ok(Ok(_)) => {}
+        // The peer shut the connection without a word: one that went stale
+        // while it waited here.
+        Ok(Err(_)) => return Ok(Answered::Unanswered),
+        Err(_) => return Err(rpc_timed_out("raft rpc response timed out")),
+    }
+    let length = u32::from_be_bytes(header) as usize;
+    if length > NETWORK_MAX_FRAME {
+        return Err(RPCError::Network(
+            openraft::error::NetworkError::from_string(
+                "raft rpc response exceeds maximum frame size",
+            ),
+        ));
+    }
+    let mut payload = vec![0_u8; length];
+    timeout(option.soft_ttl(), stream.read_exact(&mut payload))
+        .await
+        .map_err(|_| rpc_timed_out("raft rpc response timed out"))?
+        .map_err(unreachable)?;
+    bincode::deserialize(&payload)
+        .map(Answered::Response)
+        .map_err(|error| {
+            RPCError::Network(openraft::error::NetworkError::from_string(
+                error.to_string(),
+            ))
+        })
+}
+
 async fn send_rpc(
     address: &str,
     request: NetworkRequest,
     option: &RPCOption,
     tls_connector: Option<TlsConnector>,
 ) -> Result<NetworkResponse, RPCError<TypeConfig>> {
-    let mut stream = connect(address, option, tls_connector).await?;
     let payload = bincode::serialize(&request).map_err(|error| {
         RPCError::Network(openraft::error::NetworkError::from_string(
             error.to_string(),
@@ -2716,47 +2857,33 @@ async fn send_rpc(
             ),
         ));
     }
-    let length = u32::try_from(payload.len()).map_err(|_| {
-        RPCError::Network(openraft::error::NetworkError::from_string(
-            "raft rpc request length overflows u32",
-        ))
-    })?;
-    stream
-        .write_all(&length.to_be_bytes())
-        .await
-        .map_err(|error| RPCError::Unreachable(Unreachable::from_string(error.to_string())))?;
-    stream
-        .write_all(&payload)
-        .await
-        .map_err(|error| RPCError::Unreachable(Unreachable::from_string(error.to_string())))?;
-    stream
-        .flush()
-        .await
-        .map_err(|error| RPCError::Unreachable(Unreachable::from_string(error.to_string())))?;
-
-    let mut header = [0_u8; 4];
-    timeout(option.soft_ttl(), stream.read_exact(&mut header))
-        .await
-        .map_err(|error| RPCError::Unreachable(Unreachable::from_string(error.to_string())))?
-        .map_err(|error| RPCError::Unreachable(Unreachable::from_string(error.to_string())))?;
-    let length = u32::from_be_bytes(header) as usize;
-    if length > NETWORK_MAX_FRAME {
-        return Err(RPCError::Network(
-            openraft::error::NetworkError::from_string(
-                "raft rpc response exceeds maximum frame size",
-            ),
-        ));
+    let tls = tls_connector.is_some();
+    let mut waiting = take_connection(address, tls);
+    // A connection that waited here may have gone stale while it did, so
+    // its request gets a second try on a new one. A connection opened for
+    // this request that closes without a word says the peer is down, and
+    // asking again at once says it twice.
+    let mut second_try = waiting.is_some();
+    loop {
+        let mut stream = match waiting.take() {
+            Some(waiting) => waiting,
+            None => connect(address, option, tls_connector.clone()).await?,
+        };
+        match exchange(&mut stream, &payload, option).await? {
+            Answered::Response(response) => {
+                keep_connection(address, tls, stream);
+                return Ok(response);
+            }
+            Answered::Unanswered => {
+                if !second_try {
+                    return Err(RPCError::Unreachable(Unreachable::from_string(
+                        "raft rpc connection closed before a response",
+                    )));
+                }
+                second_try = false;
+            }
+        }
     }
-    let mut payload = vec![0_u8; length];
-    timeout(option.soft_ttl(), stream.read_exact(&mut payload))
-        .await
-        .map_err(|error| RPCError::Unreachable(Unreachable::from_string(error.to_string())))?
-        .map_err(|error| RPCError::Unreachable(Unreachable::from_string(error.to_string())))?;
-    bincode::deserialize(&payload).map_err(|error| {
-        RPCError::Network(openraft::error::NetworkError::from_string(
-            error.to_string(),
-        ))
-    })
 }
 
 async fn send_snapshot_rpc(
@@ -3110,11 +3237,10 @@ impl RaftNetworkV2<TypeConfig> for TcpNetwork {
                     if payload.len() > NETWORK_MAX_FRAME {
                         break;
                     }
+                    let header = (payload.len() as u32).to_be_bytes();
+                    let mut frame = Buf::chain(&header[..], &payload[..]);
                     let write = async {
-                        writer
-                            .write_all(&(payload.len() as u32).to_be_bytes())
-                            .await?;
-                        writer.write_all(&payload).await?;
+                        writer.write_all_buf(&mut frame).await?;
                         writer.flush().await
                     };
                     if timeout(idle_timeout, write).await.is_err() {
@@ -3702,12 +3828,11 @@ async fn write_network_message<T: Serialize>(
     if payload.len() > NETWORK_MAX_FRAME {
         return Err(Error::protocol("raft rpc frame exceeds maximum size"));
     }
+    // The length and the payload leave together: one write, one segment.
+    let header = length.to_be_bytes();
+    let mut frame = Buf::chain(&header[..], &payload[..]);
     stream
-        .write_all(&length.to_be_bytes())
-        .await
-        .map_err(|error| Error::io("write raft rpc frame header", error))?;
-    stream
-        .write_all(&payload)
+        .write_all_buf(&mut frame)
         .await
         .map_err(|error| Error::io("write raft rpc frame", error))?;
     stream
