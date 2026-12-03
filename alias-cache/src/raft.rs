@@ -216,9 +216,13 @@ pub enum NetworkRequest {
     },
     /// A script, or a MULTI with scripts in it, for the leader to run: a
     /// follower has the script's reply and its effects both decided by the
-    /// one node that can line them up with the log. Kept last, since the
-    /// variants ride the wire as their position.
+    /// one node that can line them up with the log.
     Script(Box<crate::lua::ScriptPlan>),
+    /// A run of reads a follower hands to the leader, which alone holds the
+    /// lease a linearizable read stands on. The whole run goes in one
+    /// request: one barrier and one round trip for all of them. Kept last,
+    /// since the variants ride the wire as their position.
+    Reads(Vec<Request>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -229,6 +233,9 @@ pub enum NetworkResponse {
     SnapshotResume(Result<u64, String>),
     Client(Result<Frame, String>),
     ClientBatch(Result<ClientBatchOutcome, String>),
+    /// The replies to [`NetworkRequest::Reads`], in order; or why there are
+    /// none, `MOVED <address>` first among them. Last for the same reason.
+    Reads(Result<Vec<Frame>, String>),
 }
 
 pub const NETWORK_MAX_FRAME: usize = 64 * 1024 * 1024;
@@ -1086,14 +1093,14 @@ impl MemStateMachine {
                 .prepare_request_with_id(request, request_id)
                 .map_err(|error| error.to_string())
         } else {
-            let guard = self.inner.read().await;
-            // Reads judge expiry against the wall clock too; replicated
-            // entries alone can lag it by a second.
-            guard.state.observe_now(current_time_millis());
-            guard
-                .state
-                .prepare_request_with_id(request, request_id)
-                .map_err(|error| error.to_string())
+            self.live().read(request, request_id).await
+        }
+    }
+
+    /// The state as this node holds it, for reads to take where they run.
+    fn live(&self) -> LiveState {
+        LiveState {
+            inner: Arc::clone(&self.inner),
         }
     }
 
@@ -1124,6 +1131,64 @@ impl MemStateMachine {
         let inner = self.inner.read().await;
         (inner.state.clone(), inner.last_applied)
     }
+}
+
+/// The state as it stands on this node, for a read to take where it runs.
+///
+/// A read needs the state's lock and nothing else, so it takes that lock
+/// on the connection's own task: the same lock `apply` takes per entry, so
+/// a read sees a whole entry applied or none of it. Sent to the state
+/// machine's worker instead (`with_state_machine`), every read queued on
+/// that one task behind applies and snapshot work, and reads stopped
+/// scaling with cores past a few dozen connections.
+#[derive(Clone)]
+pub struct LiveState {
+    inner: Arc<RwLock<MemState>>,
+}
+
+/// How many reads of one run go under a single taking of the state lock.
+///
+/// The lock is fair, so a writer waits for whichever reader holds it. A
+/// taking a read put a million reads a second on one lock's queue and cost
+/// them most of their time waiting for it. One taking for a whole run would
+/// let a long pipeline hold every write back for as long as it ran. This
+/// many is a few microseconds of the common reads, and sixteen times fewer
+/// takings for a sixteen-deep pipeline, which is where nearly all of the
+/// difference is.
+const READS_PER_LOCK: usize = 64;
+
+impl LiveState {
+    async fn read_locked(&self) -> tokio::sync::RwLockReadGuard<'_, MemState> {
+        let guard = self.inner.read().await;
+        guard.state.observe_now(current_time_millis());
+        guard
+    }
+
+    /// Validate and answer one request against the state under its read
+    /// lock, the way a read is answered on the worker: expiry is judged
+    /// against the wall clock too, since replicated entries alone can lag
+    /// it by a second.
+    pub async fn read(
+        &self,
+        request: Request,
+        request_id: Option<ClientRequestId>,
+    ) -> Result<(Option<Operation>, Frame), String> {
+        let guard = self.inner.read().await;
+        guard.state.observe_now(current_time_millis());
+        guard
+            .state
+            .prepare_request_with_id(request, request_id)
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// The state of the node behind `raft`, for a connection to read through.
+/// One trip to the state machine's worker per connection, not one per read;
+/// `None` once that worker is gone, when the node is shutting down.
+pub async fn live_state(raft: &RaftHandle) -> Option<LiveState> {
+    raft.with_state_machine(|state_machine| Box::pin(async move { state_machine.live() }))
+        .await
+        .ok()
 }
 
 #[derive(Debug, PartialEq)]
@@ -1187,6 +1252,62 @@ pub(crate) async fn linearizable_barrier(
         return Err(format!("raft read barrier failed: {error}"));
     }
     Ok(Ok(()))
+}
+
+/// Answer a run of reads where the lease is: one barrier for the run, then
+/// the reads from the state, [`READS_PER_LOCK`] to a taking of its lock.
+/// `Err("MOVED <address>")` when another node leads.
+pub async fn read_run(
+    raft: &RaftHandle,
+    live: Option<&LiveState>,
+    reads: &[Request],
+) -> Result<Vec<Frame>, String> {
+    if let Err(ClientRequestOutcome::Redirect(address)) = linearizable_barrier(raft).await? {
+        return Err(format!("MOVED {address}"));
+    }
+    let Some(live) = live else {
+        return Err("raft state machine is not running".to_string());
+    };
+    let mut frames = Vec::with_capacity(reads.len());
+    for chunk in reads.chunks(READS_PER_LOCK) {
+        let guard = live.read_locked().await;
+        for request in chunk {
+            let response = guard
+                .state
+                .prepare_request_with_id(request.clone(), Some(new_client_request_id()));
+            frames.push(match response {
+                Ok((_, response)) => response,
+                Err(error) => crate::protocol::error_frame(error.to_string()),
+            });
+        }
+    }
+    Ok(frames)
+}
+
+/// Hand the leader a run of reads for a client connected here.
+pub async fn send_read_request(
+    address: &str,
+    reads: &[Request],
+    tls_connector: Option<TlsConnector>,
+) -> CacheResult<Vec<Frame>> {
+    let _turn = READ_FORWARDS
+        .acquire()
+        .await
+        .map_err(|_| Error::server("read forwarding is closed"))?;
+    let option = RPCOption::new(Duration::from_secs(1));
+    let response = send_rpc(
+        address,
+        NetworkRequest::Reads(reads.to_vec()),
+        &option,
+        tls_connector,
+    )
+    .await
+    .map_err(|error| Error::server(format!("send read request: {error}")))?;
+    match response {
+        NetworkResponse::Reads(Ok(frames)) => Ok(frames),
+        NetworkResponse::Reads(Err(error)) => Err(Error::server(error)),
+        _ => Err(Error::server("unexpected read rpc response")),
+    }
 }
 
 pub async fn execute_client_request_with_id(
@@ -2729,6 +2850,11 @@ struct PeerConnections {
 /// ephemeral port on the machine and took the cluster down.
 const PEER_IDLE_CONNECTIONS: usize = 64;
 
+/// Read runs in flight from here to leaders at once. A run that would be
+/// the next waits its turn instead of opening another connection: the
+/// leader answers them far faster than a connection can be made.
+static READ_FORWARDS: Semaphore = Semaphore::const_new(PEER_IDLE_CONNECTIONS);
+
 static PEER_CONNECTIONS: LazyLock<PeerConnections> = LazyLock::new(PeerConnections::default);
 
 fn idle_connections(tls: bool) -> &'static std::sync::Mutex<HashMap<String, Vec<NetworkStream>>> {
@@ -3515,6 +3641,10 @@ async fn handle_raft_rpc(
             NetworkRequest::ClientBatch { items } => NetworkResponse::ClientBatch(
                 execute_client_batch_request_with_ids(&raft, items).await,
             ),
+            NetworkRequest::Reads(requests) => {
+                let live = live_state(&raft).await;
+                NetworkResponse::Reads(read_run(&raft, live.as_ref(), &requests).await)
+            }
             NetworkRequest::Script(plan) => {
                 let response =
                     crate::lua::run(&raft, None, *plan)

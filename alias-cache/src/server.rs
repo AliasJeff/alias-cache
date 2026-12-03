@@ -15,12 +15,12 @@ use crate::node_state::{NodeState, SharedNodeState};
 use crate::protocol::{Decoder, Frame, Request, RespVersion, command_from_frame, integer};
 use crate::raft::{
     BatchCommitterHandle, ClientBatchOutcome, ClientRequestOutcome, RaftHandle, client_batch_fits,
-    current_time_millis, enable_raft_runtime, execute_client_request_with_id,
-    execute_transaction_request_with_id, new_client_request_id,
-    new_tcp_raft_for_server_with_metrics, open_single_node_with_metrics, run_clock_observer,
-    run_expiration_worker, save_raft_snapshot, send_client_batch_request_with_ids,
-    send_client_request_with_id, send_transaction_request_with_id, serve_raft_rpc_with_tls,
-    split_client_batch_requests, wait_for_any_leader, watch_key_versions,
+    enable_raft_runtime, execute_client_request_with_id, execute_transaction_request_with_id,
+    new_client_request_id, new_tcp_raft_for_server_with_metrics, open_single_node_with_metrics,
+    run_clock_observer, run_expiration_worker, save_raft_snapshot,
+    send_client_batch_request_with_ids, send_client_request_with_id,
+    send_transaction_request_with_id, serve_raft_rpc_with_tls, split_client_batch_requests,
+    wait_for_any_leader, watch_key_versions,
 };
 use crate::sentinel::{self, SentinelContext};
 use crate::state_machine::{
@@ -351,6 +351,10 @@ async fn handle_raft_connection(
     let mut watched: BTreeMap<Bytes, Option<u64>> = BTreeMap::new();
     let mut resp_version = RespVersion::Resp2;
     let mut authenticated = password.is_none();
+    // Taken once: a read then runs on this connection's task, under the
+    // state's lock, instead of waiting its turn on the state machine's
+    // worker with every other read on the node.
+    let live = crate::raft::live_state(&raft).await;
     loop {
         tokio::select! {
             result = stream.read(&mut input) => {
@@ -375,7 +379,10 @@ async fn handle_raft_connection(
                 // segment, then write replies back in request order. Segments
                 // with transaction or connection state stay strictly ordered.
                 let mut parsed: Vec<_> = frames.into_iter().map(command_from_frame).collect();
-                for request in parsed.iter().flatten() {
+                // Of a whole segment CLIENT LIST can only ever show the
+                // last command, so only that one is noted: once a segment,
+                // not once a command.
+                if let Some(Ok(request)) = parsed.last() {
                     let resp = if resp_version == RespVersion::Resp3 { 3 } else { 2 };
                     client.note_command(request, resp, transaction.is_some());
                 }
@@ -475,7 +482,12 @@ async fn handle_raft_connection(
                             }
                             Stage::ReadRun(run) => {
                                 let replies =
-                                    execute_read_run_with_tls(&raft, run, tls_connector.clone())
+                                    execute_read_run_with_tls(
+                                        &raft,
+                                        live.as_ref(),
+                                        run,
+                                        tls_connector.clone(),
+                                    )
                                         .await?;
                                 for response in replies {
                                     buffer_response(
@@ -2005,10 +2017,11 @@ async fn execute_transaction_with_tls(
 /// park the connection until an append wakes it or the timeout runs out.
 async fn execute_read_run_with_tls(
     raft: &RaftHandle,
+    live: Option<&crate::raft::LiveState>,
     reads: Vec<crate::protocol::Request>,
     tls_connector: Option<TlsConnector>,
 ) -> Result<Vec<Frame>> {
-    let mut frames = execute_read_run_once(raft, &reads, tls_connector.clone()).await?;
+    let mut frames = execute_read_run_once(raft, live, &reads, tls_connector.clone()).await?;
     for (request, frame) in reads.into_iter().zip(&mut frames) {
         if !matches!(frame, Frame::NullArray) {
             continue;
@@ -2127,81 +2140,29 @@ async fn wait_for_stream_entries(
     response
 }
 
+/// A run of reads, answered where the lease is. On the leader that is
+/// here: one barrier for the run, then each read from the state. On a
+/// follower the leader takes the whole run in one request, so a pipelined
+/// run costs one round trip and not one a read.
 async fn execute_read_run_once(
     raft: &RaftHandle,
+    live: Option<&crate::raft::LiveState>,
     reads: &[crate::protocol::Request],
     tls_connector: Option<TlsConnector>,
 ) -> Result<Vec<Frame>> {
-    let option = openraft::network::RPCOption::new(std::time::Duration::from_secs(1));
-    let barrier = match raft
-        .ensure_linearizable(openraft::ReadPolicy::LeaseRead)
-        .await
-    {
-        Ok(done) => Ok(done),
-        Err(error) => {
-            let lease_lapsed_no_leader = error
-                .forward_to_leader()
-                .is_some_and(|forward| forward.leader_node.is_none());
-            if lease_lapsed_no_leader {
-                raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex)
-                    .await
-            } else {
-                Err(error)
+    let failed = |message: String| vec![crate::protocol::error_frame(message); reads.len()];
+    let frames = match crate::raft::read_run(raft, live, reads).await {
+        Ok(frames) => frames,
+        Err(message) => {
+            let Some(address) = message.strip_prefix("MOVED ") else {
+                return Ok(failed(message));
+            };
+            match crate::raft::send_read_request(address, reads, tls_connector).await {
+                Ok(frames) => frames,
+                Err(error) => failed(error.to_string()),
             }
         }
     };
-    if let Err(error) = barrier {
-        let mut frames = Vec::with_capacity(reads.len());
-        if let Some(forward) = error.forward_to_leader() {
-            if let Some(node) = &forward.leader_node {
-                for request in reads {
-                    let request_id = new_client_request_id();
-                    frames.push(
-                        send_client_request_with_id(
-                            &node.addr,
-                            request_id,
-                            request.clone(),
-                            &option,
-                            tls_connector.clone(),
-                        )
-                        .await
-                        .unwrap_or_else(crate::protocol::error_frame),
-                    );
-                }
-                return Ok(frames);
-            }
-        }
-        return Ok(vec![
-            Frame::error("ERR raft leader is not known");
-            reads.len()
-        ]);
-    }
-
-    // Barrier established: every read executes against the live state in
-    // order. None of them is a replicated write (the stage split guarantees
-    // it), so each yields its reply frame directly.
-    let write_time = current_time_millis();
-    let mut frames = Vec::with_capacity(reads.len());
-    for request in reads {
-        let request_id = new_client_request_id();
-        let probe = request.clone();
-        let response = raft
-            .with_state_machine(move |state_machine| {
-                Box::pin(async move {
-                    let (_, response) = state_machine
-                        .prepare_request_live(probe, write_time, Some(request_id))
-                        .await
-                        .map_err(crate::protocol::error_frame)?;
-                    Ok::<_, Frame>(response)
-                })
-            })
-            .await
-            .map_err(|error| Error::server(format!("raft state machine: {error}")))?;
-        match response {
-            Ok(response) => frames.push(response),
-            Err(error_frame) => frames.push(error_frame),
-        }
-    }
     Ok(frames)
 }
 
