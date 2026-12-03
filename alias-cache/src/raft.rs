@@ -430,13 +430,19 @@ fn decode_raft_snapshot(data: &[u8]) -> io::Result<(StateMachine, Vec<Operation>
     Ok((payload.state, payload.pending_operations))
 }
 
-/// Undo a failed full build: the operations it had folded away go back in
-/// front of the next delta, behind anything applied while it ran.
-fn release_failed_build(inner: &mut MemState, folded: Vec<Operation>) {
+/// Put back what a full build had taken off the next delta's way: in front
+/// of everything applied since it took the mark, behind everything applied
+/// before.
+fn put_back_unwritten(inner: &mut MemState, taken: Vec<Operation>, settled: usize) {
+    let at = settled.min(inner.pending_deltas.len());
+    inner.pending_deltas.splice(at..at, taken);
+}
+
+/// Undo a full build that came to nothing: its entries go back, and the
+/// state machine is free again.
+fn release_failed_build(inner: &mut MemState, taken: Vec<Operation>, settled: usize) {
+    put_back_unwritten(inner, taken, settled);
     inner.snapshot_state = SnapshotState::End;
-    let mut still_pending = folded;
-    still_pending.append(&mut inner.snapshot_queue);
-    inner.pending_deltas.append(&mut still_pending);
 }
 
 fn delta_file_path(snapshot_path: &Path) -> PathBuf {
@@ -949,6 +955,20 @@ enum SnapshotState {
     End,
     Start,
     Tail,
+    /// An install is on its way in. It sets this before it touches a file,
+    /// and no build starts or lands until it is through.
+    Installing,
+}
+
+/// A full build past its mark: what it took off the next delta's way, and
+/// the coverage it will claim.
+struct MarkedBase {
+    taken: Vec<Operation>,
+    /// How many entries were already waiting for the next delta when those
+    /// were taken. They are in the clone; the rest came after the mark.
+    settled: usize,
+    last_log_id: Option<LogId>,
+    membership: StoredMembership,
 }
 
 #[derive(Debug, Default)]
@@ -2309,8 +2329,9 @@ impl RaftStateMachine<TypeConfig> for MemStateMachine {
                 }
             };
             if inner.snapshot_state == SnapshotState::Start {
-                // A full base build is in flight: operations applied after its
-                // working clone are encoded into the new base payload.
+                // A base is being built or folded: operations applied after
+                // it started are kept for it, and encoded into the base or
+                // written as the next delta once it lands.
                 if let Some(operation) = snapshot_operation {
                     inner.snapshot_queue.push(operation);
                 }
@@ -2345,53 +2366,21 @@ impl RaftStateMachine<TypeConfig> for MemStateMachine {
         meta: &openraft::SnapshotMeta<<TypeConfig as RaftTypeConfig>::LeaderId, NodeId, Node>,
         mut snapshot: Self::SnapshotData,
     ) -> Result<(), io::Error> {
-        let mut data = Vec::new();
-        std::io::Read::read_to_end(&mut snapshot, &mut data)?;
-        let (mut state, pending_operations) = decode_snapshot_blob(&data)?;
-        for operation in pending_operations {
-            state.advance_logical_time(operation.write_time());
-            let _ = state.apply(operation);
+        // Marked before a file is touched. A build in flight gives way as
+        // soon as it sees the mark, and none starts: one landing now would
+        // write a base of the state this replaces over the one about to be
+        // installed, and leave the coverage claiming the installed one.
+        let previous = {
+            let mut inner = self.inner.write().await;
+            std::mem::replace(&mut inner.snapshot_state, SnapshotState::Installing)
+        };
+        let result = self.replace_state_with_snapshot(meta, &mut snapshot).await;
+        if result.is_err() {
+            // Nothing landed: a build that was in flight goes on from where
+            // it was.
+            self.inner.write().await.snapshot_state = previous;
         }
-        // The memory counter is skipped by serde and must be rebuilt from
-        // the restored data before the node serves anything; so must the
-        // expiry wheel (also serde-skipped).
-        state.recompute_memory();
-        state.rebuild_expiry_wheel();
-        state.finish_recovery();
-        // Normalize whatever arrived (envelope or legacy payload) into a
-        // clean full base so later envelope builds embed plain payload bytes.
-        data = encode_raft_snapshot(&state, Vec::new())?;
-        if let Some(path) = &self.snapshot_path {
-            persist_raft_snapshot(
-                path,
-                &StoredSnapshot {
-                    data: data.clone(),
-                    last_log_id: meta.last_log_id,
-                    membership: meta.last_membership.clone(),
-                },
-            )?;
-        }
-        let mut inner = self.inner.write().await;
-        inner.state = state;
-        inner.last_applied = meta.last_log_id;
-        inner.membership = meta.last_membership.clone();
-        inner.snapshot_state = SnapshotState::End;
-        inner.snapshot_queue.clear();
-        inner.pending_deltas.clear();
-        // The installed snapshot covers everything; delta records are stale.
-        if let Some(path) = &self.snapshot_path {
-            remove_delta_file(path);
-            inner.snapshot_data = None;
-        } else {
-            inner.snapshot_data = Some(data);
-        }
-        inner.snapshot = Some(SnapshotCoverage {
-            last_log_id: meta.last_log_id,
-            membership: meta.last_membership.clone(),
-            delta_bytes: 0,
-            delta_count: 0,
-        });
-        Ok(())
+        result
     }
 
     async fn get_current_snapshot(
@@ -2589,9 +2578,12 @@ impl MemStateMachine {
         let folding = snapshot_path.with_extension("folding");
         let mut inner = self.inner.write().await;
         if inner.snapshot_state != SnapshotState::Start {
-            // An install landed meanwhile, and it ends any build in flight:
+            // An install began meanwhile, and it ends any build in flight:
             // its base is newer than everything folded here, which goes
-            // unused.
+            // unused. What apply set aside for the fold still belongs to
+            // the live state until the install lands on it.
+            let queued = std::mem::take(&mut inner.snapshot_queue);
+            inner.pending_deltas.extend(queued);
             drop(inner);
             let _ = fs::remove_file(&folding);
             return Ok(());
@@ -2643,23 +2635,19 @@ impl MemStateMachine {
         let base_state = {
             let mut inner = self.inner.write().await;
             if inner.snapshot_state != SnapshotState::End {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "raft snapshot is already in progress",
-                ));
+                // Taken, by a build or by an install on its way in. This one
+                // answers with the coverage in place: a build that failed
+                // here would take the whole node down with it.
+                return Ok(Self::coverage_in_place(&inner));
             }
-            inner.snapshot_state = SnapshotState::Start;
             // The clone already contains everything applied so far. The
             // pending delta operations are only retired once the new base
             // is durable; a failed build puts them back.
+            inner.snapshot_state = SnapshotState::Start;
             inner.state.clone().for_snapshot()
         };
 
-        let result = self.build_snapshot_from_base(base_state).await;
-        if result.is_err() {
-            self.inner.write().await.snapshot_state = SnapshotState::End;
-        }
-        result
+        self.build_snapshot_from_base(base_state).await
     }
 
     /// Incremental build: append one delta record with everything applied
@@ -2709,13 +2697,18 @@ impl MemStateMachine {
                 return Err(error);
             }
         };
-        let mut coverage = prior_coverage.unwrap_or_default();
-        coverage.last_log_id = last_log_id;
-        coverage.membership = membership;
-        coverage.delta_bytes += record_bytes;
-        coverage.delta_count += 1;
+        let mut coverage = prior_coverage.clone().unwrap_or_default();
         {
             let mut inner = self.inner.write().await;
+            // An install began while the record was being written. Its base
+            // covers the record, and the coverage is its to move now.
+            if inner.snapshot_state != SnapshotState::End || inner.snapshot != prior_coverage {
+                return Ok(Self::coverage_in_place(&inner));
+            }
+            coverage.last_log_id = last_log_id;
+            coverage.membership = membership;
+            coverage.delta_bytes += record_bytes;
+            coverage.delta_count += 1;
             inner.snapshot = Some(coverage.clone());
         }
         Ok(Self::built(coverage))
@@ -2757,27 +2750,86 @@ impl MemStateMachine {
         >,
         io::Error,
     > {
-        let (pending_operations, last_log_id, membership) = {
-            let mut inner = self.inner.write().await;
-            inner.snapshot_state = SnapshotState::Tail;
-            (
-                std::mem::take(&mut inner.snapshot_queue),
-                inner.last_applied,
-                inner.membership.clone(),
-            )
+        let base = match self.mark_base().await {
+            Ok(base) => base,
+            Err(in_place) => return Ok(in_place),
         };
         // Coverage and the operation queues only move once everything
         // below succeeds: the delta file on top of the old base must stay
         // the complete record of these operations until then.
-        let data = match encode_raft_snapshot(&base_state, pending_operations.clone()) {
+        let encoded = encode_raft_snapshot(&base_state, base.taken.clone());
+        self.commit_base(base, encoded).await
+    }
+
+    /// The second step of a full build: from the mark on, what is applied
+    /// is the next delta's and not the base's. `Err` is what a build gives
+    /// way with, the coverage in place.
+    async fn mark_base(
+        &self,
+    ) -> std::result::Result<
+        MarkedBase,
+        openraft::Snapshot<
+            <TypeConfig as RaftTypeConfig>::LeaderId,
+            NodeId,
+            Node,
+            std::io::Cursor<Vec<u8>>,
+        >,
+    > {
+        let mut inner = self.inner.write().await;
+        if inner.snapshot_state != SnapshotState::Start {
+            // An install began since the clone was taken. What it set aside
+            // for this build is the live state's until it lands.
+            let queued = std::mem::take(&mut inner.snapshot_queue);
+            inner.pending_deltas.extend(queued);
+            return Err(Self::coverage_in_place(&inner));
+        }
+        inner.snapshot_state = SnapshotState::Tail;
+        Ok(MarkedBase {
+            taken: std::mem::take(&mut inner.snapshot_queue),
+            settled: inner.pending_deltas.len(),
+            last_log_id: inner.last_applied,
+            membership: inner.membership.clone(),
+        })
+    }
+
+    /// The last step of a full build, all of it under the lock: the encoded
+    /// base becomes the file on disk, or the build gives way to an install.
+    async fn commit_base(
+        &self,
+        base: MarkedBase,
+        encoded: io::Result<Vec<u8>>,
+    ) -> Result<
+        openraft::Snapshot<
+            <TypeConfig as RaftTypeConfig>::LeaderId,
+            NodeId,
+            Node,
+            std::io::Cursor<Vec<u8>>,
+        >,
+        io::Error,
+    > {
+        let MarkedBase {
+            taken,
+            settled,
+            last_log_id,
+            membership,
+        } = base;
+        let mut inner = self.inner.write().await;
+        if inner.snapshot_state != SnapshotState::Tail {
+            // An install began while the base was encoded. Once it lands
+            // the state holds everything this build took; until then the
+            // live state still does, and gets it back.
+            if inner.snapshot_state == SnapshotState::Installing {
+                put_back_unwritten(&mut inner, taken, settled);
+            }
+            return Ok(Self::coverage_in_place(&inner));
+        }
+        let data = match encoded {
             Ok(data) => data,
             Err(error) => {
-                let mut inner = self.inner.write().await;
-                release_failed_build(&mut inner, pending_operations);
+                release_failed_build(&mut inner, taken, settled);
                 return Err(error);
             }
         };
-        let mut inner = self.inner.write().await;
         if let Some(path) = &self.snapshot_path {
             // The base goes to disk once; the bytes are not kept in memory
             // on a node that can read them back.
@@ -2787,7 +2839,7 @@ impl MemStateMachine {
                 membership: membership.clone(),
             };
             if let Err(error) = persist_raft_snapshot(path, &stored) {
-                release_failed_build(&mut inner, pending_operations);
+                release_failed_build(&mut inner, taken, settled);
                 return Err(error);
             }
             // The new base covers every delta record.
@@ -2797,7 +2849,10 @@ impl MemStateMachine {
             // Pathless instances have nothing to read a blob back from.
             inner.snapshot_data = Some(data);
         }
-        inner.pending_deltas.clear();
+        // What was waiting when the base was marked is in it now. What was
+        // applied since came after the mark, and is the next delta's.
+        let at = settled.min(inner.pending_deltas.len());
+        inner.pending_deltas.drain(..at);
         inner.snapshot_state = SnapshotState::End;
         let coverage = SnapshotCoverage {
             last_log_id,
@@ -2809,6 +2864,78 @@ impl MemStateMachine {
         inner.last_full_build = Some(std::time::Instant::now());
         drop(inner);
         Ok(Self::built(coverage))
+    }
+
+    /// The landing of an install: the file on disk first, then the state,
+    /// the coverage and the queues, in one go under the lock.
+    async fn replace_state_with_snapshot(
+        &mut self,
+        meta: &openraft::SnapshotMeta<<TypeConfig as RaftTypeConfig>::LeaderId, NodeId, Node>,
+        snapshot: &mut std::io::Cursor<Vec<u8>>,
+    ) -> io::Result<()> {
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(snapshot, &mut data)?;
+        let (mut state, pending_operations) = decode_snapshot_blob(&data)?;
+        for operation in pending_operations {
+            state.advance_logical_time(operation.write_time());
+            let _ = state.apply(operation);
+        }
+        // The memory counter is skipped by serde and must be rebuilt from
+        // the restored data before the node serves anything; so must the
+        // expiry wheel (also serde-skipped).
+        state.recompute_memory();
+        state.rebuild_expiry_wheel();
+        state.finish_recovery();
+        // Normalize whatever arrived (envelope or legacy payload) into a
+        // clean full base so later envelope builds embed plain payload bytes.
+        data = encode_raft_snapshot(&state, Vec::new())?;
+        if let Some(path) = &self.snapshot_path {
+            persist_raft_snapshot(
+                path,
+                &StoredSnapshot {
+                    data: data.clone(),
+                    last_log_id: meta.last_log_id,
+                    membership: meta.last_membership.clone(),
+                },
+            )?;
+        }
+        let mut inner = self.inner.write().await;
+        inner.state = state;
+        inner.last_applied = meta.last_log_id;
+        inner.membership = meta.last_membership.clone();
+        inner.snapshot_state = SnapshotState::End;
+        // Everything applied before is in the installed state, and whatever
+        // a build in flight had set aside is of the state this replaces.
+        inner.snapshot_queue.clear();
+        inner.pending_deltas.clear();
+        // The installed snapshot covers everything; delta records are stale.
+        if let Some(path) = &self.snapshot_path {
+            remove_delta_file(path);
+            inner.snapshot_data = None;
+        } else {
+            inner.snapshot_data = Some(data);
+        }
+        inner.snapshot = Some(SnapshotCoverage {
+            last_log_id: meta.last_log_id,
+            membership: meta.last_membership.clone(),
+            delta_bytes: 0,
+            delta_count: 0,
+        });
+        Ok(())
+    }
+
+    /// What a build that found the state machine taken answers with: the
+    /// coverage in place. Nothing of what it made may reach a file, it is
+    /// of a state an install is replacing or has replaced.
+    fn coverage_in_place(
+        inner: &MemState,
+    ) -> openraft::Snapshot<
+        <TypeConfig as RaftTypeConfig>::LeaderId,
+        NodeId,
+        Node,
+        std::io::Cursor<Vec<u8>>,
+    > {
+        Self::built(inner.snapshot.clone().unwrap_or_default())
     }
 }
 
@@ -9725,6 +9852,484 @@ mod tests {
             )))
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A snapshot from the leader, of a state that never had `log` and has
+    /// `installed` instead, lands on `state_machine` at entry `index`.
+    async fn install_fresh_state(state_machine: &mut MemStateMachine, index: u64) {
+        let mut installed = StateMachine::default();
+        let _ = installed.apply(Operation::Set {
+            key: Bytes::from_static(b"installed"),
+            value: Bytes::from_static(b"by the leader"),
+        });
+        let meta = openraft::SnapshotMeta {
+            last_log_id: Some(test_log_id(index)),
+            last_membership: StoredMembership::default(),
+        };
+        state_machine
+            .install_snapshot(
+                &meta,
+                std::io::Cursor::new(
+                    encode_raft_snapshot(&installed, Vec::new()).expect("snapshot should encode"),
+                ),
+            )
+            .await
+            .expect("snapshot should install");
+    }
+
+    fn assert_installed(state: &StateMachine) {
+        let values = state.snapshot();
+        assert_eq!(values.get(&Bytes::from_static(b"log")), None);
+        assert_eq!(
+            values.get(&Bytes::from_static(b"installed")),
+            Some(&crate::state_machine::Value::String(Bytes::from_static(
+                b"by the leader"
+            )))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_install_that_outruns_a_full_build_keeps_the_installed_base() {
+        let path = std::env::temp_dir().join(format!(
+            "alias-cache-raft-build-install-{}-{}",
+            std::process::id(),
+            unique_test_id()
+        ));
+        let mut state_machine =
+            MemStateMachine::persistent(&path).expect("state machine should open");
+        for index in 1..=2 {
+            apply_without_log(&state_machine, index, appended_operation(index)).await;
+        }
+        // A full build takes its clone, and entries keep coming...
+        let base_state = {
+            let mut inner = state_machine.inner.write().await;
+            inner.snapshot_state = SnapshotState::Start;
+            inner.state.clone()
+        };
+        apply_without_log(&state_machine, 3, appended_operation(3)).await;
+        // ...then a snapshot from the leader lands before the build goes on.
+        install_fresh_state(&mut state_machine, 40).await;
+
+        let built = state_machine
+            .build_snapshot_from_base(base_state)
+            .await
+            .expect("a build an install outran gives way, it does not fail");
+        assert_eq!(built.meta.last_log_id, Some(test_log_id(40)));
+        {
+            let inner = state_machine.inner.read().await;
+            assert_eq!(inner.snapshot_state, SnapshotState::End);
+            assert_eq!(
+                inner.snapshot.as_ref().map(|coverage| coverage.last_log_id),
+                Some(Some(test_log_id(40)))
+            );
+            assert!(
+                inner.pending_deltas.is_empty() && inner.snapshot_queue.is_empty(),
+                "nothing of the replaced state is left to write"
+            );
+        }
+        assert!(!delta_file_path(&path).exists());
+        assert_installed(&state_from_files(&path).await);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_fold_that_an_install_outruns_in_its_window_is_thrown_away() {
+        let path = std::env::temp_dir().join(format!(
+            "alias-cache-raft-fold-window-{}-{}",
+            std::process::id(),
+            unique_test_id()
+        ));
+        let mut state_machine =
+            MemStateMachine::persistent(&path).expect("state machine should open");
+        for index in 1..=3 {
+            apply_without_log(&state_machine, index, appended_operation(index)).await;
+            if index == 2 {
+                state_machine
+                    .build_full_snapshot()
+                    .await
+                    .expect("first base should build");
+            }
+        }
+        state_machine
+            .build_incremental_snapshot()
+            .await
+            .expect("delta record should append");
+        // A compaction is folding, with one more entry set aside for it...
+        state_machine.inner.write().await.snapshot_state = SnapshotState::Start;
+        let folded = fold_delta_records_into_base(&path).expect("records should fold");
+        apply_without_log(&state_machine, 4, appended_operation(4)).await;
+        // ...when an install marks the state machine and starts on its base.
+        state_machine.inner.write().await.snapshot_state = SnapshotState::Installing;
+        state_machine
+            .finish_compaction(&path, Ok(folded))
+            .await
+            .expect("the fold is thrown away, not an error");
+        {
+            let inner = state_machine.inner.read().await;
+            assert_eq!(
+                inner.snapshot_state,
+                SnapshotState::Installing,
+                "the install's mark is the install's to clear"
+            );
+            let waiting: Vec<_> = inner
+                .pending_deltas
+                .iter()
+                .map(|operation| match operation {
+                    Operation::Append { suffix, .. } => suffix.to_vec(),
+                    other => panic!("unexpected operation {other:?}"),
+                })
+                .collect();
+            assert_eq!(
+                waiting,
+                vec![b"4".to_vec()],
+                "the live state gets back the entry the fold had taken"
+            );
+        }
+        assert!(!path.with_extension("folding").exists());
+        // The files are as the compaction found them, until the install
+        // replaces them.
+        assert_eq!(
+            appended_so_far(state_from_files(&path).await),
+            Frame::BulkString(Bytes::from_static(b"123"))
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(delta_file_path(&path));
+    }
+
+    #[tokio::test]
+    async fn a_delta_build_leaves_the_coverage_to_an_install_in_flight() {
+        let path = std::env::temp_dir().join(format!(
+            "alias-cache-raft-delta-install-{}-{}",
+            std::process::id(),
+            unique_test_id()
+        ));
+        let mut state_machine =
+            MemStateMachine::persistent(&path).expect("state machine should open");
+        for index in 1..=4 {
+            apply_without_log(&state_machine, index, appended_operation(index)).await;
+            if index == 3 {
+                state_machine
+                    .build_full_snapshot()
+                    .await
+                    .expect("first base should build");
+            }
+        }
+        // The build takes the waiting entries, and an install marks the
+        // state machine before it gets to publish.
+        state_machine.inner.write().await.snapshot_state = SnapshotState::Installing;
+        let built = state_machine
+            .build_incremental_snapshot()
+            .await
+            .expect("a delta build is not stopped by an install");
+        assert_eq!(
+            built.meta.last_log_id,
+            Some(test_log_id(3)),
+            "it answers with the coverage in place"
+        );
+        {
+            let inner = state_machine.inner.read().await;
+            assert_eq!(inner.snapshot_state, SnapshotState::Installing);
+            let coverage = inner.snapshot.as_ref().expect("coverage should exist");
+            assert_eq!(coverage.last_log_id, Some(test_log_id(3)));
+            assert_eq!(
+                coverage.delta_count, 0,
+                "the coverage is the install's to move"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(delta_file_path(&path));
+    }
+
+    #[tokio::test]
+    async fn a_failed_install_leaves_an_in_flight_build_where_it_was() {
+        let path = std::env::temp_dir().join(format!(
+            "alias-cache-raft-install-failed-{}-{}",
+            std::process::id(),
+            unique_test_id()
+        ));
+        let mut state_machine =
+            MemStateMachine::persistent(&path).expect("state machine should open");
+        for index in 1..=2 {
+            apply_without_log(&state_machine, index, appended_operation(index)).await;
+        }
+        let base_state = {
+            let mut inner = state_machine.inner.write().await;
+            inner.snapshot_state = SnapshotState::Start;
+            inner.state.clone()
+        };
+        apply_without_log(&state_machine, 3, appended_operation(3)).await;
+        let invalid_meta = openraft::SnapshotMeta {
+            last_log_id: Some(test_log_id(9)),
+            last_membership: StoredMembership::default(),
+        };
+        assert!(
+            state_machine
+                .install_snapshot(&invalid_meta, std::io::Cursor::new(b"invalid".to_vec()))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            state_machine.inner.read().await.snapshot_state,
+            SnapshotState::Start
+        );
+        let built = state_machine
+            .build_snapshot_from_base(base_state)
+            .await
+            .expect("the build goes on");
+        assert_eq!(built.meta.last_log_id, Some(test_log_id(3)));
+        assert_eq!(
+            appended_so_far(state_from_files(&path).await),
+            Frame::BulkString(Bytes::from_static(b"123"))
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_full_build_gives_way_when_an_install_beats_it_to_the_end() {
+        for landed in [false, true] {
+            let path = std::env::temp_dir().join(format!(
+                "alias-cache-raft-tail-install-{landed}-{}-{}",
+                std::process::id(),
+                unique_test_id()
+            ));
+            let mut state_machine =
+                MemStateMachine::persistent(&path).expect("state machine should open");
+            for index in 1..=2 {
+                apply_without_log(&state_machine, index, appended_operation(index)).await;
+            }
+            // A full build takes its clone and then its mark...
+            let base_state = {
+                let mut inner = state_machine.inner.write().await;
+                inner.snapshot_state = SnapshotState::Start;
+                inner.state.clone()
+            };
+            apply_without_log(&state_machine, 3, appended_operation(3)).await;
+            let base = state_machine
+                .mark_base()
+                .await
+                .expect("the mark should be taken");
+            // ...and entries keep coming while it encodes.
+            apply_without_log(&state_machine, 4, appended_operation(4)).await;
+            // An install marks the state machine and starts on its base.
+            state_machine.inner.write().await.snapshot_state = SnapshotState::Installing;
+            let encoded =
+                encode_raft_snapshot(&base_state, base.taken.clone()).expect("base should encode");
+            if landed {
+                install_fresh_state(&mut state_machine, 40).await;
+            }
+            let built = state_machine
+                .commit_base(base, Ok(encoded))
+                .await
+                .expect("a build an install outran gives way, it does not fail");
+            let waiting: Vec<_> = state_machine
+                .inner
+                .read()
+                .await
+                .pending_deltas
+                .iter()
+                .map(|operation| match operation {
+                    Operation::Append { suffix, .. } => suffix.to_vec(),
+                    other => panic!("unexpected operation {other:?}"),
+                })
+                .collect();
+            if landed {
+                assert_eq!(built.meta.last_log_id, Some(test_log_id(40)));
+                assert!(
+                    waiting.is_empty(),
+                    "nothing of the replaced state is left to write"
+                );
+                assert_installed(&state_from_files(&path).await);
+            } else {
+                assert_eq!(
+                    built.meta.last_log_id, None,
+                    "the coverage in place, which is none yet"
+                );
+                assert_eq!(
+                    waiting,
+                    vec![b"1".to_vec(), b"2".to_vec(), b"3".to_vec(), b"4".to_vec()],
+                    "the live state gets back what the build took, in order"
+                );
+                assert!(!path.exists(), "nothing of the build reached a file");
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_install_marks_the_state_machine_before_it_touches_a_file() {
+        let path = std::env::temp_dir().join(format!(
+            "alias-cache-raft-install-mark-{}-{}",
+            std::process::id(),
+            unique_test_id()
+        ));
+        let mut state_machine =
+            MemStateMachine::persistent(&path).expect("state machine should open");
+        for index in 1..=2 {
+            apply_without_log(&state_machine, index, appended_operation(index)).await;
+        }
+        state_machine
+            .build_full_snapshot()
+            .await
+            .expect("first base should build");
+        // A snapshot big enough that decoding and writing it takes a while.
+        let mut installed = StateMachine::default();
+        for index in 0..100_000 {
+            let _ = installed.apply(Operation::Set {
+                key: Bytes::from(format!("key-{index}")),
+                value: Bytes::from_static(b"value"),
+            });
+        }
+        let data = encode_raft_snapshot(&installed, Vec::new()).expect("snapshot should encode");
+        let mut installer = state_machine.clone();
+        let install = tokio::spawn(async move {
+            let meta = openraft::SnapshotMeta {
+                last_log_id: Some(test_log_id(40)),
+                last_membership: StoredMembership::default(),
+            };
+            installer
+                .install_snapshot(&meta, std::io::Cursor::new(data))
+                .await
+                .expect("snapshot should install");
+        });
+        let mut saw_the_mark = false;
+        while !install.is_finished() {
+            let in_window =
+                state_machine.inner.read().await.snapshot_state == SnapshotState::Installing;
+            if !in_window {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                continue;
+            }
+            saw_the_mark = true;
+            assert!(
+                state_machine
+                    .try_create_snapshot_builder(false)
+                    .await
+                    .is_none(),
+                "no builder while an install is on its way in"
+            );
+            let built = state_machine
+                .build_full_snapshot()
+                .await
+                .expect("a taken state machine is not a failure");
+            assert_eq!(built.meta.last_log_id, Some(test_log_id(2)));
+            assert!(state_machine.compact_snapshot_files().await.is_err());
+            assert_eq!(
+                state_machine.inner.read().await.snapshot_state,
+                SnapshotState::Installing,
+                "the install's mark is the install's to clear"
+            );
+            break;
+        }
+        install.await.expect("install task should join");
+        assert!(saw_the_mark, "the install never showed its mark");
+        assert_eq!(
+            state_machine.inner.read().await.snapshot_state,
+            SnapshotState::End
+        );
+        let values = state_from_files(&path).await.snapshot();
+        assert_eq!(values.get(&Bytes::from_static(b"log")), None);
+        assert_eq!(
+            values.get(&Bytes::from_static(b"key-99999")),
+            Some(&crate::state_machine::Value::String(Bytes::from_static(
+                b"value"
+            )))
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn entries_applied_while_a_base_is_encoded_belong_to_the_next_delta() {
+        let path = std::env::temp_dir().join(format!(
+            "alias-cache-raft-encode-window-{}-{}",
+            std::process::id(),
+            unique_test_id()
+        ));
+        let state_machine = MemStateMachine::persistent(&path).expect("state machine should open");
+        {
+            // Enough state that encoding the base takes a while: whatever
+            // is applied meanwhile has to go somewhere.
+            let mut inner = state_machine.inner.write().await;
+            for index in 0..80_000 {
+                let _ = inner.state.apply(Operation::Set {
+                    key: Bytes::from(format!("key-{index}")),
+                    value: Bytes::from_static(b"value"),
+                });
+            }
+        }
+        let base_state = {
+            let mut inner = state_machine.inner.write().await;
+            inner.snapshot_state = SnapshotState::Start;
+            inner.state.clone()
+        };
+        let applier = state_machine.clone();
+        let build = tokio::spawn(async move {
+            state_machine
+                .build_snapshot_from_base(base_state)
+                .await
+                .expect("base should build")
+                .meta
+        });
+        let mut applied = 0_u64;
+        let mut encoded_over = Vec::new();
+        while !build.is_finished() {
+            applied += 1;
+            let operation = appended_operation(applied);
+            let mut inner = applier.inner.write().await;
+            inner.last_applied = Some(test_log_id(100_000 + applied));
+            let _ = inner.state.apply(operation.clone());
+            match inner.snapshot_state {
+                SnapshotState::Start => inner.snapshot_queue.push(operation),
+                SnapshotState::Tail => {
+                    inner.pending_deltas.push(operation);
+                    encoded_over.push(applied);
+                }
+                _ => inner.pending_deltas.push(operation),
+            }
+            drop(inner);
+            tokio::task::yield_now().await;
+        }
+        let meta = build.await.expect("build task should join");
+        assert!(
+            !encoded_over.is_empty(),
+            "nothing was applied while the base was encoded"
+        );
+        let encoded_upto = meta
+            .last_log_id
+            .expect("the base should have a log id")
+            .index
+            - 100_000;
+        {
+            let inner = applier.inner.write().await;
+            assert_eq!(inner.snapshot_state, SnapshotState::End);
+            let waiting: Vec<u64> = inner
+                .pending_deltas
+                .iter()
+                .map(|operation| match operation {
+                    Operation::Append { suffix, .. } => std::str::from_utf8(suffix)
+                        .expect("suffix should be text")
+                        .parse()
+                        .expect("suffix should be a number"),
+                    other => panic!("unexpected operation {other:?}"),
+                })
+                .collect();
+            assert_eq!(
+                waiting,
+                (encoded_upto + 1..=applied).collect::<Vec<_>>(),
+                "everything after the mark is still waiting, in order, and nothing before it"
+            );
+        }
+        applier
+            .build_incremental_snapshot()
+            .await
+            .expect("delta record should append");
+        let expected: String = (1..=applied).map(|index| index.to_string()).collect();
+        assert_eq!(
+            appended_so_far(state_from_files(&path).await),
+            Frame::BulkString(Bytes::from(expected)),
+            "what was applied while the base was encoded is on disk"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(delta_file_path(&path));
     }
 
     #[tokio::test]
