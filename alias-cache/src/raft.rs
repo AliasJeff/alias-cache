@@ -272,6 +272,13 @@ fn snapshot_checksum(data: &[u8]) -> u64 {
 }
 
 fn persist_raft_snapshot(path: &Path, snapshot: &StoredSnapshot) -> io::Result<()> {
+    stage_raft_snapshot(path, snapshot)?;
+    commit_raft_snapshot(path)
+}
+
+/// Write and fsync a snapshot's temporary file, whatever `temporary` names
+/// it; nothing is visible until [`commit_raft_snapshot`].
+fn write_snapshot_file(temporary: &Path, snapshot: &StoredSnapshot) -> io::Result<()> {
     let payload = bincode::serialize(snapshot).map_err(io::Error::other)?;
     let payload_len = u64::try_from(payload.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "snapshot length overflows u64"))?;
@@ -284,22 +291,34 @@ fn persist_raft_snapshot(path: &Path, snapshot: &StoredSnapshot) -> io::Result<(
     record.extend_from_slice(&payload);
     record.extend_from_slice(&snapshot_checksum(&record).to_le_bytes());
 
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = temporary.parent() {
         fs::create_dir_all(parent)?;
     }
-    let temporary_path = path.with_extension("tmp");
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
-        .open(&temporary_path)?;
+        .open(temporary)?;
     file.write_all(&record)?;
     file.sync_all()?;
-    drop(file);
-    fs::rename(&temporary_path, path)?;
+    Ok(())
+}
+
+/// Stage a snapshot where [`commit_raft_snapshot`] will find it.
+fn stage_raft_snapshot(path: &Path, snapshot: &StoredSnapshot) -> io::Result<()> {
+    write_snapshot_file(&path.with_extension("tmp"), snapshot)
+}
+
+/// Make the staged snapshot the base, in one rename, and make the rename
+/// itself durable.
+fn commit_raft_snapshot(path: &Path) -> io::Result<()> {
+    fs::rename(path.with_extension("tmp"), path)?;
+    sync_directory(path)
+}
+
+fn sync_directory(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
-        let directory = File::open(parent)?;
-        directory.sync_all()?;
+        File::open(parent)?.sync_all()?;
     }
     Ok(())
 }
@@ -529,25 +548,50 @@ fn load_delta_records(path: &Path) -> io::Result<Vec<(DeltaSegment, u64)>> {
     Ok(segments)
 }
 
+/// The delta records on disk that the base does not already hold. A record
+/// whose last log id is at or before the base's was folded into that base:
+/// a compaction renames the new base in first and drops the records after,
+/// so a crash in between leaves them in the file, and replaying them would
+/// apply every operation in them twice.
+fn uncovered_delta_records(
+    snapshot_path: &Path,
+    base_last_log_id: Option<LogId>,
+) -> io::Result<Vec<(DeltaSegment, u64)>> {
+    let segments = load_delta_records(&delta_file_path(snapshot_path))?;
+    Ok(segments
+        .into_iter()
+        .filter(|(segment, _)| {
+            base_last_log_id.is_none_or(|base_last| segment.last_log_id > Some(base_last))
+        })
+        .collect())
+}
+
 const RAFT_SNAPSHOT_ENVELOPE_MAGIC: [u8; 4] = *b"ARSE";
 const RAFT_SNAPSHOT_ENVELOPE_VERSION: u16 = 1;
 const RAFT_SNAPSHOT_ENVELOPE_HEADER_LEN: usize = 4 + 2 + 8;
 const RAFT_SNAPSHOT_ENVELOPE_CHECKSUM_LEN: usize = 8;
 
 /// Assemble the incremental snapshot blob without touching the state machine:
-/// the validated base payload bytes followed by the raw delta records, wrapped
-/// in a checksummed envelope. This runs only when a snapshot blob is actually
+/// the validated base payload bytes followed by the delta records, wrapped in
+/// a checksummed envelope. This runs only when a snapshot blob is actually
 /// needed (follower catch-up, startup install), never on a build, so the
 /// steady-state snapshot cost is one small append.
 fn build_snapshot_envelope(snapshot_path: &Path) -> io::Result<Vec<u8>> {
     // The envelope embeds the base file's raw payload bytes (a StoredSnapshot
-    // serialization): pure file-to-blob copies, no deserialize on the build
-    // path. The decoder unwraps the wrapper at install/read time.
+    // serialization), copied as they are: the state inside them is not
+    // decoded here. The decoder unwraps the wrapper at install/read time.
     let base_payload = read_persisted_snapshot_payload(snapshot_path)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "raft snapshot base is missing"))?;
+    let base_last_log_id = bincode::deserialize::<StoredSnapshot>(&base_payload)
+        .map_err(io::Error::other)?
+        .last_log_id;
     let base_len = u64::try_from(base_payload.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "base length overflows u64"))?;
-    let delta_bytes = read_raw_delta_records(&delta_file_path(snapshot_path))?;
+    // Only the records the base does not already hold.
+    let mut delta_bytes = Vec::new();
+    for (segment, _) in uncovered_delta_records(snapshot_path, base_last_log_id)? {
+        delta_bytes.extend_from_slice(&encode_delta_record(&segment)?);
+    }
     let mut blob = Vec::with_capacity(
         RAFT_SNAPSHOT_ENVELOPE_HEADER_LEN
             + base_payload.len()
@@ -562,18 +606,6 @@ fn build_snapshot_envelope(snapshot_path: &Path) -> io::Result<Vec<u8>> {
     let checksum = snapshot_checksum(&blob);
     blob.extend_from_slice(&checksum.to_le_bytes());
     Ok(blob)
-}
-
-/// Raw delta record bytes (already framed and individually checksummed).
-fn read_raw_delta_records(path: &Path) -> io::Result<Vec<u8>> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
 }
 
 /// Decode a snapshot blob into state. Accepts the incremental envelope and
@@ -924,10 +956,9 @@ struct MemState {
     state: StateMachine,
     last_applied: Option<LogId>,
     membership: StoredMembership,
-    /// Wall clock of the last full (compacting) rebuild. Full rebuilds hold
-    /// the state lock for a full clone plus serialize, so at high write rates
-    /// they are rate-limited: deltas temporarily overshoot the compaction
-    /// threshold instead of stalling apply every couple of seconds.
+    /// Wall clock of the last compaction. It costs a decode, a replay and
+    /// an encode of the whole base, so at high write rates it is
+    /// rate-limited: deltas temporarily overshoot their bounds instead.
     last_full_build: Option<std::time::Instant>,
     /// Durable snapshot coverage: the base file plus the delta records
     /// applied on top. Data lives on disk; metadata lives here.
@@ -977,9 +1008,10 @@ const RAFT_DELTA_CHECKSUM_LEN: usize = 8;
 /// Rebuild the base once accumulated deltas reach either bound; both keep the
 /// delta replay (and the follower-catch-up materialization) small.
 const RAFT_DELTA_COMPACTION_BYTES: u64 = 16 * 1024 * 1024;
-/// Minimum spacing between full rebuilds: their clone-plus-serialize stalls
-/// the apply path, so under sustained writes deltas overshoot the byte
-/// threshold for a while rather than compacting every couple of seconds.
+/// Minimum spacing between compactions: each decodes, replays and encodes
+/// the whole base, off the live state but still a core's worth of work, so
+/// under sustained writes the deltas overshoot their bounds for a while
+/// rather than compacting every couple of seconds.
 const RAFT_COMPACTION_MIN_INTERVAL: Duration = Duration::from_secs(30);
 const RAFT_DELTA_COMPACTION_COUNT: u64 = 512;
 
@@ -987,7 +1019,8 @@ impl MemStateMachine {
     fn persistent(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
         let base = load_persisted_raft_snapshot(&path)?;
-        let segments = load_delta_records(&delta_file_path(&path))?;
+        let segments =
+            uncovered_delta_records(&path, base.as_ref().and_then(|stored| stored.last_log_id))?;
         // The state machine itself starts empty here: openraft's startup
         // reads this coverage through applied_state/get_current_snapshot and
         // installs the snapshot into us, then replays the log after it.
@@ -2418,14 +2451,16 @@ impl RaftSnapshotBuilder<TypeConfig> for MemStateMachine {
         io::Error,
     > {
         // With a durable base and a snapshot directory, a build is one small
-        // delta append; a full rebuild (base serialize) only happens for the
-        // first snapshot, at compaction, or for pathless in-memory instances,
-        // so the steady-state write path never serializes state.
+        // delta append. When the deltas have outgrown their bounds the base
+        // is rebuilt first, from the files alone. A node's very first
+        // snapshot, an in-memory instance's, and one made because the files
+        // would not fold come off the live state.
         let (coverage, has_path, compaction_allowed) = {
             let inner = self.inner.read().await;
-            let allowed = inner
-                .last_full_build
-                .is_none_or(|built| built.elapsed() >= RAFT_COMPACTION_MIN_INTERVAL);
+            let allowed = inner.snapshot_state == SnapshotState::End
+                && inner
+                    .last_full_build
+                    .is_none_or(|built| built.elapsed() >= RAFT_COMPACTION_MIN_INTERVAL);
             (
                 inner.snapshot.clone(),
                 self.snapshot_path.is_some(),
@@ -2437,16 +2472,163 @@ impl RaftSnapshotBuilder<TypeConfig> for MemStateMachine {
                 || coverage.delta_count >= RAFT_DELTA_COMPACTION_COUNT
         });
         match coverage {
-            Some(_) if has_path && !compaction_due => self.build_incremental_snapshot().await,
-            _ if !compaction_allowed && has_path => self.build_incremental_snapshot().await,
+            Some(coverage) if has_path => {
+                if compaction_due && compaction_allowed {
+                    match self.compact_snapshot_files().await {
+                        Ok(()) => {}
+                        // Something else, a build or an install, took the
+                        // state machine first: the coverage is its business.
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            return Ok(Self::built(coverage));
+                        }
+                        // A base that would not read back does not stay one:
+                        // the new base comes off the live state, as every base
+                        // used to, and reads and writes wait for that.
+                        Err(_) => return self.build_full_snapshot().await,
+                    }
+                }
+                self.build_incremental_snapshot().await
+            }
             _ => self.build_full_snapshot().await,
         }
     }
 }
 
+/// The base with the delta records folded into it: the state at the
+/// coverage point, read back from disk, replayed, encoded as a plain base,
+/// and written where a compaction commits it from. Files only; the live
+/// state is nowhere in it.
+fn fold_delta_records_into_base(snapshot_path: &Path) -> io::Result<SnapshotCoverage> {
+    let stored = load_persisted_raft_snapshot(snapshot_path)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "raft snapshot base is missing"))?;
+    let (mut state, _) = decode_raft_snapshot(&stored.data)?;
+    let segments = uncovered_delta_records(snapshot_path, stored.last_log_id)?;
+    for (segment, _) in &segments {
+        for operation in &segment.operations {
+            state.advance_logical_time(operation.write_time());
+            let _ = state.apply(operation.clone());
+        }
+    }
+    // What an install does after a replay: the counter and the wheel are
+    // skipped by serde.
+    state.recompute_memory();
+    state.rebuild_expiry_wheel();
+    state.finish_recovery();
+    let folded_at = SnapshotCoverage {
+        last_log_id: stored.last_log_id,
+        membership: stored.membership,
+        delta_bytes: 0,
+        delta_count: 0,
+    };
+    let folded_at = match segments.last() {
+        Some((segment, _)) => SnapshotCoverage {
+            last_log_id: segment.last_log_id,
+            membership: segment.membership.clone(),
+            ..folded_at
+        },
+        None => folded_at,
+    };
+    let data = encode_raft_snapshot(&state, Vec::new())?;
+    // Its own temporary file: an install stages one of its own.
+    write_snapshot_file(
+        &snapshot_path.with_extension("folding"),
+        &StoredSnapshot {
+            data,
+            last_log_id: folded_at.last_log_id,
+            membership: folded_at.membership.clone(),
+        },
+    )?;
+    Ok(folded_at)
+}
+
 impl MemStateMachine {
-    /// Full rebuild: clone the live state, encode it (plus operations applied
-    /// during the build) as the new base, and retire every delta record.
+    /// Compaction, on the files alone: the base and the delta records on
+    /// disk already are the state at the coverage point, so the new base is
+    /// decoded, replayed and written back without the live state, and no
+    /// read or write waits for it. Only the bookkeeping at either end and
+    /// the rename take the state lock.
+    ///
+    /// Cloning the live state for this instead held the lock for the whole
+    /// clone: 20 ms for 400,000 keys, on every node, as often as the deltas
+    /// outgrew their bounds, and longer the more keys there were.
+    ///
+    /// `Err(WouldBlock)` when something else has the state machine.
+    async fn compact_snapshot_files(&self) -> io::Result<()> {
+        let snapshot_path = self
+            .snapshot_path
+            .clone()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "raft snapshot path unset"))?;
+        {
+            let mut inner = self.inner.write().await;
+            if inner.snapshot_state != SnapshotState::End {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "raft snapshot is already in progress",
+                ));
+            }
+            // To the end of this, what apply puts aside is the next delta:
+            // the new base stops where the files on disk stop now.
+            inner.snapshot_state = SnapshotState::Start;
+        }
+        let folded = tokio::task::spawn_blocking({
+            let snapshot_path = snapshot_path.clone();
+            move || fold_delta_records_into_base(&snapshot_path)
+        })
+        .await
+        .unwrap_or_else(|error| Err(io::Error::other(error)));
+        self.finish_compaction(&snapshot_path, folded).await
+    }
+
+    /// The end of a compaction, all of it under the lock: the folded base
+    /// takes the old one's name, or is thrown away.
+    async fn finish_compaction(
+        &self,
+        snapshot_path: &Path,
+        folded: io::Result<SnapshotCoverage>,
+    ) -> io::Result<()> {
+        let folding = snapshot_path.with_extension("folding");
+        let mut inner = self.inner.write().await;
+        if inner.snapshot_state != SnapshotState::Start {
+            // An install landed meanwhile, and it ends any build in flight:
+            // its base is newer than everything folded here, which goes
+            // unused.
+            drop(inner);
+            let _ = fs::remove_file(&folding);
+            return Ok(());
+        }
+        // The state is whole again before anything can fail past this point:
+        // a fold that did not come through costs the size of the delta file,
+        // and the next build tries again.
+        inner.snapshot_state = SnapshotState::End;
+        // What was applied meanwhile came after what was already waiting.
+        let queued = std::mem::take(&mut inner.snapshot_queue);
+        inner.pending_deltas.extend(queued);
+        // From here a failure leaves the files as they were: the old base,
+        // and the records it does not hold yet.
+        let folded_at = folded.inspect_err(|_| {
+            let _ = fs::remove_file(&folding);
+        })?;
+        fs::rename(&folding, snapshot_path)?;
+        if inner
+            .snapshot
+            .as_ref()
+            .is_some_and(|coverage| coverage.last_log_id == folded_at.last_log_id)
+        {
+            // Coverage stood still: the file holds nothing the base does
+            // not. Records a forced build appended meanwhile are left where
+            // they are; the base's log id tells every reader to skip the
+            // rest.
+            remove_delta_file(snapshot_path);
+            inner.snapshot = Some(folded_at);
+        }
+        inner.last_full_build = Some(std::time::Instant::now());
+        drop(inner);
+        sync_directory(snapshot_path)
+    }
+
+    /// A node's first snapshot, an in-memory instance's, or one made because
+    /// the files on disk would not fold: clone the live state and encode it,
+    /// with the operations applied meanwhile, as the base.
     async fn build_full_snapshot(
         &mut self,
     ) -> Result<
@@ -9196,16 +9378,30 @@ mod tests {
             .await
             .expect("write should succeed");
         }
-        // The compaction rebuild retired the delta records; the few builds
-        // after it started a fresh delta generation (count far below the
-        // 514 builds a run without compaction would have accumulated).
-        let coverage = node
-            .with_state_machine(|state_machine| {
-                Box::pin(async move { state_machine.inner.read().await.snapshot.clone() })
-            })
-            .await
-            .expect("coverage should be readable")
-            .expect("coverage should exist after snapshots");
+        // The compaction retired the delta records; the few builds after it
+        // started a fresh delta generation (count far below the 514 builds a
+        // run without compaction would have accumulated). It folds off the
+        // state lock, so it can still be at it when the last write returns.
+        let coverage = timeout(Duration::from_secs(30), async {
+            loop {
+                let coverage = node
+                    .with_state_machine(|state_machine| {
+                        Box::pin(async move { state_machine.inner.read().await.snapshot.clone() })
+                    })
+                    .await
+                    .expect("coverage should be readable");
+                if coverage
+                    .as_ref()
+                    .is_some_and(|coverage| coverage.delta_count < 100)
+                {
+                    return coverage;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("compaction should finish before the timeout")
+        .expect("coverage should exist after snapshots");
         assert!(
             coverage.delta_count < 100,
             "delta count must have been reset by compaction, got {}",
@@ -9227,6 +9423,308 @@ mod tests {
         );
         node.shutdown().await.expect("node should shut down");
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    fn test_log_id(index: u64) -> LogId {
+        openraft::LogId::new(<TypeConfig as RaftTypeConfig>::LeaderId::new(1, 1), index)
+    }
+
+    /// What applying entry `index` does, without a log: the operation goes
+    /// into the state, and to the build in flight or to the next delta.
+    async fn apply_without_log(state_machine: &MemStateMachine, index: u64, operation: Operation) {
+        let mut inner = state_machine.inner.write().await;
+        inner.last_applied = Some(test_log_id(index));
+        inner.state.advance_logical_time(operation.write_time());
+        let _ = inner.state.apply(operation.clone());
+        if inner.snapshot_state == SnapshotState::Start {
+            inner.snapshot_queue.push(operation);
+        } else {
+            inner.pending_deltas.push(operation);
+        }
+    }
+
+    /// One entry that shows whether it was replayed, and in what order: its
+    /// index, appended to one key.
+    fn appended_operation(index: u64) -> Operation {
+        Operation::Append {
+            key: Bytes::from_static(b"log"),
+            suffix: Bytes::from(index.to_string()),
+        }
+    }
+
+    fn appended_so_far(mut state: StateMachine) -> Frame {
+        state.execute_request(request(&[b"GET", b"log"])).unwrap().1
+    }
+
+    /// The state as a restart puts it together: the files on disk, read back.
+    async fn state_from_files(path: &Path) -> StateMachine {
+        let mut reopened = MemStateMachine::persistent(path).expect("state machine should reopen");
+        let snapshot = reopened
+            .get_current_snapshot()
+            .await
+            .expect("snapshot should read back")
+            .expect("a base should exist");
+        let mut restored = MemStateMachine::default();
+        restored
+            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await
+            .expect("snapshot should install");
+        restored.state().await
+    }
+
+    #[tokio::test]
+    async fn compaction_folds_the_records_into_the_base_from_the_files_alone() {
+        let path = std::env::temp_dir().join(format!(
+            "alias-cache-raft-fold-{}-{}",
+            std::process::id(),
+            unique_test_id()
+        ));
+        let mut state_machine =
+            MemStateMachine::persistent(&path).expect("state machine should open");
+        for index in 1..=9 {
+            apply_without_log(&state_machine, index, appended_operation(index)).await;
+            match index {
+                3 => {
+                    state_machine
+                        .build_full_snapshot()
+                        .await
+                        .expect("first base should build");
+                }
+                6 | 9 => {
+                    state_machine
+                        .build_incremental_snapshot()
+                        .await
+                        .expect("delta record should append");
+                }
+                _ => {}
+            }
+        }
+        let delta_path = delta_file_path(&path);
+        let old_records = std::fs::read(&delta_path).expect("delta records should be durable");
+        let live = state_machine.state().await;
+
+        state_machine
+            .compact_snapshot_files()
+            .await
+            .expect("compaction should fold the records");
+
+        {
+            let inner = state_machine.inner.read().await;
+            assert_eq!(inner.snapshot_state, SnapshotState::End);
+            let coverage = inner.snapshot.as_ref().expect("coverage should exist");
+            assert_eq!(coverage.last_log_id, Some(test_log_id(9)));
+            assert_eq!((coverage.delta_bytes, coverage.delta_count), (0, 0));
+            assert!(
+                inner.pending_deltas.is_empty() && inner.snapshot_queue.is_empty(),
+                "every entry is in the base"
+            );
+        }
+        // Coverage stood still, so the records went with the base that holds
+        // them.
+        assert!(!delta_path.exists());
+        assert!(!path.with_extension("folding").exists());
+        assert_eq!(state_machine.state().await.snapshot(), live.snapshot());
+
+        for stale_records in [false, true] {
+            // A crash between the new base taking its name and the records
+            // going leaves them on disk. The base's log id tells every reader
+            // they are already in it.
+            if stale_records {
+                std::fs::write(&delta_path, &old_records).expect("stale records should go back");
+            }
+            assert_eq!(
+                appended_so_far(state_from_files(&path).await),
+                Frame::BulkString(Bytes::from_static(b"123456789")),
+                "stale records left on disk: {stale_records}"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&delta_path);
+    }
+
+    #[tokio::test]
+    async fn entries_applied_during_a_compaction_become_the_next_delta() {
+        let path = std::env::temp_dir().join(format!(
+            "alias-cache-raft-fold-during-{}-{}",
+            std::process::id(),
+            unique_test_id()
+        ));
+        let mut state_machine =
+            MemStateMachine::persistent(&path).expect("state machine should open");
+        for index in 1..=6 {
+            apply_without_log(&state_machine, index, appended_operation(index)).await;
+            if index == 3 {
+                state_machine
+                    .build_full_snapshot()
+                    .await
+                    .expect("first base should build");
+            }
+        }
+        state_machine
+            .build_incremental_snapshot()
+            .await
+            .expect("delta record should append");
+        // The fold runs with the lock free; what is applied meanwhile is the
+        // compaction's, as with any full build.
+        state_machine.inner.write().await.snapshot_state = SnapshotState::Start;
+        let folded = fold_delta_records_into_base(&path).expect("records should fold");
+        for index in 7..=8 {
+            apply_without_log(&state_machine, index, appended_operation(index)).await;
+        }
+        state_machine
+            .finish_compaction(&path, Ok(folded))
+            .await
+            .expect("compaction should finish");
+        {
+            let inner = state_machine.inner.read().await;
+            assert_eq!(inner.snapshot_state, SnapshotState::End);
+            assert!(inner.snapshot_queue.is_empty());
+            assert_eq!(
+                inner.pending_deltas.len(),
+                2,
+                "entries applied during the fold wait for the next delta"
+            );
+        }
+        // The base stops where the files stopped.
+        assert_eq!(
+            appended_so_far(state_from_files(&path).await),
+            Frame::BulkString(Bytes::from_static(b"123456"))
+        );
+        state_machine
+            .build_incremental_snapshot()
+            .await
+            .expect("delta record should append");
+        assert_eq!(
+            appended_so_far(state_from_files(&path).await),
+            Frame::BulkString(Bytes::from_static(b"12345678"))
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(delta_file_path(&path));
+    }
+
+    #[tokio::test]
+    async fn a_fold_that_fails_leaves_the_state_machine_whole() {
+        let path = std::env::temp_dir().join(format!(
+            "alias-cache-raft-fold-failed-{}-{}",
+            std::process::id(),
+            unique_test_id()
+        ));
+        let mut state_machine =
+            MemStateMachine::persistent(&path).expect("state machine should open");
+        for index in 1..=2 {
+            apply_without_log(&state_machine, index, appended_operation(index)).await;
+        }
+        state_machine.inner.write().await.snapshot_state = SnapshotState::Start;
+        apply_without_log(&state_machine, 3, appended_operation(3)).await;
+
+        let failed = state_machine
+            .finish_compaction(&path, Err(io::Error::other("no space left on device")))
+            .await;
+        assert!(failed.is_err());
+        {
+            let inner = state_machine.inner.read().await;
+            assert_eq!(
+                inner.snapshot_state,
+                SnapshotState::End,
+                "a failed fold must not hold the state machine"
+            );
+            assert!(inner.snapshot_queue.is_empty());
+            let waiting: Vec<_> = inner
+                .pending_deltas
+                .iter()
+                .map(|operation| match operation {
+                    Operation::Append { suffix, .. } => suffix.to_vec(),
+                    other => panic!("unexpected operation {other:?}"),
+                })
+                .collect();
+            assert_eq!(
+                waiting,
+                vec![b"1".to_vec(), b"2".to_vec(), b"3".to_vec()],
+                "what was waiting comes first, then what the fold saw applied"
+            );
+        }
+        assert!(!path.with_extension("folding").exists());
+
+        let built = state_machine
+            .build_full_snapshot()
+            .await
+            .expect("builds go on after a failed fold");
+        assert_eq!(built.meta.last_log_id, Some(test_log_id(3)));
+        assert_eq!(
+            appended_so_far(state_from_files(&path).await),
+            Frame::BulkString(Bytes::from_static(b"123"))
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn an_install_during_a_compaction_keeps_the_installed_base() {
+        let path = std::env::temp_dir().join(format!(
+            "alias-cache-raft-fold-install-{}-{}",
+            std::process::id(),
+            unique_test_id()
+        ));
+        let mut state_machine =
+            MemStateMachine::persistent(&path).expect("state machine should open");
+        for index in 1..=4 {
+            apply_without_log(&state_machine, index, appended_operation(index)).await;
+            if index == 2 {
+                state_machine
+                    .build_full_snapshot()
+                    .await
+                    .expect("first base should build");
+            }
+        }
+        state_machine
+            .build_incremental_snapshot()
+            .await
+            .expect("delta record should append");
+        // A compaction is in flight...
+        state_machine.inner.write().await.snapshot_state = SnapshotState::Start;
+        let folded = fold_delta_records_into_base(&path).expect("records should fold");
+        // ...and a snapshot from the leader lands before it commits.
+        let mut installed = StateMachine::default();
+        let _ = installed.apply(Operation::Set {
+            key: Bytes::from_static(b"installed"),
+            value: Bytes::from_static(b"by the leader"),
+        });
+        let meta = openraft::SnapshotMeta {
+            last_log_id: Some(test_log_id(40)),
+            last_membership: StoredMembership::default(),
+        };
+        state_machine
+            .install_snapshot(
+                &meta,
+                std::io::Cursor::new(
+                    encode_raft_snapshot(&installed, Vec::new()).expect("snapshot should encode"),
+                ),
+            )
+            .await
+            .expect("snapshot should install");
+        state_machine
+            .finish_compaction(&path, Ok(folded))
+            .await
+            .expect("a fold an install outran is thrown away, not an error");
+        {
+            let inner = state_machine.inner.read().await;
+            assert_eq!(
+                inner.snapshot.as_ref().map(|coverage| coverage.last_log_id),
+                Some(Some(test_log_id(40)))
+            );
+            assert_eq!(inner.snapshot_state, SnapshotState::End);
+        }
+        assert!(!path.with_extension("folding").exists());
+        assert!(!delta_file_path(&path).exists());
+        let restored = state_from_files(&path).await;
+        let values = restored.snapshot();
+        assert_eq!(values.get(&Bytes::from_static(b"log")), None);
+        assert_eq!(
+            values.get(&Bytes::from_static(b"installed")),
+            Some(&crate::state_machine::Value::String(Bytes::from_static(
+                b"by the leader"
+            )))
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
