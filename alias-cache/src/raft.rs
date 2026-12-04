@@ -960,6 +960,62 @@ enum SnapshotState {
     Installing,
 }
 
+/// Readers waiting for the state machine to apply up to a log index, each
+/// woken the moment its index is applied and by nothing else.
+///
+/// Waiting the way openraft's `ensure_linearizable` does, on its metrics,
+/// costs every waiter a clone of the whole metrics struct and a turn on the
+/// runtime timer's lock each time the applied index moves, which under load
+/// is many times a second for every reader at once. Most of the leader's
+/// time in a mixed workload went to that one lock.
+#[derive(Debug, Default)]
+struct AppliedWaiters {
+    /// Log index to the readers waiting for it.
+    waiting: std::sync::Mutex<BTreeMap<u64, Vec<tokio::sync::oneshot::Sender<()>>>>,
+    /// Whether anyone is waiting, so that applying an entry costs an atomic
+    /// load and no lock while nobody does.
+    any: std::sync::atomic::AtomicBool,
+}
+
+impl AppliedWaiters {
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, BTreeMap<u64, Vec<tokio::sync::oneshot::Sender<()>>>> {
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Stand in line for `index`. Whether it is applied already is for the
+    /// caller to see once it is in the queue, never before.
+    fn register(&self, index: u64) -> tokio::sync::oneshot::Receiver<()> {
+        let (ready, waiting) = tokio::sync::oneshot::channel();
+        self.lock().entry(index).or_default().push(ready);
+        self.any.store(true, std::sync::atomic::Ordering::Release);
+        waiting
+    }
+
+    /// The state has applied everything up to `index`.
+    fn applied(&self, index: u64) {
+        if !self.any.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mut waiting = self.lock();
+        while waiting
+            .first_key_value()
+            .is_some_and(|(waiting_for, _)| *waiting_for <= index)
+        {
+            let (_, readers) = waiting.pop_first().expect("an entry was just seen");
+            for ready in readers {
+                // A reader that went away is not waiting any more.
+                let _ = ready.send(());
+            }
+        }
+        self.any
+            .store(!waiting.is_empty(), std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// A full build past its mark: what it took off the next delta's way, and
 /// the coverage it will claim.
 struct MarkedBase {
@@ -993,6 +1049,7 @@ struct MemState {
     /// Operations applied since the last durable delta record (or since the
     /// base, if no delta has been flushed yet).
     pending_deltas: Vec<Operation>,
+    applied_waiters: AppliedWaiters,
 }
 
 /// Coverage metadata of the durable incremental snapshot.
@@ -1211,6 +1268,22 @@ pub struct LiveState {
 const READS_PER_LOCK: usize = 64;
 
 impl LiveState {
+    /// Hold until the state has applied `index`: what a read needs before it
+    /// may look, once leadership is confirmed.
+    async fn applied_up_to(&self, index: u64) {
+        let (ready, applied) = {
+            let inner = self.inner.read().await;
+            let ready = inner.applied_waiters.register(index);
+            let applied = inner.last_applied.map_or(0, |applied| applied.index);
+            (ready, applied)
+        };
+        if applied < index {
+            // An error is the state machine going away under the read; what
+            // happens next is for the read to find out.
+            let _ = ready.await;
+        }
+    }
+
     async fn read_locked(&self) -> tokio::sync::RwLockReadGuard<'_, MemState> {
         let guard = self.inner.read().await;
         guard.state.observe_now(current_time_millis());
@@ -1269,6 +1342,20 @@ pub async fn execute_client_request(
 pub(crate) async fn linearizable_barrier(
     raft: &RaftHandle,
 ) -> Result<Result<(), ClientRequestOutcome>, String> {
+    let live = live_state(raft).await;
+    linearizable_barrier_with(raft, live.as_ref()).await
+}
+
+/// How long a confirmed read waits for the state to apply what was committed
+/// by then. A live leader applies in milliseconds; one that stops for this
+/// long is not coming back, and a read that hung on it would never answer.
+const BARRIER_APPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// [`linearizable_barrier`] for a caller that already holds the live state.
+async fn linearizable_barrier_with(
+    raft: &RaftHandle,
+    live: Option<&LiveState>,
+) -> Result<Result<(), ClientRequestOutcome>, String> {
     // The lease spans election_timeout_max and is renewed by follower
     // heartbeat acknowledgements, so a partitioned leader stops answering
     // reads within that window.
@@ -1278,31 +1365,49 @@ pub(crate) async fn linearizable_barrier(
     // lease), fall back to the quorum-confirmed ReadIndex barrier: live
     // leaders keep serving reads, and a partitioned leader fails the
     // probes — still never serving stale data.
-    let barrier = raft
-        .ensure_linearizable(openraft::ReadPolicy::LeaseRead)
+    let confirmed = raft
+        .get_read_linearizer(openraft::ReadPolicy::LeaseRead)
         .await;
-    let barrier = match barrier {
-        Ok(done) => Ok(done),
+    let confirmed = match confirmed {
+        Ok(confirmed) => Ok(confirmed),
         Err(error) => {
             let lease_lapsed_no_leader = error
                 .forward_to_leader()
                 .is_some_and(|forward| forward.leader_node.is_none());
             if lease_lapsed_no_leader {
-                raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex)
+                raft.get_read_linearizer(openraft::ReadPolicy::ReadIndex)
                     .await
             } else {
                 Err(error)
             }
         }
     };
-    if let Err(error) = barrier {
-        if let Some(forward) = error.forward_to_leader() {
-            if let Some(node) = &forward.leader_node {
-                return Ok(Err(ClientRequestOutcome::Redirect(node.addr.clone())));
+    let linearizer = match confirmed {
+        Ok(linearizer) => linearizer,
+        Err(error) => {
+            if let Some(forward) = error.forward_to_leader() {
+                if let Some(node) = &forward.leader_node {
+                    return Ok(Err(ClientRequestOutcome::Redirect(node.addr.clone())));
+                }
+                return Err("raft leader is not known".to_string());
             }
-            return Err("raft leader is not known".to_string());
+            return Err(format!("raft read barrier failed: {error}"));
         }
-        return Err(format!("raft read barrier failed: {error}"));
+    };
+    // Leadership is confirmed; what was committed by then has to be in the
+    // state before a read may look. A leader that just took over can still
+    // be applying writes the old one acknowledged.
+    let Some(live) = live else {
+        return Err("raft state machine is not running".to_string());
+    };
+    let committed = linearizer.read_log_id().log_id().index();
+    if timeout(BARRIER_APPLY_TIMEOUT, live.applied_up_to(committed))
+        .await
+        .is_err()
+    {
+        return Err(format!(
+            "raft read barrier timed out waiting for log index {committed}"
+        ));
     }
     Ok(Ok(()))
 }
@@ -1315,7 +1420,9 @@ pub async fn read_run(
     live: Option<&LiveState>,
     reads: &[Request],
 ) -> Result<Vec<Frame>, String> {
-    if let Err(ClientRequestOutcome::Redirect(address)) = linearizable_barrier(raft).await? {
+    if let Err(ClientRequestOutcome::Redirect(address)) =
+        linearizable_barrier_with(raft, live).await?
+    {
         return Err(format!("MOVED {address}"));
     }
     let Some(live) = live else {
@@ -2340,6 +2447,9 @@ impl RaftStateMachine<TypeConfig> for MemStateMachine {
                 // the next delta record.
                 inner.pending_deltas.push(operation);
             }
+            // The entry is in the state under this lock, and so it is for
+            // every reader the moment the lock lets go.
+            inner.applied_waiters.applied(entry.log_id.index);
             drop(inner);
             // Outside the state lock: the waiters only reschedule a read.
             for key in &stream_appends {
@@ -2904,6 +3014,9 @@ impl MemStateMachine {
         inner.last_applied = meta.last_log_id;
         inner.membership = meta.last_membership.clone();
         inner.snapshot_state = SnapshotState::End;
+        if let Some(applied) = meta.last_log_id {
+            inner.applied_waiters.applied(applied.index);
+        }
         // Everything applied before is in the installed state, and whatever
         // a build in flight had set aside is of the state this replaces.
         inner.snapshot_queue.clear();
@@ -5944,6 +6057,98 @@ mod tests {
         assert!(matches!(second_result, NetworkResponse::Snapshot(Ok(_))));
         server.await.expect("snapshot server should finish");
         assert!(!transfer_path.exists());
+    }
+
+    #[test]
+    fn readers_waiting_for_an_index_wake_when_that_one_is_applied() {
+        let waiters = AppliedWaiters::default();
+        let mut five = waiters.register(5);
+        let mut nine = waiters.register(9);
+        waiters.applied(4);
+        assert!(five.try_recv().is_err() && nine.try_recv().is_err());
+        waiters.applied(5);
+        assert_eq!(five.try_recv(), Ok(()));
+        assert!(nine.try_recv().is_err(), "entry 9 is not applied yet");
+        // Nobody waits any more, and nothing is left behind for the next one.
+        assert!(waiters.any.load(std::sync::atomic::Ordering::Acquire));
+        waiters.applied(12);
+        assert_eq!(nine.try_recv(), Ok(()));
+        assert!(!waiters.any.load(std::sync::atomic::Ordering::Acquire));
+        assert!(waiters.lock().is_empty());
+
+        // A reader the state machine leaves behind is let go, not held.
+        let waiters = AppliedWaiters::default();
+        let mut orphan = waiters.register(9);
+        drop(waiters);
+        assert_eq!(
+            orphan.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_waits_for_the_entry_it_needs_and_no_longer() {
+        let mut state_machine = MemStateMachine::default();
+        let live = LiveState {
+            inner: state_machine.inner.clone(),
+        };
+        {
+            let mut inner = state_machine.inner.write().await;
+            inner.last_applied = Some(test_log_id(3));
+        }
+        for applied in [0, 3] {
+            timeout(Duration::from_secs(1), live.applied_up_to(applied))
+                .await
+                .expect("an index that is applied already is not waited for");
+        }
+
+        let reader = tokio::spawn({
+            let live = live.clone();
+            async move { live.applied_up_to(6).await }
+        });
+        while !state_machine
+            .inner
+            .read()
+            .await
+            .applied_waiters
+            .lock()
+            .contains_key(&6)
+        {
+            tokio::task::yield_now().await;
+        }
+        assert!(!reader.is_finished(), "entry 6 is not applied yet");
+
+        let entries = vec![
+            Ok((entry(4, EntryPayload::Blank), None)),
+            Ok((
+                entry(
+                    5,
+                    EntryPayload::Normal(RaftRequest::Apply(Operation::Set {
+                        key: Bytes::from_static(b"key"),
+                        value: Bytes::from_static(b"value"),
+                    })),
+                ),
+                None,
+            )),
+            Ok((entry(6, EntryPayload::Blank), None)),
+            Ok((entry(7, EntryPayload::Blank), None)),
+        ];
+        state_machine
+            .apply(tokio_stream::iter(entries))
+            .await
+            .expect("entries should apply");
+        timeout(Duration::from_secs(1), reader)
+            .await
+            .expect("applying the entry releases the reader waiting for it")
+            .expect("the reader task should join");
+        let inner = state_machine.inner.read().await;
+        assert_eq!(inner.last_applied, Some(test_log_id(7)));
+        assert!(
+            !inner
+                .applied_waiters
+                .any
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
     }
 
     #[tokio::test]
