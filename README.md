@@ -1,6 +1,6 @@
 # alias-cache
 
-A Redis-compatible key-value store where your data doesn't disappear. Every write goes through Raft majority replication before it's acknowledged — kill the leader mid-write, fail over, restart nodes, and nothing you got an `OK` for is ever lost. Linearizable reads at hundreds of thousands of ops per second, on the same storage engine TiKV uses for its own WAL.
+A Redis-compatible key-value store where your data doesn't disappear. Every write goes through Raft majority replication before it's acknowledged — kill the leader mid-write, fail over, restart nodes, and nothing you got an `OK` for is ever lost. Linearizable reads at more than a million ops per second, on the same storage engine TiKV uses for its own WAL.
 
 https://aliasjeff.github.io/alias-cache/
 
@@ -12,13 +12,15 @@ And it's fast. Not "fast for a consistent database". Fast:
 
 | Workload | Throughput |
 | --- | ---: |
-| 95% reads / 5% writes | 739,194 ops/s |
-| 50% reads / 50% writes | 429,120 ops/s |
-| 5% reads / 95% writes | 319,639 ops/s |
-| Pure writes | ~207,000 ops/s |
-| Pure reads (linearizable GET) | ~372,000 ops/s |
+| 95% reads / 5% writes | ~745,000 ops/s |
+| 50% reads / 50% writes | ~272,000 ops/s |
+| 5% reads / 95% writes | ~249,000 ops/s |
+| Pure writes | ~289,000 ops/s |
+| Pure reads (linearizable GET) | ~1,380,000 ops/s |
 
-3-node cluster, 512 connections, 400k keys, every number zero-error under full Raft majority replication. Each write is durable on a quorum before it's acknowledged — a guarantee an async-replica Redis setup cannot make at any throughput.
+3-node cluster, 512 connections pipelined 16 deep, 400k keys, every number zero-error under full Raft majority replication. Each write is durable on a quorum before it's acknowledged — a guarantee an async-replica Redis setup cannot make at any throughput.
+
+Latency holds up where throughput numbers say nothing. One connection sending one command at a time and waiting for each answer gets a linearizable GET back in 0.017 ms and an acknowledged SET back in 0.16 ms, p50. Group commit has no timer in it: a batch commits with whatever is queued the moment it is formed, so a lone write doesn't wait for one.
 
 Expiry at scale is a solved problem too: 100,000 keys expiring in the same second are reclaimed by a **single Raft log entry**, through a hierarchical timing wheel that finds due keys in O(1) amortized time — no keyspace scanning, no latency spikes, no per-key overhead.
 
@@ -65,7 +67,7 @@ docker compose up --build --detach
 ## What you get
 
 - **Durability that survives failover** — every acknowledged write is on a Raft quorum. Leader death, network partitions, node restarts: nothing acknowledged is lost.
-- **Linearizable reads at scale** — lease-based reads serve straight from the leader's state machine at ~372,000 GETs/s, falling back to ReadIndex with fail-closed semantics under partitions.
+- **Linearizable reads at scale** — lease-based reads serve straight from the leader's state machine at ~1,380,000 GETs/s, falling back to ReadIndex with fail-closed semantics under partitions.
 - **Full RESP2/RESP3 protocol** — pipelines, inline commands, `HELLO` negotiation. Standard Redis clients connect without modification.
 - **Rich data types** — Strings with the full SET option matrix, Hash, List, Set, Sorted Set, Bitmap (including BITOP), Streams, and Bloom filters with deterministic cross-replica hashing. Sets and hashes are insertion-ordered arrays with an O(1) side index: SPOP/SRANDMEMBER/HRANDFIELD sample at O(1), and the sampling seed rides in the Raft entry, so every replica pops the same members without replicating the choice.
 - **Transactions without races** — MULTI/EXEC with WATCH optimistic locking; the CAS check and the writes commit in the same log entry, so there is no check-then-write window on any replica.
@@ -78,25 +80,32 @@ docker compose up --build --detach
 ## How it stays fast
 
 - **TiKV raft-engine as the WAL** — segmented log with group-commit fsync; write throughput doesn't decay as the log grows.
-- **Pipelined replication** — each replication stream is one persistent connection with bounded in-flight AppendEntries and in-order streaming responses, instead of the default send-one-wait-one round trips.
-- **Group commit with idle flush** — the leader merges every connection's pipeline into batched commits; when write bursts go quiet, the group flushes early so reads behind them aren't stalled.
+- **Pipelined replication** — each replication stream is one persistent connection with bounded in-flight AppendEntries and in-order streaming responses, instead of the default send-one-wait-one round trips. The other RPCs between nodes go over kept connections as well, each with its length prefix and its payload in a single write.
+- **Group commit without a timer** — the leader merges every connection's pipeline into batched commits, and a batch goes the moment it is formed, with whatever is queued: a lone SET isn't held for a timer, and a burst isn't held for company.
+- **Reads where the data is** — a read takes the state lock on its own connection's task, sixty-four reads to a taking of it, instead of queueing on the state machine's worker behind every apply. A read that has to wait for a committed entry to be applied stands in a queue keyed by log index and is woken by that entry alone.
 - **Timing wheel expiry** — see above. Mass TTL churn costs one consensus entry, not one per key.
-- **Incremental snapshots** — snapshot builds are byte concatenation over a durable base plus delta appends, rate-limited off the hot path.
+- **Snapshots off the hot path** — a build is one small delta append beside a durable base, and the blob is put together only when a node really needs it, which is rare. When the deltas outgrow their bounds the base is rebuilt from the files alone: no lock on the live state, and nothing for a read or a write to wait for.
 
 ## Verify it yourself
 
 ```bash
-cargo test --workspace --locked      # 268 tests, including OpenRaft's full storage contract suite
+cargo test --workspace --locked      # 281 tests, including OpenRaft's full storage contract suite
 python3 scripts/smoke_cluster.py     # real 3-node failover: kill the leader, watch recovery
 
 cargo build --release
-./target/release/alias-cache-benchmark \
-  --address 127.0.0.1:9401 --mode pwrite \
-  --clients 512 --pipeline 16 --key-space 400000 \
-  --value-size 16 --time 30 --write-percent 50
+# Four load generators, 128 connections each, streamed without waiting for replies.
+# The table above is their throughput summed: one generator on its own runs out of
+# steam before the cluster does.
+for i in 1 2 3 4; do
+  ./target/release/alias-cache-benchmark \
+    --address 127.0.0.1:9401 --mode pwrite \
+    --clients 128 --pipeline 16 --key-space 400000 \
+    --value-size 16 --time 30 --write-percent 50 &
+done
+wait
 ```
 
-Every number in this README comes from that benchmark tool, on the cluster sizes and conditions stated. Run it on your own hardware.
+Every number in this README comes from that benchmark tool, on the cluster sizes and conditions stated, with the three nodes and the four generators sharing one 10-core Apple M4. Run it on your own hardware.
 
 ## Building
 
