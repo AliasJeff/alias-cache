@@ -8565,8 +8565,17 @@ mod tests {
             b"(a",
             b"REV",
         ];
-        let previous_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
+        // The hook is the whole process's and the tests run side by side:
+        // only a panic caught on this thread is kept quiet, never another
+        // test's, whose failure would then be reported with nothing said.
+        let here = std::thread::current().id();
+        let previous_hook = std::sync::Arc::new(std::panic::take_hook());
+        let others = std::sync::Arc::clone(&previous_hook);
+        std::panic::set_hook(Box::new(move |info| {
+            if std::thread::current().id() != here {
+                others(info);
+            }
+        }));
         let mut panics = Vec::new();
         let mut produced_writes = std::collections::BTreeSet::new();
         for seed in 0..11 {
@@ -8605,7 +8614,7 @@ mod tests {
                 }
             }
         }
-        std::panic::set_hook(previous_hook);
+        std::panic::set_hook(Box::new(move |info| previous_hook(info)));
         assert!(panics.is_empty(), "client input that panics: {panics:#?}");
 
         // Routing follows the table's write flag, so the flag must match
