@@ -1203,7 +1203,7 @@ fn frame_to_lua(lua: &Lua, frame: &Frame, resp: u8) -> mlua::Result<LuaValue> {
         Frame::BulkString(value) => text(value)?,
         Frame::Null | Frame::NullArray if resp == 3 => LuaValue::Nil,
         Frame::Null | Frame::NullArray => LuaValue::Boolean(false),
-        Frame::Array(items) => sequence(lua, items, resp)?,
+        Frame::Array(items) | Frame::Replies(items) => sequence(lua, items, resp)?,
         Frame::Map(pairs) if resp == 3 => {
             let inner = lua.create_table_with_capacity(0, pairs.len())?;
             for (key, value) in pairs {

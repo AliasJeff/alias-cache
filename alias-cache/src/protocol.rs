@@ -39,6 +39,11 @@ pub enum Frame {
         pairs: Vec<(Frame, Frame)>,
         resp2: Resp2MapEncoding,
     },
+    /// Several replies written one after another where there is room for
+    /// one: the confirmations of a pub/sub command queued in a MULTI, each
+    /// its own array on the wire as Redis writes it. Never read back, and
+    /// last for the same reason as the rest.
+    Replies(Vec<Frame>),
 }
 
 /// What a map with another RESP2 shape than the flat key-value list comes
@@ -65,7 +70,8 @@ impl PartialEq for Frame {
             (Self::Double(left), Self::Double(right)) => left.to_bits() == right.to_bits(),
             (Self::Array(left), Self::Array(right))
             | (Self::Set(left), Self::Set(right))
-            | (Self::Push(left), Self::Push(right)) => left == right,
+            | (Self::Push(left), Self::Push(right))
+            | (Self::Replies(left), Self::Replies(right)) => left == right,
             (Self::Map(left), Self::Map(right)) => left == right,
             (
                 Self::MapWithResp2 {
@@ -309,6 +315,12 @@ impl Frame {
                 output.extend_from_slice(b"\r\n");
                 for value in values {
                     value.encode_for(version, output)?;
+                }
+                Ok(())
+            }
+            Self::Replies(replies) => {
+                for reply in replies {
+                    reply.encode_for(version, output)?;
                 }
                 Ok(())
             }
@@ -866,6 +878,7 @@ impl fmt::Display for Frame {
             Self::MapWithResp2 { pairs, .. } => write!(formatter, "%{} pairs", pairs.len()),
             Self::Set(values) => write!(formatter, "~{} elements", values.len()),
             Self::Push(values) => write!(formatter, ">{} elements", values.len()),
+            Self::Replies(replies) => write!(formatter, "{} replies in a row", replies.len()),
             Self::BigNumber(value) => write!(formatter, "({} bytes)", value.len()),
             Self::VerbatimString { format, data } => {
                 write!(

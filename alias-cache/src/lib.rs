@@ -5,6 +5,7 @@ pub mod info;
 pub mod lua;
 pub mod node_state;
 pub mod protocol;
+pub mod pubsub;
 pub mod raft;
 pub mod raft_engine_store;
 pub mod sentinel;

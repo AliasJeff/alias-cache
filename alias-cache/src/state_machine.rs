@@ -8185,7 +8185,7 @@ fn parse_scan_options(
 /// class (a leading `^` negates it, `a-z` is a range whichever way it is
 /// written, `\` escapes), `\` any one byte literally, a trailing one
 /// included.
-fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
+pub(crate) fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
     /// Where the class opened at `from` closes, if it does.
     fn class_end(pattern: &[u8], from: usize) -> Option<usize> {
         let mut index = from;

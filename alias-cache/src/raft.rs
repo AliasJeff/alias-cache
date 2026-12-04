@@ -223,6 +223,11 @@ pub enum NetworkRequest {
     /// request: one barrier and one round trip for all of them. Kept last,
     /// since the variants ride the wire as their position.
     Reads(Vec<Request>),
+    /// Published messages in the order they were published on the sender,
+    /// for the subscribers on the node they are sent to. What queued up while
+    /// the last lot was on its way goes together. Kept last for the same
+    /// reason.
+    Publish(Vec<(Bytes, Bytes)>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -236,6 +241,8 @@ pub enum NetworkResponse {
     /// The replies to [`NetworkRequest::Reads`], in order; or why there are
     /// none, `MOVED <address>` first among them. Last for the same reason.
     Reads(Result<Vec<Frame>, String>),
+    /// A published message was delivered to this node's subscribers.
+    Published,
 }
 
 pub const NETWORK_MAX_FRAME: usize = 64 * 1024 * 1024;
@@ -1468,6 +1475,34 @@ pub async fn send_read_request(
         NetworkResponse::Reads(Err(error)) => Err(Error::server(error)),
         _ => Err(Error::server("unexpected read rpc response")),
     }
+}
+
+/// Hand published messages to one node, in order, for the subscribers it
+/// has. One round trip for the lot.
+pub async fn send_publish(
+    address: &str,
+    messages: Vec<(Bytes, Bytes)>,
+    tls_connector: Option<TlsConnector>,
+) -> CacheResult<()> {
+    let option = RPCOption::new(Duration::from_secs(1));
+    match send_rpc(
+        address,
+        NetworkRequest::Publish(messages),
+        &option,
+        tls_connector,
+    )
+    .await
+    {
+        Ok(NetworkResponse::Published) => Ok(()),
+        Ok(_) => Err(Error::server("unexpected publish rpc response")),
+        Err(error) => Err(Error::server(format!("send publish request: {error}"))),
+    }
+}
+
+/// The node a raft instance is.
+pub fn node_id(raft: &RaftHandle) -> u64 {
+    use openraft::rt::WatchReceiver;
+    raft.metrics().borrow_watched().id
 }
 
 pub async fn execute_client_request_with_id(
@@ -4066,6 +4101,13 @@ async fn handle_raft_rpc(
             NetworkRequest::Reads(requests) => {
                 let live = live_state(&raft).await;
                 NetworkResponse::Reads(read_run(&raft, live.as_ref(), &requests).await)
+            }
+            NetworkRequest::Publish(messages) => {
+                let registry = crate::pubsub::registry(node_id(&raft));
+                for (channel, message) in messages {
+                    registry.publish(&channel, &message, false);
+                }
+                NetworkResponse::Published
             }
             NetworkRequest::Script(plan) => {
                 let response =

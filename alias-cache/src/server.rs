@@ -355,6 +355,7 @@ async fn handle_raft_connection(
     // state's lock, instead of waiting its turn on the state machine's
     // worker with every other read on the node.
     let live = crate::raft::live_state(&raft).await;
+    let client = client.on_node(crate::raft::node_id(&raft));
     loop {
         tokio::select! {
             result = stream.read(&mut input) => {
@@ -402,8 +403,14 @@ async fn handle_raft_connection(
                         true
                     });
                 // An unauthenticated connection always takes the ordered
-                // path: that is where the NOAUTH gate lives.
+                // path: that is where the NOAUTH gate lives. So does a
+                // RESP2 subscriber: every command of theirs is checked there
+                // against the few it may run, since any other reply could
+                // not be told from a message.
+                let gated = resp_version == RespVersion::Resp2
+                    && client.record.subscriber.is_subscribed();
                 let parallel = transaction.is_none()
+                    && !gated
                     && (password.is_none() || authenticated)
                     && parsed.iter().all(|result| {
                         matches!(result, Ok(request) if is_pipeline_safe(request))
@@ -505,44 +512,193 @@ async fn handle_raft_connection(
                     continue;
                 }
                 for parsed in parsed {
-                    let response = match parsed {
-                        Ok(request) => {
-                            handle_transaction_command(
-                                &raft,
-                                &mut transaction,
-                                &mut watched,
-                                &client,
-                                request,
-                                &sentinel_context,
-                                &stats,
-                                &mut resp_version,
-                                &mut authenticated,
-                                password.as_deref(),
-                                tls_connector.clone(),
-                            )
-                            .await
-                        }
-                        Err(error) => crate::protocol::error_frame(error),
+                    // `None`: pub/sub answered with pushes of its own, which
+                    // went out in their turn already.
+                    let response: Option<Frame> = match parsed {
+                        Ok(request) => match pubsub_step(
+                            &raft,
+                            &client,
+                            &request,
+                            transaction.is_some(),
+                            resp_version,
+                            password.is_none() || authenticated,
+                            tls_connector.clone(),
+                        )
+                        .await
+                        {
+                            PubSubStep::Pass => Some(
+                                handle_transaction_command(
+                                    &raft,
+                                    &mut transaction,
+                                    &mut watched,
+                                    &client,
+                                    request,
+                                    &sentinel_context,
+                                    &stats,
+                                    &mut resp_version,
+                                    &mut authenticated,
+                                    password.as_deref(),
+                                    tls_connector.clone(),
+                                )
+                                .await,
+                            ),
+                            PubSubStep::Answered(frame) => Some(frame),
+                            PubSubStep::Pushed => {
+                                // A confirmation is a reply like any other:
+                                // what was answered before it goes first, and
+                                // it goes before what is answered after.
+                                flush_buffered(&mut stream, &mut output).await?;
+                                write_pushes(&client, &mut stream, resp_version).await?;
+                                None
+                            }
+                        },
+                        Err(error) => Some(crate::protocol::error_frame(error)),
                     };
                     // SHUTDOWN answers by closing.
                     if client.closing.swap(false, std::sync::atomic::Ordering::Relaxed) {
                         flush_buffered(&mut stream, &mut output).await?;
                         return close_connection(&mut stream).await;
                     }
-                    buffer_response(&mut stream, &mut output, &response, resp_version).await?;
+                    if let Some(response) = response {
+                        buffer_response(&mut stream, &mut output, &response, resp_version)
+                            .await?;
+                    }
                 }
                 flush_buffered(&mut stream, &mut output).await?;
                 if quit {
                     return close_connection(&mut stream).await;
                 }
+                // What was published to the connection while it was at work.
+                write_pushes(&client, &mut stream, resp_version).await?;
             }
             result = wait_for_shutdown(shutdown.clone()) => {
                 result?;
                 return close_connection(&mut stream).await;
             }
+            // A message for a subscriber arrives whenever it is published.
+            _ = client.record.subscriber.waiting() => {
+                write_pushes(&client, &mut stream, resp_version).await?;
+            }
             _ = client.killed() => return close_connection(&mut stream).await,
         }
     }
+}
+
+/// Write what pub/sub delivered to the connection and it has not written
+/// yet. A subscriber that let too much pile up is let go instead.
+async fn write_pushes(
+    client: &ClientState,
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    resp_version: RespVersion,
+) -> Result<()> {
+    let subscriber = &client.record.subscriber;
+    if subscriber.is_dropped() {
+        return close_connection(stream).await;
+    }
+    let frames = subscriber.take_pending();
+    if frames.is_empty() {
+        return Ok(());
+    }
+    let mut output = BytesMut::new();
+    for frame in frames {
+        buffer_response(stream, &mut output, &frame, resp_version).await?;
+    }
+    flush_buffered(stream, &mut output).await
+}
+
+/// What becomes of a pub/sub command on a connection outside MULTI.
+enum PubSubStep {
+    /// Another command's, or one queued for EXEC.
+    Pass,
+    /// One reply, in the ordinary place.
+    Answered(Frame),
+    /// Its confirmations are in front of the connection, and went out in
+    /// their turn among the replies.
+    Pushed,
+}
+
+/// A pub/sub command outside MULTI, and the gate a subscriber lives behind
+/// under RESP2, where a reply to anything else could not be told from a
+/// message. The gate comes first, as it does in Redis: then a command inside
+/// a transaction is left to be queued, to run at EXEC in its turn.
+#[allow(clippy::too_many_arguments)]
+async fn pubsub_step(
+    raft: &RaftHandle,
+    client: &ClientState,
+    request: &crate::protocol::Request,
+    in_multi: bool,
+    resp_version: RespVersion,
+    authenticated: bool,
+    tls_connector: Option<TlsConnector>,
+) -> PubSubStep {
+    let crate::protocol::Request::Command(arguments) = request;
+    let Some(command) = arguments.first() else {
+        return PubSubStep::Pass;
+    };
+    let subscriber = &client.record.subscriber;
+    if resp_version == RespVersion::Resp2
+        && subscriber.is_subscribed()
+        && !crate::pubsub::allowed_in_subscribe_mode(command)
+    {
+        // What is wrong with the command is said first, the way Redis does,
+        // by whoever would answer it.
+        let broken = if is_local_command(command) {
+            check_local_command(request).err()
+        } else if is_script_command(command) {
+            check_script_shape(request).err()
+        } else if is_transaction_word(command) {
+            transaction_shape_error(arguments)
+        } else {
+            crate::state_machine::StateMachine::validate_queued_command(request)
+                .err()
+                .map(Frame::error)
+        };
+        return PubSubStep::Answered(
+            broken.unwrap_or_else(|| crate::pubsub::not_in_this_context(&listed_name(arguments))),
+        );
+    }
+    if in_multi || !authenticated || !crate::pubsub::is_command(command) {
+        return PubSubStep::Pass;
+    }
+    match crate::pubsub::execute(raft, &client.pubsub, subscriber, request, tls_connector).await {
+        Some(crate::pubsub::Outcome::Reply(frame)) => PubSubStep::Answered(frame),
+        Some(crate::pubsub::Outcome::Confirmations(frames)) => {
+            subscriber.queue(frames);
+            PubSubStep::Pushed
+        }
+        None => PubSubStep::Pass,
+    }
+}
+
+fn is_transaction_word(command: &[u8]) -> bool {
+    [b"MULTI".as_slice(), b"EXEC", b"DISCARD", b"WATCH"]
+        .iter()
+        .any(|word| command.eq_ignore_ascii_case(word))
+}
+
+/// What is wrong with the shape of MULTI, EXEC, DISCARD and WATCH: nothing
+/// once theirs is right.
+fn transaction_shape_error(arguments: &[Bytes]) -> Option<Frame> {
+    let command = arguments.first()?.as_ref();
+    let name = [
+        (b"MULTI".as_slice(), "multi"),
+        (b"EXEC", "exec"),
+        (b"DISCARD", "discard"),
+        (b"WATCH", "watch"),
+    ]
+    .into_iter()
+    .find(|(word, _)| command.eq_ignore_ascii_case(word))
+    .map(|(_, name)| name)?;
+    let wrong = if name == "watch" {
+        arguments.len() < 2
+    } else {
+        arguments.len() != 1
+    };
+    wrong.then(|| {
+        Frame::error(format!(
+            "ERR wrong number of arguments for '{name}' command"
+        ))
+    })
 }
 
 async fn close_connection(stream: &mut (impl tokio::io::AsyncWrite + Unpin)) -> Result<()> {
@@ -589,10 +745,19 @@ const ORDERED_COMMAND_NAMES: &[&[u8]] = &[
     b"EVAL",
     b"EVALSHA",
     b"SCRIPT",
+    b"SUBSCRIBE",
+    b"UNSUBSCRIBE",
+    b"PSUBSCRIBE",
+    b"PUNSUBSCRIBE",
+    b"SSUBSCRIBE",
+    b"SUNSUBSCRIBE",
+    b"PUBLISH",
+    b"SMESSAGE",
+    b"PUBSUB",
 ];
 
 /// Connection-level command names that must stay on the ordered path.
-const fn connection_command_names() -> &'static [&'static [u8]; 11] {
+const fn connection_command_names() -> &'static [&'static [u8]; 20] {
     &[
         b"HELLO",
         b"AUTH",
@@ -605,6 +770,15 @@ const fn connection_command_names() -> &'static [&'static [u8]; 11] {
         b"TIME",
         b"SHUTDOWN",
         b"RESET",
+        b"SUBSCRIBE",
+        b"UNSUBSCRIBE",
+        b"PSUBSCRIBE",
+        b"PUNSUBSCRIBE",
+        b"SSUBSCRIBE",
+        b"SUNSUBSCRIBE",
+        b"PUBLISH",
+        b"SMESSAGE",
+        b"PUBSUB",
     ]
 }
 
@@ -638,14 +812,33 @@ fn connection_command(
     if configured_password.is_some() && !*authenticated {
         return Some(Frame::error("NOAUTH Authentication required."));
     }
+    if crate::pubsub::is_command(command) {
+        // The shape only. What a pub/sub command does is its connection's
+        // to do, on the node it is on.
+        if let Some(error) = crate::pubsub::check(request) {
+            return Some(error);
+        }
+    }
     if command.eq_ignore_ascii_case(b"SELECT") {
         return Some(select_command(arguments));
     }
     if command.eq_ignore_ascii_case(b"PING") {
+        if ![1, 2].contains(&arguments.len()) {
+            return Some(Frame::error(
+                "ERR wrong number of arguments for 'ping' command",
+            ));
+        }
+        if *resp_version == RespVersion::Resp2 && client.record.subscriber.is_subscribed() {
+            // An array, like every other reply to a subscriber: a bare
+            // PONG would read as one.
+            return Some(Frame::Array(vec![
+                Frame::bulk_string("pong"),
+                Frame::bulk_string(arguments.get(1).cloned().unwrap_or_default()),
+            ]));
+        }
         return Some(match arguments.len() {
             1 => Frame::simple_string("PONG"),
-            2 => Frame::bulk_string(arguments[1].clone()),
-            _ => Frame::error("ERR wrong number of arguments for 'ping' command"),
+            _ => Frame::bulk_string(arguments[1].clone()),
         });
     }
     if command.eq_ignore_ascii_case(b"ECHO") {
@@ -936,7 +1129,7 @@ fn is_client_kind(kind: &[u8]) -> bool {
 /// Whether a connection is of a CLIENT LIST type. Every connection here is
 /// normal or a subscriber: nothing is a master or a replica of a client.
 fn is_of_kind(record: &ClientRecord, kind: &[u8]) -> bool {
-    let subscribed = details_of(record).subscribed;
+    let subscribed = record.subscriber.is_subscribed();
     match kind.to_ascii_lowercase().as_slice() {
         b"normal" => !subscribed,
         b"pubsub" => subscribed,
@@ -1043,6 +1236,9 @@ struct ClientRecord {
     /// Signalled by CLIENT KILL; the connection's loop waits on it.
     kill: tokio::sync::Notify,
     details: std::sync::Mutex<ClientDetails>,
+    /// What the connection is subscribed to, and what pub/sub delivered to
+    /// it that is not written yet.
+    subscriber: Arc<crate::pubsub::Subscriber>,
 }
 
 /// The parts of that line that change while the connection lives.
@@ -1055,7 +1251,6 @@ struct ClientDetails {
     command: String,
     resp: u8,
     in_multi: bool,
-    subscribed: bool,
     seen_at_ms: u64,
 }
 
@@ -1070,6 +1265,8 @@ struct ClientState {
     /// touches LRU clocks on a client's behalf, so the flags only read back.
     no_evict: std::sync::atomic::AtomicBool,
     no_touch: std::sync::atomic::AtomicBool,
+    /// The subscriptions of the node this connection is on.
+    pubsub: Arc<crate::pubsub::PubSub>,
 }
 
 /// Commands whose second word is a subcommand, as CLIENT LIST prints them.
@@ -1086,6 +1283,26 @@ const CONTAINER_COMMANDS: &[&[u8]] = &[
     b"SLOWLOG",
     b"XINFO",
 ];
+
+/// How CLIENT LIST writes a command: lower case, and a subcommand joined
+/// to its container with `|`.
+fn listed_name(arguments: &[Bytes]) -> String {
+    let container = arguments
+        .first()
+        .is_some_and(|name| CONTAINER_COMMANDS.contains(&name.as_ref()));
+    let mut command = String::new();
+    for (position, argument) in arguments
+        .iter()
+        .take(if container { 2 } else { 1 })
+        .enumerate()
+    {
+        if position == 1 {
+            command.push('|');
+        }
+        command.push_str(&text(argument).to_lowercase());
+    }
+    command
+}
 
 impl ClientState {
     /// Open the connection's line. With addresses it is one of the listed
@@ -1105,6 +1322,7 @@ impl ClientState {
                 seen_at_ms: now_ms(),
                 ..Default::default()
             }),
+            subscriber: crate::pubsub::Subscriber::new(),
         });
         if endpoints.is_some() {
             let mut clients = clients();
@@ -1118,7 +1336,17 @@ impl ClientState {
             closing: std::sync::atomic::AtomicBool::new(false),
             no_evict: std::sync::atomic::AtomicBool::new(false),
             no_touch: std::sync::atomic::AtomicBool::new(false),
+            // On no node yet: the connection's loop moves it to its node's.
+            pubsub: crate::pubsub::registry(0),
         }
+    }
+
+    /// On the node this raft instance is: its subscriptions are the node's
+    /// from here on, and a message published anywhere in the cluster reaches
+    /// it once.
+    fn on_node(mut self, node: u64) -> Self {
+        self.pubsub = crate::pubsub::registry(node);
+        self
     }
 
     fn id(&self) -> u64 {
@@ -1156,22 +1384,8 @@ impl ClientState {
     /// fields of CLIENT LIST.
     fn note_command(&self, request: &crate::protocol::Request, resp: u8, in_multi: bool) {
         let crate::protocol::Request::Command(arguments) = request;
-        let container = arguments
-            .first()
-            .is_some_and(|name| CONTAINER_COMMANDS.contains(&name.as_ref()));
-        let mut command = String::new();
-        for (position, argument) in arguments
-            .iter()
-            .take(if container { 2 } else { 1 })
-            .enumerate()
-        {
-            if position == 1 {
-                command.push('|');
-            }
-            command.push_str(&text(argument).to_lowercase());
-        }
         let mut details = details_of(&self.record);
-        details.command = command;
+        details.command = listed_name(arguments);
         details.resp = resp;
         details.in_multi = in_multi;
         details.seen_at_ms = now_ms();
@@ -1199,8 +1413,11 @@ impl Drop for ClientState {
     /// A connection that ended is off the list at once: CLIENT LIST and
     /// CLIENT KILL do not name it in the moment before its task returns.
     fn drop(&mut self) {
-        let mut clients = clients();
-        clients.retain(|known| known.as_ptr() != Arc::as_ptr(&self.record));
+        {
+            let mut clients = clients();
+            clients.retain(|known| known.as_ptr() != Arc::as_ptr(&self.record));
+        }
+        self.pubsub.remove(&self.record.subscriber);
     }
 }
 
@@ -1224,16 +1441,23 @@ fn details_of(record: &ClientRecord) -> std::sync::MutexGuard<'_, ClientDetails>
 /// One connection as CLIENT LIST prints it, newline included.
 fn line_of(record: &ClientRecord) -> String {
     let details = details_of(record);
+    let (sub, psub, ssub) = record.subscriber.counts();
+    let flags = match (details.in_multi, record.subscriber.is_subscribed()) {
+        (false, false) => "N",
+        (true, false) => "x",
+        (false, true) => "P",
+        (true, true) => "xP",
+    };
     let now = now_ms();
     format!(
-        "id={} addr={} laddr={} fd=-1 name={} age={} idle={} flags={} db=0 sub=0 psub=0 multi={} qbuf=0 qbuf-free=0 argv-mem=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd={} user=default redir=-1 resp={} lib-name={} lib-ver={}\n",
+        "id={} addr={} laddr={} fd=-1 name={} age={} idle={} flags={} db=0 sub={sub} psub={psub} ssub={ssub} multi={} qbuf=0 qbuf-free=0 argv-mem=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd={} user=default redir=-1 resp={} lib-name={} lib-ver={}\n",
         record.id,
         record.addr,
         record.laddr,
         text(&details.name),
         now.saturating_sub(record.connected_at_ms) / 1000,
         now.saturating_sub(details.seen_at_ms) / 1000,
-        if details.in_multi { "x" } else { "N" },
+        flags,
         if details.in_multi { 0 } else { -1 },
         details.command,
         details.resp,
@@ -1520,6 +1744,7 @@ async fn local_command(
     resp_version: &mut RespVersion,
     authenticated: &mut bool,
     configured_password: Option<&[u8]>,
+    tls_connector: Option<TlsConnector>,
 ) -> Option<Frame> {
     if let Some(response) = connection_command(
         request,
@@ -1529,6 +1754,23 @@ async fn local_command(
         configured_password,
     ) {
         return Some(response);
+    }
+    // A pub/sub command queued in a MULTI runs here, on the connection that
+    // queued it; its confirmations take the command's place in the answer.
+    match crate::pubsub::execute(
+        raft,
+        &client.pubsub,
+        &client.record.subscriber,
+        request,
+        tls_connector,
+    )
+    .await
+    {
+        Some(crate::pubsub::Outcome::Reply(frame)) => return Some(frame),
+        Some(crate::pubsub::Outcome::Confirmations(frames)) => {
+            return Some(Frame::Replies(frames));
+        }
+        None => {}
     }
     if let Some(response) = sentinel::execute(raft, sentinel_context, request).await {
         return Some(response);
@@ -1628,12 +1870,14 @@ async fn handle_transaction_command(
             return Frame::error("ERR wrong number of arguments for 'reset' command");
         }
         // A fresh connection on the same socket: no transaction, nothing
-        // watched, RESP2, no name, and the access a new connection gets.
+        // watched or subscribed, RESP2, no name, and the access a new
+        // connection gets.
         *transaction = None;
         watched.clear();
         *resp_version = RespVersion::Resp2;
         *authenticated = configured_password.is_none();
         client.reset();
+        client.pubsub.remove(&client.record.subscriber);
         return Frame::simple_string("RESET");
     }
     // QUIT does not wait for EXEC either: it closes the connection the
@@ -1649,6 +1893,7 @@ async fn handle_transaction_command(
             resp_version,
             authenticated,
             configured_password,
+            tls_connector.clone(),
         )
         .await
         {
@@ -1735,13 +1980,17 @@ async fn handle_transaction_command(
         }
         if !requests.is_empty() {
             let expectations = expectations.into_iter().collect();
-            let replicated =
-                match execute_transaction_with_tls(raft, requests, expectations, tls_connector)
-                    .await
-                {
-                    Frame::Array(replicated) => replicated,
-                    other => return other,
-                };
+            let replicated = match execute_transaction_with_tls(
+                raft,
+                requests,
+                expectations,
+                tls_connector.clone(),
+            )
+            .await
+            {
+                Frame::Array(replicated) => replicated,
+                other => return other,
+            };
             for (position, reply) in replicated_at.into_iter().zip(replicated) {
                 replies[position] = reply;
             }
@@ -1758,6 +2007,7 @@ async fn handle_transaction_command(
                 resp_version,
                 authenticated,
                 configured_password,
+                tls_connector.clone(),
             )
             .await
             .unwrap_or_else(|| {
@@ -1889,7 +2139,7 @@ async fn exec_with_scripts(
         },
         watch_expectations: expectations.into_iter().collect(),
     };
-    let mut replies = match run_script_plan(raft, stats, tls_connector, plan).await {
+    let mut replies = match run_script_plan(raft, stats, tls_connector.clone(), plan).await {
         Frame::Array(replies) => replies,
         frame => return frame,
     };
@@ -1905,6 +2155,7 @@ async fn exec_with_scripts(
             resp_version,
             authenticated,
             configured_password,
+            tls_connector.clone(),
         )
         .await
         .unwrap_or_else(|| {
@@ -1946,7 +2197,7 @@ async fn script_command(
         },
         watch_expectations: Vec::new(),
     };
-    run_script_plan(raft, stats, tls_connector, plan).await
+    run_script_plan(raft, stats, tls_connector.clone(), plan).await
 }
 
 async fn run_script_plan(
@@ -2362,6 +2613,15 @@ mod tests {
         ))
     }
 
+    /// Node ids no two test nodes share. Pub/sub is kept per node id, so two
+    /// clusters in this process with a node of the same id would have that
+    /// node's subscribers told of the other's publishes.
+    static NEXT_NODE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
+
+    fn unique_node_id() -> u64 {
+        NEXT_NODE_ID.fetch_add(1, Ordering::SeqCst)
+    }
+
     /// Buffered RESP frame reader that keeps decoder state across reads, so
     /// multiple responses arriving in one TCP segment are not lost.
     struct FrameReader {
@@ -2399,6 +2659,7 @@ mod tests {
     /// production server path, used by cluster-level connection tests.
     struct TestCluster {
         client_addrs: Vec<SocketAddr>,
+        node_ids: Vec<u64>,
         rafts: Vec<Arc<RaftHandle>>,
         connection_tasks: Vec<tokio::task::JoinHandle<()>>,
         rpc_tasks: Vec<(watch::Sender<bool>, tokio::task::JoinHandle<()>)>,
@@ -2412,13 +2673,14 @@ mod tests {
         let root = unique_server_dir(name);
         let mut raft_listeners = Vec::new();
         let mut nodes = BTreeMap::new();
-        for index in 1..=3_u64 {
+        let node_ids: Vec<u64> = (0..3).map(|_| unique_node_id()).collect();
+        for node_id in &node_ids {
             let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
                 .await
                 .unwrap();
             let address = listener.local_addr().unwrap();
             nodes.insert(
-                index,
+                *node_id,
                 Node {
                     addr: address.to_string(),
                 },
@@ -2432,7 +2694,7 @@ mod tests {
         let mut rpc_tasks = Vec::new();
         let mut connection_tasks = Vec::new();
         for (index, raft_listener) in raft_listeners.into_iter().enumerate() {
-            let node_id = u64::try_from(index + 1).unwrap();
+            let node_id = node_ids[index];
             let client_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
                 .await
                 .unwrap();
@@ -2497,6 +2759,7 @@ stand_in_client(),
         }
         TestCluster {
             client_addrs,
+            node_ids,
             rafts,
             connection_tasks,
             rpc_tasks,
@@ -2523,13 +2786,35 @@ stand_in_client(),
                     if let Some(leader) = observed[0]
                         && observed.iter().all(|leader_id| *leader_id == observed[0])
                     {
-                        return usize::try_from(leader - 1).unwrap();
+                        return self
+                            .node_ids
+                            .iter()
+                            .position(|node_id| *node_id == leader)
+                            .expect("the leader is one of the nodes");
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
             .await
             .expect("cluster should elect an agreed leader")
+        }
+
+        /// Wait until every node knows the whole cluster. One that has not
+        /// heard from the leader yet does not know its peers: a publish
+        /// there reaches its own subscribers and nowhere else.
+        async fn known_cluster(&self) {
+            let others = self.rafts.len() - 1;
+            timeout(Duration::from_secs(30), async {
+                while self
+                    .rafts
+                    .iter()
+                    .any(|raft| crate::pubsub::PubSub::peer_addresses(raft).len() != others)
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("every node should learn the cluster");
         }
 
         async fn shutdown(self) {
@@ -2571,7 +2856,7 @@ stand_in_client(),
         let text = String::from_utf8(data.to_vec()).unwrap();
         assert!(text.contains("# Replication"));
         assert!(text.contains("term:"));
-        assert!(text.contains(&format!("leader_id:{}", leader + 1)));
+        assert!(text.contains(&format!("leader_id:{}", cluster.node_ids[leader])));
 
         cluster.shutdown().await;
     }
@@ -2620,6 +2905,97 @@ stand_in_client(),
             "memory usage must be reported: {text}"
         );
 
+        cluster.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_message_reaches_a_subscriber_whatever_node_it_was_published_on() {
+        let cluster = spawn_three_node_cluster("pubsub").await;
+        cluster.known_cluster().await;
+        let one = Frame::Integer(1);
+        // One subscriber and one publisher on every node, all on one channel.
+        let mut subscribers = Vec::new();
+        let mut publishers = Vec::new();
+        for address in &cluster.client_addrs {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let mut frames = FrameReader::new();
+            stream
+                .write_all(&encode_command(&[b"SUBSCRIBE", b"news"]))
+                .await
+                .unwrap();
+            assert_eq!(
+                frames.next_frame(&mut stream).await,
+                confirmed(b"subscribe", b"news", 1)
+            );
+            subscribers.push((stream, frames));
+            let stream = TcpStream::connect(address).await.unwrap();
+            publishers.push((stream, FrameReader::new()));
+        }
+        let message = |text: &str| told(&[b"message", b"news", text.as_bytes()]);
+        let publish =
+            |text: &str, channel: &[u8]| encode_command(&[b"PUBLISH", channel, text.as_bytes()]);
+
+        // Published on each node in turn: the count is of that node's own
+        // subscribers, as it is in a Redis cluster, and every subscriber
+        // hears it once.
+        for (node, (stream, answers)) in publishers.iter_mut().enumerate() {
+            let text = format!("from-{node}");
+            stream.write_all(&publish(&text, b"news")).await.unwrap();
+            assert_eq!(answers.next_frame(stream).await, one);
+            for (stream, frames) in &mut subscribers {
+                assert_eq!(frames.next_frame(stream).await, message(&text));
+            }
+        }
+        // A burst from one node reaches the others whole and in order.
+        let count = 200;
+        let mut burst = Vec::new();
+        for index in 0..count {
+            burst.extend(publish(&format!("burst-{index}"), b"news"));
+        }
+        {
+            let (stream, answers) = &mut publishers[0];
+            stream.write_all(&burst).await.unwrap();
+            for _ in 0..count {
+                assert_eq!(answers.next_frame(stream).await, one);
+            }
+        }
+        for (stream, frames) in &mut subscribers {
+            for index in 0..count {
+                assert_eq!(
+                    frames.next_frame(stream).await,
+                    message(&format!("burst-{index}"))
+                );
+            }
+        }
+        // A shard channel is its node's own: told of it on another node,
+        // nobody here hears a word.
+        let (stream, frames) = &mut subscribers[1];
+        stream
+            .write_all(&encode_command(&[b"SSUBSCRIBE", b"shard"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            frames.next_frame(stream).await,
+            confirmed(b"ssubscribe", b"shard", 1)
+        );
+        let (elsewhere, answers) = &mut publishers[0];
+        elsewhere
+            .write_all(&encode_command(&[b"SMESSAGE", b"shard", b"not yours"]))
+            .await
+            .unwrap();
+        assert_eq!(answers.next_frame(elsewhere).await, Frame::Integer(0));
+        // PING answers first, and nothing of that message comes after it.
+        stream.write_all(&encode_command(&[b"PING"])).await.unwrap();
+        assert_eq!(frames.next_frame(stream).await, told(&[b"pong", b""]));
+        let (here, answers) = &mut publishers[1];
+        here.write_all(&encode_command(&[b"SMESSAGE", b"shard", b"mine"]))
+            .await
+            .unwrap();
+        assert_eq!(answers.next_frame(here).await, one);
+        assert_eq!(
+            frames.next_frame(stream).await,
+            told(&[b"smessage", b"shard", b"mine"])
+        );
         cluster.shutdown().await;
     }
 
@@ -5090,6 +5466,7 @@ stand_in_client(),
             let config = Config {
                 client_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
                 raft_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                node_id: unique_node_id(),
                 data_dir: unique_server_dir(name),
                 ..Config::default()
             };
@@ -5153,6 +5530,31 @@ stand_in_client(),
             }
         }
 
+        /// Send a command and read back just these bytes: for a reply the
+        /// request decoder keeps no frame for, an empty array.
+        async fn round_exact(&mut self, connection: usize, parts: &[&[u8]], expected: &[u8]) {
+            let (stream, frames) = &mut self.streams[connection];
+            assert!(frames.pending.is_empty(), "nothing is read out of turn");
+            stream.write_all(&encode_command(parts)).await.unwrap();
+            let mut got = Vec::with_capacity(expected.len());
+            let mut byte = [0_u8; 1];
+            while got.len() < expected.len() {
+                let read = timeout(Duration::from_secs(5), stream.read(&mut byte))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_ne!(read, 0);
+                got.push(byte[0]);
+            }
+            assert_eq!(got, expected);
+        }
+
+        /// The next frame a connection is sent, with nothing asked of it.
+        async fn hear(&mut self, connection: usize) -> Frame {
+            let (stream, frames) = &mut self.streams[connection];
+            frames.next_frame(stream).await
+        }
+
         /// Send one command on a connection and read its reply.
         async fn round(&mut self, connection: usize, parts: &[&[u8]]) -> Frame {
             let (stream, frames) = &mut self.streams[connection];
@@ -5166,6 +5568,307 @@ stand_in_client(),
             let _ = self.task.await;
             let _ = std::fs::remove_dir_all(&self.data_dir);
         }
+    }
+
+    fn bulk(part: &[u8]) -> Frame {
+        Frame::BulkString(Bytes::copy_from_slice(part))
+    }
+
+    /// What a RESP2 connection is told as an array: a message.
+    fn told(parts: &[&[u8]]) -> Frame {
+        Frame::Array(parts.iter().map(|part| bulk(part)).collect())
+    }
+
+    /// A confirmation of a subscription or of its end: the kind, the name,
+    /// and how many are left of that kind.
+    fn confirmed(kind: &[u8], name: &[u8], count: i64) -> Frame {
+        Frame::Array(vec![bulk(kind), bulk(name), Frame::Integer(count)])
+    }
+
+    fn text_of(frame: Frame) -> String {
+        match frame {
+            Frame::BulkString(data) => String::from_utf8(data.to_vec()).unwrap(),
+            other => panic!("a bulk string, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_subscriber_hears_what_is_published_on_its_node() {
+        let mut node = Connected::open("pubsub", 2, None).await;
+        let one = Frame::Integer(1);
+        let ok = Frame::simple_string("OK");
+        assert_eq!(node.round(0, &[b"CLIENT", b"SETNAME", b"ps-sub"]).await, ok);
+        assert_eq!(node.round(1, &[b"CLIENT", b"SETNAME", b"ps-pub"]).await, ok);
+        // Each channel is confirmed with the count so far.
+        assert_eq!(
+            node.round(0, &[b"SUBSCRIBE", b"news", b"sport"]).await,
+            confirmed(b"subscribe", b"news", 1)
+        );
+        assert_eq!(node.hear(0).await, confirmed(b"subscribe", b"sport", 2));
+        let listing = text_of(node.round(1, &[b"CLIENT", b"LIST"]).await);
+        for (name, expected) in [
+            ("ps-sub", &["flags=P", "sub=2", "psub=0", "ssub=0"][..]),
+            ("ps-pub", &["flags=N", "sub=0", "psub=0", "ssub=0"][..]),
+        ] {
+            let line = listing
+                .lines()
+                .find(|line| line.contains(&format!("name={name} ")))
+                .unwrap_or_else(|| panic!("{listing:?}"));
+            for field in expected {
+                assert!(
+                    line.split(' ').any(|found| found == *field),
+                    "{field} is not in {line:?}"
+                );
+            }
+        }
+        // A reply to a subscriber is an array under RESP2, PING's included:
+        // a bare PONG would read as a message.
+        assert_eq!(node.round(0, &[b"PING"]).await, told(&[b"pong", b""]));
+        assert_eq!(
+            node.round(0, &[b"PING", b"hi"]).await,
+            told(&[b"pong", b"hi"])
+        );
+        // The count is of the subscribers on this node, and a channel without
+        // any is published to nobody.
+        assert_eq!(node.round(1, &[b"PUBLISH", b"news", b"hello"]).await, one);
+        assert_eq!(
+            node.round(1, &[b"PUBLISH", b"nowhere", b"x"]).await,
+            Frame::Integer(0)
+        );
+        assert_eq!(node.hear(0).await, told(&[b"message", b"news", b"hello"]));
+        assert_eq!(
+            node.round(1, &[b"PUBSUB", b"CHANNELS"]).await,
+            Frame::Array(vec![bulk(b"news"), bulk(b"sport")])
+        );
+        assert_eq!(
+            node.round(1, &[b"PUBSUB", b"NUMSUB", b"news", b"nowhere"])
+                .await,
+            Frame::Array(vec![
+                bulk(b"news"),
+                Frame::Integer(1),
+                bulk(b"nowhere"),
+                Frame::Integer(0)
+            ])
+        );
+        assert_eq!(
+            node.round(1, &[b"PUBSUB", b"NUMPAT"]).await,
+            Frame::Integer(0)
+        );
+        // What is wrong with the shape of a command is said without running
+        // anything.
+        assert_eq!(
+            node.round(1, &[b"PUBLISH", b"news"]).await,
+            Frame::error("ERR wrong number of arguments for 'publish' command")
+        );
+        assert_eq!(
+            node.round(1, &[b"SUBSCRIBE"]).await,
+            Frame::error("ERR wrong number of arguments for 'subscribe' command")
+        );
+        assert_eq!(
+            node.round(1, &[b"PUBSUB", b"BOGUS"]).await,
+            Frame::error("ERR unknown subcommand 'BOGUS'. Try PUBSUB HELP.")
+        );
+        // Unsubscribing from everything names each channel as it goes.
+        assert_eq!(
+            node.round(0, &[b"UNSUBSCRIBE"]).await,
+            confirmed(b"unsubscribe", b"news", 1)
+        );
+        assert_eq!(node.hear(0).await, confirmed(b"unsubscribe", b"sport", 0));
+        node.round_exact(1, &[b"PUBSUB", b"CHANNELS"], b"*0\r\n")
+            .await;
+        // A pattern is told of the channel and the pattern it matched.
+        assert_eq!(
+            node.round(0, &[b"PSUBSCRIBE", b"n*"]).await,
+            confirmed(b"psubscribe", b"n*", 1)
+        );
+        assert_eq!(node.round(1, &[b"PUBLISH", b"note", b"x"]).await, one);
+        assert_eq!(
+            node.hear(0).await,
+            told(&[b"pmessage", b"n*", b"note", b"x"])
+        );
+        assert_eq!(
+            node.round(1, &[b"PUBSUB", b"NUMPAT"]).await,
+            Frame::Integer(1)
+        );
+        assert_eq!(
+            node.round(0, &[b"PUNSUBSCRIBE"]).await,
+            confirmed(b"punsubscribe", b"n*", 0)
+        );
+        // A shard channel counts on its own.
+        assert_eq!(
+            node.round(0, &[b"SSUBSCRIBE", b"shard"]).await,
+            confirmed(b"ssubscribe", b"shard", 1)
+        );
+        assert_eq!(node.round(1, &[b"SMESSAGE", b"shard", b"m"]).await, one);
+        assert_eq!(node.hear(0).await, told(&[b"smessage", b"shard", b"m"]));
+        assert_eq!(
+            node.round(1, &[b"PUBSUB", b"SHARDCHANNELS"]).await,
+            Frame::Array(vec![bulk(b"shard")])
+        );
+        assert_eq!(
+            node.round(1, &[b"PUBSUB", b"SHARDNUMSUB", b"shard"]).await,
+            Frame::Array(vec![bulk(b"shard"), one])
+        );
+        node.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_resp2_subscriber_runs_only_the_subscription_commands_until_it_resets() {
+        let mut node = Connected::open("pubsub-gate", 2, None).await;
+        let gate = |name: &str| {
+            Frame::error(format!(
+                "ERR Can't execute '{name}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"
+            ))
+        };
+        let echo = Frame::bulk_string("hi");
+        assert_eq!(
+            node.round(0, &[b"SUBSCRIBE", b"news"]).await,
+            confirmed(b"subscribe", b"news", 1)
+        );
+        // What is wrong with the command is said first, the way Redis does.
+        assert_eq!(
+            node.round(0, &[b"GET"]).await,
+            Frame::error("ERR wrong number of arguments for 'get' command")
+        );
+        assert_eq!(
+            node.round(0, &[b"NOPE", b"a"]).await,
+            Frame::error("ERR unknown command 'NOPE'")
+        );
+        assert_eq!(
+            node.round(0, &[b"ECHO"]).await,
+            Frame::error("ERR wrong number of arguments for 'echo' command")
+        );
+        let get: &[&[u8]] = &[b"GET", b"k"];
+        let set: &[&[u8]] = &[b"SET", b"k", b"v"];
+        let echo_args: &[&[u8]] = &[b"ECHO", b"hi"];
+        let info: &[&[u8]] = &[b"INFO"];
+        let multi: &[&[u8]] = &[b"MULTI"];
+        for (parts, name) in [
+            (get, "get"),
+            (set, "set"),
+            (echo_args, "echo"),
+            (info, "info"),
+            (multi, "multi"),
+        ] {
+            assert_eq!(node.round(0, parts).await, gate(name), "{name}");
+        }
+        // Nothing was run behind the gate: the key is not there once it lifts.
+        assert_eq!(
+            node.round(0, &[b"RESET"]).await,
+            Frame::simple_string("RESET")
+        );
+        assert_eq!(node.round(0, &[b"ECHO", b"hi"]).await, echo);
+        node.round_exact(0, &[b"PUBSUB", b"CHANNELS"], b"*0\r\n")
+            .await;
+        assert_eq!(
+            node.round(0, &[b"GET", b"k"]).await,
+            Frame::Null,
+            "RESET left no subscription, so the gate is down"
+        );
+        // Dropping the last subscription lifts it too.
+        assert_eq!(
+            node.round(0, &[b"SUBSCRIBE", b"news"]).await,
+            confirmed(b"subscribe", b"news", 1)
+        );
+        assert_eq!(
+            node.round(0, &[b"UNSUBSCRIBE", b"news"]).await,
+            confirmed(b"unsubscribe", b"news", 0)
+        );
+        assert_eq!(node.round(0, &[b"ECHO", b"hi"]).await, echo);
+        // Pub/sub in a MULTI runs at EXEC, and takes its place in the answer.
+        assert_eq!(node.round(1, &[b"MULTI"]).await, Frame::simple_string("OK"));
+        // Queued like anything else, and wrong in the same way when its
+        // shape is.
+        assert_eq!(
+            node.round(1, &[b"PUBLISH", b"news"]).await,
+            Frame::error("ERR wrong number of arguments for 'publish' command")
+        );
+        assert_eq!(
+            node.round(1, &[b"EXEC"]).await,
+            Frame::error("EXECABORT Transaction discarded because of previous errors.")
+        );
+        assert_eq!(node.round(1, &[b"MULTI"]).await, Frame::simple_string("OK"));
+        assert_eq!(
+            node.round(1, &[b"PUBLISH", b"news", b"late"]).await,
+            Frame::simple_string("QUEUED")
+        );
+        assert_eq!(
+            node.round(1, &[b"EXEC"]).await,
+            Frame::Array(vec![Frame::Integer(0)])
+        );
+        // A subscription queued in a MULTI runs at EXEC, and its
+        // confirmations follow the answer as their own arrays, as Redis
+        // writes them: the first is all the array of EXEC has room for.
+        assert_eq!(node.round(0, &[b"MULTI"]).await, Frame::simple_string("OK"));
+        assert_eq!(
+            node.round(0, &[b"SUBSCRIBE", b"news", b"sport"]).await,
+            Frame::simple_string("QUEUED")
+        );
+        assert_eq!(
+            node.round(0, &[b"EXEC"]).await,
+            Frame::Array(vec![confirmed(b"subscribe", b"news", 1)])
+        );
+        assert_eq!(node.hear(0).await, confirmed(b"subscribe", b"sport", 2));
+        assert_eq!(
+            node.round(1, &[b"PUBLISH", b"news", b"now"]).await,
+            Frame::Integer(1)
+        );
+        assert_eq!(node.hear(0).await, told(&[b"message", b"news", b"now"]));
+        node.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_resp3_subscriber_is_sent_pushes_and_runs_anything() {
+        let mut node = Connected::open("pubsub-resp3", 2, None).await;
+        assert!(matches!(
+            node.round(0, &[b"HELLO", b"3"]).await,
+            Frame::Map(_)
+        ));
+        let push = |parts: &[&[u8]]| Frame::Push(parts.iter().map(|part| bulk(part)).collect());
+        // A push is its own type on the wire, so a reply can be told from a
+        // message, and so nothing is refused.
+        assert_eq!(
+            node.round(0, &[b"SUBSCRIBE", b"news"]).await,
+            Frame::Push(vec![bulk(b"subscribe"), bulk(b"news"), Frame::Integer(1)])
+        );
+        assert_eq!(
+            node.round(0, &[b"ECHO", b"hi"]).await,
+            Frame::bulk_string("hi")
+        );
+        assert_eq!(
+            node.round(0, &[b"PING"]).await,
+            Frame::simple_string("PONG")
+        );
+        // In one batch with other commands, a confirmation is a reply in its
+        // turn: after what was answered before it, before what comes after.
+        let batch = [
+            encode_command(&[b"SUBSCRIBE", b"sport"]),
+            encode_command(&[b"ECHO", b"hi"]),
+            encode_command(&[b"PING"]),
+            encode_command(&[b"UNSUBSCRIBE", b"sport"]),
+        ]
+        .concat();
+        node.streams[0].0.write_all(&batch).await.unwrap();
+        assert_eq!(
+            node.hear(0).await,
+            Frame::Push(vec![bulk(b"subscribe"), bulk(b"sport"), Frame::Integer(2)])
+        );
+        assert_eq!(node.hear(0).await, Frame::bulk_string("hi"));
+        assert_eq!(node.hear(0).await, Frame::simple_string("PONG"));
+        assert_eq!(
+            node.hear(0).await,
+            Frame::Push(vec![
+                bulk(b"unsubscribe"),
+                bulk(b"sport"),
+                Frame::Integer(1)
+            ])
+        );
+        assert_eq!(
+            node.round(1, &[b"PUBLISH", b"news", b"hello"]).await,
+            Frame::Integer(1)
+        );
+        assert_eq!(node.hear(0).await, push(&[b"message", b"news", b"hello"]));
+        node.finish().await;
     }
 
     /// Whether the server closed a connection: a read says EOF.
