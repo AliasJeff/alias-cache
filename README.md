@@ -76,6 +76,7 @@ docker compose up --build --detach
 - **Fast crash recovery** — incremental snapshots (base + delta segments) bring a restarted node back in seconds, not minutes.
 - **Security & operations** — password auth, client TLS, mTLS for replication traffic, max-memory and max-connection limits, five-section `INFO`, Sentinel-style discovery.
 - **Idempotent writes** — client request IDs deduplicate retried commands at the state machine.
+- **Pub/Sub across the cluster** — channels, patterns and shard channels. A message reaches a subscriber once whichever node it was published on: each node keeps an ordered queue per peer and hands a whole burst over in a single round trip. None of it goes through the log, so a publish is answered at once.
 
 ## How it stays fast
 
