@@ -90,7 +90,7 @@ docker compose up --build --detach
 ## Verify it yourself
 
 ```bash
-cargo test --workspace --locked      # 283 tests, including OpenRaft's full storage contract suite
+cargo test --workspace --locked      # 286 tests, including OpenRaft's full storage contract suite
 python3 scripts/smoke_cluster.py     # real 3-node failover: kill the leader, watch recovery
 
 cargo build --release

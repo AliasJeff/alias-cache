@@ -43,6 +43,8 @@ const MAX_REPLY_DEPTH: usize = 128;
 const SCRIPT_TIMEOUT: &str = "ERR Script execution timed out";
 const NOSCRIPT: &str = "NOSCRIPT No matching script. Please use EVAL.";
 const KILLED: &str = "Script killed by user with SCRIPT KILL...";
+/// What the interpreter is told when the host stops a script.
+const INTERRUPTED: &str = "script interrupted by host";
 const WRONG_ARGS: &str = "Wrong number of args calling Redis command From Lua script";
 
 /// Globals a script does not get.
@@ -544,6 +546,9 @@ struct ScriptEngine {
     stopped_line: Arc<Mutex<Option<usize>>>,
     /// Compiled scripts by name: one that runs often is not parsed each time.
     compiled: RefCell<HashMap<String, mlua::Function>>,
+    /// The tables every script shares, each with what it held before any
+    /// script ran. The globals come first.
+    shared: Vec<(mlua::Table, Vec<(LuaValue, LuaValue)>)>,
 }
 
 thread_local! {
@@ -551,6 +556,58 @@ thread_local! {
     /// so EVAL reuses the one living on the thread tokio hands it.
     static THREAD_ENGINE: Result<ScriptEngine, String> =
         ScriptEngine::new().map_err(|error| error.to_string());
+}
+
+/// `xpcall` the way this host runs it: the body goes through `pcall`, and
+/// the handler is an ordinary call made once the body has failed.
+///
+/// Lua 5.1's own hands an error raised inside the handler back to the same
+/// handler, and does it with the instruction hook switched off. A loop in a
+/// handler could then be stopped by neither the time limit nor SCRIPT KILL.
+/// What it answers is what Lua's answers.
+fn guarded_xpcall(
+    lua: &Lua,
+    pcall: &mlua::Function,
+    interrupted: &AtomicBool,
+    args: Variadic<LuaValue>,
+) -> mlua::Result<Variadic<LuaValue>> {
+    let mut args = args.into_iter();
+    let mut next = |argument: usize| match args.next() {
+        Some(argument_value) => Ok(argument_value),
+        None => Err(mlua::Error::external(format!(
+            "user_script:{}: bad argument #{argument} to 'xpcall' (value expected)",
+            caller_line(lua)
+        ))),
+    };
+    let function = next(1)?;
+    let handler = next(2)?;
+    // Lua 5.1 hands the body nothing of what follows the handler.
+    let mut outcome: Vec<LuaValue> = pcall
+        .call::<Variadic<LuaValue>>(function)?
+        .into_iter()
+        .collect();
+    if outcome.first() == Some(&LuaValue::Boolean(false)) {
+        // Stopped in the body. That is not the handler's to hear about.
+        if interrupted.load(Ordering::SeqCst) {
+            return Err(mlua::Error::external(INTERRUPTED));
+        }
+        let message = outcome.get(1).cloned().unwrap_or(LuaValue::Nil);
+        let handled = match lua.unpack::<mlua::Function>(handler) {
+            Ok(handler) => match handler.call::<LuaValue>(message) {
+                Ok(handled) => handled,
+                // A handler that failed on its own is what Lua calls an
+                // error in error handling. One that was stopped was not.
+                Err(_) if interrupted.load(Ordering::SeqCst) => {
+                    return Err(mlua::Error::external(INTERRUPTED));
+                }
+                Err(_) => LuaValue::String(lua.create_string("error in error handling")?),
+            },
+            Err(_) => LuaValue::String(lua.create_string("error in error handling")?),
+        };
+        outcome.truncate(1);
+        outcome.push(handled);
+    }
+    Ok(Variadic::from(outcome))
 }
 
 impl ScriptEngine {
@@ -561,8 +618,9 @@ impl ScriptEngine {
         // the instruction hook. `debug` could take the hook off outright, and
         // a coroutine never inherits it: a loop inside one kept a core for
         // the life of the process, past the timeout and past SCRIPT KILL.
+        let globals = lua.globals();
         for name in SANDBOXED {
-            lua.globals().raw_set(*name, LuaValue::Nil)?;
+            globals.raw_set(*name, LuaValue::Nil)?;
         }
         let interrupt = Arc::new(AtomicBool::new(false));
         let stopped_line = Arc::new(Mutex::new(None));
@@ -572,17 +630,65 @@ impl ScriptEngine {
             move |_lua, debug| {
                 if flag.load(Ordering::SeqCst) {
                     *stopped.lock().unwrap() = debug.current_line();
-                    return Err(mlua::Error::external("script interrupted by host"));
+                    return Err(mlua::Error::external(INTERRUPTED));
                 }
                 Ok(VmState::Continue)
             },
         )?;
+        // In the globals themselves, so that a script which reaches them
+        // past its own copy gets this one as well.
+        let pcall: mlua::Function = globals.raw_get("pcall")?;
+        let watched = Arc::clone(&interrupt);
+        let xpcall = lua.create_function(move |lua, args: Variadic<LuaValue>| {
+            guarded_xpcall(lua, &pcall, &watched, args)
+        })?;
+        globals.raw_set("xpcall", xpcall)?;
+        let mut shared = Vec::with_capacity(5);
+        for table in [
+            globals.clone(),
+            globals.raw_get::<mlua::Table>("string")?,
+            globals.raw_get::<mlua::Table>("table")?,
+            globals.raw_get::<mlua::Table>("math")?,
+            lua.load("return getmetatable('')").eval::<mlua::Table>()?,
+        ] {
+            let mut pristine = Vec::new();
+            table.for_each::<LuaValue, LuaValue>(|key, value| {
+                pristine.push((key, value));
+                Ok(())
+            })?;
+            shared.push((table, pristine));
+        }
         Ok(Self {
             lua,
             interrupt,
             stopped_line,
             compiled: RefCell::new(HashMap::new()),
+            shared,
         })
+    }
+
+    /// Put back what every script shares once one of them is done. A script
+    /// writes the libraries through its own copy of the globals, and the
+    /// globals themselves through `getfenv(0)`, and `setfenv(0, ...)` swaps
+    /// the whole table for one of its own: none of it is the next script's.
+    fn tidy(&self) -> mlua::Result<()> {
+        for (live, pristine) in &self.shared {
+            let mut stray = Vec::new();
+            for pair in live.pairs::<LuaValue, LuaValue>() {
+                let (key, _) = pair?;
+                if !pristine.iter().any(|(kept, _)| kept == &key) {
+                    stray.push(key);
+                }
+            }
+            for key in stray {
+                live.raw_set(key, LuaValue::Nil)?;
+            }
+            for (key, value) in pristine {
+                live.raw_set(key.clone(), value.clone())?;
+            }
+        }
+        let (globals, _) = &self.shared[0];
+        self.lua.set_globals(globals.clone())
     }
 
     fn interrupt_handle(&self) -> Arc<AtomicBool> {
@@ -835,6 +941,9 @@ impl ScriptEngine {
             function.set_environment(env)?;
             function.call::<LuaValue>(())
         });
+        // Returned or stopped, the shared tables are as they were before
+        // this script ran.
+        self.tidy().map_err(|error| self.failure(error))?;
         let value = match outcome {
             Ok(value) => value,
             Err(error) => return Err(self.failure(error)),
@@ -845,6 +954,15 @@ impl ScriptEngine {
 
     /// What the interpreter said, the way a client reads it.
     fn failure(&self, error: mlua::Error) -> ScriptFailure {
+        // Stopped from outside, by the time limit or by SCRIPT KILL. The
+        // stop may come back wrapped in a function of the host's, its
+        // `xpcall` for one: it is a stop all the same.
+        if let (Some(line), true) = (
+            *self.stopped_line.lock().unwrap(),
+            external_text(&error).is_some_and(|text| text.contains(INTERRUPTED)),
+        ) {
+            return ScriptFailure::Killed { line };
+        }
         match error {
             mlua::Error::SyntaxError { message, .. } => ScriptFailure::Compile(message),
             mlua::Error::CallbackError { traceback, cause } => ScriptFailure::Runtime {
@@ -2490,6 +2608,229 @@ mod tests {
             ))))
         );
         assert!(running_list().lock().unwrap().is_empty());
+        raft.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn xpcall_answers_the_way_luas_own_does() {
+        let _turn = take_turns().await;
+        let (raft, dir) = node("xpcall").await;
+        // The host runs `xpcall` itself, so that a loop in the handler can be
+        // stopped. What Lua 5.1's own answered on this interpreter before,
+        // one line per case.
+        let handler = "function(m) return type(m) .. ':' .. tostring(m) end";
+        let cases: &[(&str, &str)] = &[
+            (
+                "return select(2, xpcall(function() error('x') end, HANDLER))",
+                "string:user_script:1: x",
+            ),
+            (
+                "return select(2, xpcall(function() error('x', 0) end, HANDLER))",
+                "string:x",
+            ),
+            (
+                "return select(2, xpcall(function() error({code = 1}) end, \
+                 function(m) return type(m) .. ':' .. tostring(m.code) end))",
+                "table:1",
+            ),
+            (
+                "local ok, a, b = xpcall(function() return nil end, function(m) return 'h' end) \
+                 return tostring(ok) .. '|' .. tostring(a) .. '|' .. tostring(b)",
+                "true|nil|nil",
+            ),
+            // Lua 5.1 hands the body nothing of what follows the handler.
+            (
+                "local ok, a, b = xpcall(function(p, q) return p, q end, function(m) return 'h' end, 7, nil) \
+                 return tostring(ok) .. '|' .. tostring(a) .. '|' .. tostring(b)",
+                "true|nil|nil",
+            ),
+            (
+                "return select(2, xpcall(function() local t = nil return t.x end, HANDLER))",
+                "string:user_script:1: attempt to index local 't' (a nil value)",
+            ),
+            (
+                "local ok, e = xpcall(function() error() end, HANDLER) return tostring(ok) .. '|' .. e",
+                "false|nil:nil",
+            ),
+            (
+                "local ok, e = xpcall(function() error('deep') end, function(m) error('handler failed') end) \
+                 return tostring(ok) .. '|' .. tostring(e)",
+                "false|error in error handling",
+            ),
+            (
+                "local ok, a, b = xpcall(function() error('x') end, function(m) return 'a', 'b' end) \
+                 return tostring(ok) .. '|' .. tostring(a) .. '|' .. tostring(b)",
+                "false|a|nil",
+            ),
+            (
+                "local ok, a, b, c = xpcall(function() return 1, 2, 3 end, function(m) end) \
+                 return tostring(ok) .. '|' .. tostring(a) .. tostring(b) .. tostring(c)",
+                "true|123",
+            ),
+            (
+                "local ok, e = xpcall(nil, HANDLER) return tostring(ok) .. '|' .. e",
+                "false|string:attempt to call a nil value",
+            ),
+            (
+                "local ok, e = xpcall(5, HANDLER) return tostring(ok) .. '|' .. e",
+                "false|string:attempt to call a number value",
+            ),
+            (
+                "local ok, e = xpcall(function() error('x') end, nil) return tostring(ok) .. '|' .. tostring(e)",
+                "false|error in error handling",
+            ),
+            (
+                "local ok, e = xpcall(function() error('x') end, string.rep) return tostring(ok) .. '|' .. tostring(e)",
+                "false|error in error handling",
+            ),
+            (
+                "local ok, a = xpcall(function() return 1 end, nil) return tostring(ok) .. '|' .. tostring(a)",
+                "true|1",
+            ),
+            (
+                "local ok, t = xpcall(function() error(redis.error_reply('oops')) end, \
+                 function(m) return type(m) .. ':' .. tostring(m.err) end) return tostring(ok) .. '|' .. t",
+                "false|table:ERR oops",
+            ),
+            (
+                "local ok, e = xpcall(function() error('x') end, \
+                 function(m) return select(2, pcall(function() error('inner') end)) end) return tostring(ok) .. '|' .. e",
+                "false|user_script:1: inner",
+            ),
+            (
+                "local ok, e = xpcall(function() return select(2, \
+                 xpcall(function() error('inner') end, function(m) return 'got ' .. m end)) end, \
+                 function(m) return 'outer ' .. m end) return tostring(ok) .. '|' .. e",
+                "true|got user_script:1: inner",
+            ),
+            (
+                "return select('#', xpcall(function() return 1, 2, 3 end, function(m) end)) .. ' ' .. \
+                 select('#', xpcall(function() error('x') end, function(m) end)) .. ' ' .. \
+                 select('#', xpcall(function() return 1 end, function(m) end))",
+                "4 2 2",
+            ),
+            (
+                "local ok, e = xpcall(function() error(42) end, HANDLER) return tostring(ok) .. '|' .. e",
+                "false|string:user_script:1: 42",
+            ),
+            (
+                "local ok, e = xpcall(function() error('x') end, function(m) return ('a'):rep(2) .. m end) \
+                 return tostring(ok) .. '|' .. e",
+                "false|aauser_script:1: x",
+            ),
+        ];
+        for (source, answer) in cases {
+            let source = source.replace("HANDLER", handler);
+            assert_eq!(
+                eval(&raft, &source, &[], &[], 2).await,
+                Frame::bulk_string(*answer),
+                "{source}"
+            );
+        }
+        let source = "return tostring(xpcall(function() return 1 end))";
+        assert_eq!(
+            eval(&raft, source, &[], &[], 2).await,
+            Frame::error(format!(
+                "ERR Error running script (call to f_{}): @user_script:1: user_script:1: \
+                 bad argument #2 to 'xpcall' (value expected)",
+                script_name(source.as_bytes())
+            ))
+        );
+        raft.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_loop_inside_an_error_handler_stops_with_the_time_limit() {
+        let _turn = take_turns().await;
+        let (raft, dir) = node("handler").await;
+        let source = "xpcall(function() error('x') end, function(message) while true do end end)";
+        let plan = ScriptPlan {
+            request_id: 1,
+            steps: vec![ScriptStep::Eval {
+                sha: script_name(source.as_bytes()),
+                source: Some(Bytes::from_static(source.as_bytes())),
+                keys: Vec::new(),
+                args: Vec::new(),
+            }],
+            multi: false,
+            proto: 2,
+            watch_expectations: Vec::new(),
+        };
+        let other = raft.clone();
+        let task = tokio::spawn(async move { run(&other, None, plan).await });
+        let started = std::time::Instant::now();
+        while running_list().lock().unwrap().is_empty() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(kill_running(None), Frame::simple_string("OK"));
+        // The stop has to reach into the handler. Lua's own `xpcall` would
+        // have switched the instruction hook off there, and never returned.
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("the handler was still running five seconds after SCRIPT KILL")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ScriptOutcome::Applied(frame) if frame.to_string().contains("Script killed by user")
+        ));
+        assert!(running_list().lock().unwrap().is_empty());
+        raft.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn what_a_script_leaves_in_the_shared_tables_never_reaches_the_next_one() {
+        let _turn = take_turns().await;
+        let (raft, dir) = node("tidy").await;
+        // The scripts of one MULTI run one after the other, on the same
+        // interpreter.
+        let step = |source: &'static str| ScriptStep::Eval {
+            sha: script_name(source.as_bytes()),
+            source: Some(Bytes::from_static(source.as_bytes())),
+            keys: Vec::new(),
+            args: Vec::new(),
+        };
+        let plan = ScriptPlan {
+            request_id: 1,
+            steps: vec![
+                step(
+                    "local g = getfenv(0) \
+                     g.leftover = 'planted' \
+                     g.tostring = function() return 'hijacked' end \
+                     g.string.rep = function() return 'hijacked' end \
+                     g.math.floor = 'hijacked' \
+                     getmetatable('').__index.upper = function() return 'hijacked' end \
+                     setfenv(0, { only = 'this' }) \
+                     return 'tampered'",
+                ),
+                step(
+                    "return table.concat({tostring(7), string.rep('a', 2), tostring(math.floor(2.9)), \
+                     ('b'):upper(), tostring(rawget(_G, 'leftover')), tostring(rawget(getfenv(0), 'leftover')), \
+                     getfenv(0).string.rep('c', 3), getfenv(0).tostring(1)}, '|')",
+                ),
+                // Within its own run a script may still do what it likes.
+                step("string.rep = function() return 'mine' end return string.rep('a', 1)"),
+            ],
+            multi: true,
+            proto: 2,
+            watch_expectations: Vec::new(),
+        };
+        let frame = match run(&raft, None, plan).await.unwrap() {
+            ScriptOutcome::Applied(frame) => frame,
+            ScriptOutcome::Redirect(address) => panic!("sent to {address}"),
+        };
+        assert_eq!(
+            frame,
+            array(&[
+                Frame::bulk_string("tampered"),
+                Frame::bulk_string("7|aa|2|B|nil|nil|ccc|1"),
+                Frame::bulk_string("mine"),
+            ])
+        );
         raft.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
