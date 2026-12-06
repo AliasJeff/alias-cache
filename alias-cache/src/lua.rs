@@ -56,6 +56,7 @@ const SANDBOXED: &[&str] = &[
     "load",
     "loadstring",
     "debug",
+    "coroutine",
 ];
 
 /// Commands the server answers by itself, which no script may call. A
@@ -556,8 +557,10 @@ impl ScriptEngine {
     fn new() -> mlua::Result<Self> {
         let lua = Lua::new();
         lua.set_memory_limit(MAX_MEMORY_KB * 1024)?;
-        // Sandbox: no I/O, no module loading, and nothing that can take the
-        // instruction hook off. `coroutine` stays, as in Redis.
+        // Sandbox: no I/O, no module loading, and nothing that runs without
+        // the instruction hook. `debug` could take the hook off outright, and
+        // a coroutine never inherits it: a loop inside one kept a core for
+        // the life of the process, past the timeout and past SCRIPT KILL.
         for name in SANDBOXED {
             lua.globals().raw_set(*name, LuaValue::Nil)?;
         }
@@ -2413,6 +2416,79 @@ mod tests {
             ScriptOutcome::Redirect(address) => panic!("sent to {address}"),
         };
         assert!(frame.to_string().contains("Script killed by user"));
+        assert!(running_list().lock().unwrap().is_empty());
+        raft.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_sandbox_hides_what_runs_without_the_instruction_hook() {
+        let _turn = take_turns().await;
+        let (raft, dir) = node("sandbox").await;
+        // Written out, and not read off `SANDBOXED`: taking a name off that
+        // list has to fail here, and `coroutine` once came back on it.
+        for name in [
+            "io",
+            "os",
+            "package",
+            "require",
+            "dofile",
+            "loadfile",
+            "load",
+            "loadstring",
+            "debug",
+            "coroutine",
+        ] {
+            let source = format!("return {name}");
+            assert_eq!(
+                eval(&raft, &source, &[], &[], 2).await,
+                Frame::error(format!(
+                    "ERR Error running script (call to f_{}): @user_script:1: user_script:1: \
+                     Script attempted to access nonexistent global variable '{name}'",
+                    script_name(source.as_bytes())
+                )),
+                "{source}"
+            );
+        }
+        raft.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_loop_inside_a_coroutine_cannot_outrun_the_time_limit() {
+        let _turn = take_turns().await;
+        let (raft, dir) = node("coroutine").await;
+        // A coroutine runs without the instruction hook, so a loop inside one
+        // used to keep a core for the life of the process: past the timeout,
+        // and past SCRIPT KILL.
+        let source = "local spin = coroutine.wrap(function() while true do end end) spin()";
+        let plan = ScriptPlan {
+            request_id: 1,
+            steps: vec![ScriptStep::Eval {
+                sha: script_name(source.as_bytes()),
+                source: Some(Bytes::from_static(source.as_bytes())),
+                keys: Vec::new(),
+                args: Vec::new(),
+            }],
+            multi: false,
+            proto: 2,
+            watch_expectations: Vec::new(),
+        };
+        let started = std::time::Instant::now();
+        let outcome = run(&raft, None, plan).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the script ran for {:?} and answered {outcome:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            outcome,
+            Ok(ScriptOutcome::Applied(Frame::error(format!(
+                "ERR Error running script (call to f_{}): @user_script:1: user_script:1: \
+                 Script attempted to access nonexistent global variable 'coroutine'",
+                script_name(source.as_bytes())
+            ))))
+        );
         assert!(running_list().lock().unwrap().is_empty());
         raft.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
