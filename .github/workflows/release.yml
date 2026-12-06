@@ -1,32 +1,104 @@
 name: Release
 
-# Runs only when a v* tag lands: one linux build, attached to the GitHub
-# release with its checksum. Everyday pushes cost nothing.
+# Runs only when a v* tag lands: one binary per platform, each attached to
+# the GitHub release with its checksum. Everyday pushes cost nothing. A
+# manual run builds the same four and stops at the workflow artifacts, to
+# try the pipeline without publishing anything.
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
+  linux:
+    # Built where the earlier releases were, so the binaries keep their
+    # glibc baseline whatever the runner image turns into.
+    runs-on: ${{ matrix.os }}
+    container: rust:1.88.0-bookworm
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: linux-amd64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the toolchain is the pinned one
+        run: test "$(rustc --version | cut -d' ' -f2)" = "1.88.0"
+      - name: Build the server binary
+        run: cargo build --release --locked -p alias-cache-cli --target ${{ matrix.target }}
+      - name: Package with checksum
+        run: |
+          cp "target/${{ matrix.target }}/release/alias-cache-cli" "alias-cache-${{ matrix.asset }}"
+          sha256sum "alias-cache-${{ matrix.asset }}" > "alias-cache-${{ matrix.asset }}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alias-cache-${{ matrix.asset }}
+          path: |
+            alias-cache-${{ matrix.asset }}
+            alias-cache-${{ matrix.asset }}.sha256
+          if-no-files-found: error
+
+  mac:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            asset: darwin-arm64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            asset: darwin-x64
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          targets: ${{ matrix.target }}
       - name: Build the server binary
-        run: cargo build --release --locked -p alias-cache-cli
+        run: cargo build --release --locked -p alias-cache-cli --target ${{ matrix.target }}
       - name: Package with checksum
         run: |
-          cp target/release/alias-cache-cli alias-cache-linux-x64
-          sha256sum alias-cache-linux-x64 > alias-cache-linux-x64.sha256
+          cp "target/${{ matrix.target }}/release/alias-cache-cli" "alias-cache-${{ matrix.asset }}"
+          shasum -a 256 "alias-cache-${{ matrix.asset }}" > "alias-cache-${{ matrix.asset }}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alias-cache-${{ matrix.asset }}
+          path: |
+            alias-cache-${{ matrix.asset }}
+            alias-cache-${{ matrix.asset }}.sha256
+          if-no-files-found: error
+
+  release:
+    # Only a tag publishes. A manual run has already stopped at the
+    # artifacts, and everything here can be run again: the binaries go up
+    # with --clobber and a release that exists is left alone.
+    if: github.event_name == 'push'
+    needs: [linux, mac]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: alias-cache-*
+          merge-multiple: true
       - name: Attach to the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --generate-notes \
-            alias-cache-linux-x64 alias-cache-linux-x64.sha256
+          gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "$REPO" --target "$SHA" --generate-notes
+          gh release upload "$TAG" --repo "$REPO" --clobber alias-cache-*
