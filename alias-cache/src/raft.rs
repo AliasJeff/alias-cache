@@ -10486,97 +10486,128 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn entries_applied_while_a_base_is_encoded_belong_to_the_next_delta() {
-        let path = std::env::temp_dir().join(format!(
-            "alias-cache-raft-encode-window-{}-{}",
-            std::process::id(),
-            unique_test_id()
-        ));
-        let state_machine = MemStateMachine::persistent(&path).expect("state machine should open");
-        {
-            // Enough state that encoding the base takes a while: whatever
-            // is applied meanwhile has to go somewhere.
-            let mut inner = state_machine.inner.write().await;
-            for index in 0..80_000 {
-                let _ = inner.state.apply(Operation::Set {
-                    key: Bytes::from(format!("key-{index}")),
-                    value: Bytes::from_static(b"value"),
-                });
-            }
-        }
-        let base_state = {
-            let mut inner = state_machine.inner.write().await;
-            inner.snapshot_state = SnapshotState::Start;
-            inner.state.clone()
-        };
-        let applier = state_machine.clone();
-        let build = tokio::spawn(async move {
-            state_machine
-                .build_snapshot_from_base(base_state)
-                .await
-                .expect("base should build")
-                .meta
-        });
-        let mut applied = 0_u64;
-        let mut encoded_over = Vec::new();
-        while !build.is_finished() {
-            applied += 1;
-            let operation = appended_operation(applied);
-            let mut inner = applier.inner.write().await;
-            inner.last_applied = Some(test_log_id(100_000 + applied));
-            let _ = inner.state.apply(operation.clone());
-            match inner.snapshot_state {
-                SnapshotState::Start => inner.snapshot_queue.push(operation),
-                SnapshotState::Tail => {
-                    inner.pending_deltas.push(operation);
-                    encoded_over.push(applied);
+        // Either side can take the lock first once the build is spawned: an
+        // entry may land between the clone and the mark, and on a slow machine
+        // the mark comes before any of them.
+        for build_marks_first in [false, true] {
+            let path = std::env::temp_dir().join(format!(
+                "alias-cache-raft-encode-window-{}-{}-{build_marks_first}",
+                std::process::id(),
+                unique_test_id()
+            ));
+            let state_machine =
+                MemStateMachine::persistent(&path).expect("state machine should open");
+            {
+                // Enough state that encoding the base takes a while: whatever
+                // is applied meanwhile has to go somewhere.
+                let mut inner = state_machine.inner.write().await;
+                for index in 0..80_000 {
+                    let _ = inner.state.apply(Operation::Set {
+                        key: Bytes::from(format!("key-{index}")),
+                        value: Bytes::from_static(b"value"),
+                    });
                 }
-                _ => inner.pending_deltas.push(operation),
+                inner.last_applied = Some(test_log_id(80_000));
             }
-            drop(inner);
-            tokio::task::yield_now().await;
-        }
-        let meta = build.await.expect("build task should join");
-        assert!(
-            !encoded_over.is_empty(),
-            "nothing was applied while the base was encoded"
-        );
-        let encoded_upto = meta
-            .last_log_id
-            .expect("the base should have a log id")
-            .index
-            - 100_000;
-        {
-            let inner = applier.inner.write().await;
-            assert_eq!(inner.snapshot_state, SnapshotState::End);
-            let waiting: Vec<u64> = inner
-                .pending_deltas
-                .iter()
-                .map(|operation| match operation {
-                    Operation::Append { suffix, .. } => std::str::from_utf8(suffix)
-                        .expect("suffix should be text")
-                        .parse()
-                        .expect("suffix should be a number"),
-                    other => panic!("unexpected operation {other:?}"),
-                })
-                .collect();
-            assert_eq!(
-                waiting,
-                (encoded_upto + 1..=applied).collect::<Vec<_>>(),
-                "everything after the mark is still waiting, in order, and nothing before it"
+            let base_state = {
+                let mut inner = state_machine.inner.write().await;
+                inner.snapshot_state = SnapshotState::Start;
+                inner.state.clone()
+            };
+            let applier = state_machine.clone();
+            let build = tokio::spawn(async move {
+                state_machine
+                    .build_snapshot_from_base(base_state)
+                    .await
+                    .expect("base should build")
+                    .meta
+            });
+            if build_marks_first {
+                let mut marked = false;
+                while !build.is_finished() && !marked {
+                    marked = applier.inner.read().await.snapshot_state == SnapshotState::Tail;
+                    if !marked {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
+                assert!(marked, "the build was never seen after its mark");
+            }
+            let mut applied = 0_u64;
+            let mut before_the_mark = 0_u64;
+            let mut encoded_over = Vec::new();
+            while !build.is_finished() {
+                applied += 1;
+                let operation = appended_operation(applied);
+                let mut inner = applier.inner.write().await;
+                inner.last_applied = Some(test_log_id(100_000 + applied));
+                let _ = inner.state.apply(operation.clone());
+                match inner.snapshot_state {
+                    SnapshotState::Start => {
+                        inner.snapshot_queue.push(operation);
+                        before_the_mark += 1;
+                    }
+                    SnapshotState::Tail => {
+                        inner.pending_deltas.push(operation);
+                        encoded_over.push(applied);
+                    }
+                    _ => inner.pending_deltas.push(operation),
+                }
+                drop(inner);
+                tokio::task::yield_now().await;
+            }
+            let meta = build.await.expect("build task should join");
+            assert!(
+                !encoded_over.is_empty(),
+                "nothing was applied while the base was encoded"
             );
+            // The base ends where it was marked: at the last entry applied
+            // before the mark, or at what the state came with if that is none.
+            let base_upto = if before_the_mark == 0 {
+                80_000
+            } else {
+                100_000 + before_the_mark
+            };
+            assert_eq!(
+                meta.last_log_id,
+                Some(test_log_id(base_upto)),
+                "the base should end where it was marked"
+            );
+            if build_marks_first {
+                assert_eq!(before_the_mark, 0, "something was applied before the mark");
+            }
+            {
+                let inner = applier.inner.write().await;
+                assert_eq!(inner.snapshot_state, SnapshotState::End);
+                let waiting: Vec<u64> = inner
+                    .pending_deltas
+                    .iter()
+                    .map(|operation| match operation {
+                        Operation::Append { suffix, .. } => std::str::from_utf8(suffix)
+                            .expect("suffix should be text")
+                            .parse()
+                            .expect("suffix should be a number"),
+                        other => panic!("unexpected operation {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(
+                    waiting,
+                    (before_the_mark + 1..=applied).collect::<Vec<_>>(),
+                    "everything after the mark is still waiting, in order, and nothing before it"
+                );
+            }
+            applier
+                .build_incremental_snapshot()
+                .await
+                .expect("delta record should append");
+            let expected: String = (1..=applied).map(|index| index.to_string()).collect();
+            assert_eq!(
+                appended_so_far(state_from_files(&path).await),
+                Frame::BulkString(Bytes::from(expected)),
+                "what was applied while the base was encoded is on disk"
+            );
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(delta_file_path(&path));
         }
-        applier
-            .build_incremental_snapshot()
-            .await
-            .expect("delta record should append");
-        let expected: String = (1..=applied).map(|index| index.to_string()).collect();
-        assert_eq!(
-            appended_so_far(state_from_files(&path).await),
-            Frame::BulkString(Bytes::from(expected)),
-            "what was applied while the base was encoded is on disk"
-        );
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(delta_file_path(&path));
     }
 
     #[tokio::test]
