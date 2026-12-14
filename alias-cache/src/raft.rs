@@ -2387,9 +2387,11 @@ pub async fn run_expiration_worker(
                 if raft.current_leader().await != Some(node_id) {
                     continue;
                 }
-                // O(wheel) due peek — no keyspace scan. Only when something
-                // is due does the leader spend one consensus entry, whose
-                // apply unlinks every due key on every replica.
+                // A due peek. It opens only the buckets that can hold a due
+                // timer, so a wheel holding millions of timers costs no more
+                // than an empty one. Only when something is due does the
+                // leader spend one consensus entry, whose apply unlinks every
+                // due key on every replica.
                 let now = current_time_millis();
                 let due = raft
                     .with_state_machine(move |state_machine| {

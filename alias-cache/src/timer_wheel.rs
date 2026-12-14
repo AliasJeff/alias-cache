@@ -3,10 +3,12 @@
 //! A TTL'd key is inserted once at O(1) into one of 8×256 buckets chosen
 //! by how far in the future it expires; the wheel ticks forward in unit
 //! steps, cascading higher-level buckets down as their spans roll over,
-//! and fires each due key exactly once. Discovering due keys costs O(1)
-//! amortized per timer — no full-keyspace scan — and a stale timer (the
-//! key's TTL was overwritten or the key deleted) is discarded at fire time
-//! via the `is_current` guard instead of being cancelled eagerly.
+//! and fires each due key exactly once. Asking whether anything is due
+//! opens only the buckets that can hold a timer at or before now, so it
+//! costs time in what falls due around now, never in how many timers the
+//! wheel holds — no full-keyspace scan. A stale timer (the key's TTL was
+//! overwritten or the key deleted) is discarded at fire time via the
+//! `is_current` guard instead of being cancelled eagerly.
 
 const WHEEL_LEVELS: usize = 8;
 const WHEEL_BITS: usize = 8;
@@ -81,10 +83,42 @@ impl TimerWheel {
     where
         F: FnMut(&Bytes, u64) -> bool,
     {
+        self.any_at_or_before(now, |item| {
+            item.expire_at <= now && is_current(&item.key, item.expire_at)
+        })
+    }
+
+    /// Run `matches` over the timers that can expire at or before `now`, and
+    /// stop at the first hit.
+    ///
+    /// Such a timer expires between the wheel's own clock and `now`: at level
+    /// 0 that puts it in the bucket of its own tick, above that in the
+    /// bucket of the window its tick lies in (one already due sits in the
+    /// bucket of the wheel's clock). So only the buckets of the ticks and
+    /// windows between those two times are opened, and what expires further
+    /// out is never looked at.
+    fn any_at_or_before(&self, now: u64, mut matches: impl FnMut(&TimerEntry) -> bool) -> bool {
+        let (early, late) = if now < self.current {
+            (now, self.current)
+        } else {
+            (self.current, now)
+        };
         for level in 0..WHEEL_LEVELS {
-            for slot in 0..WHEEL_SIZE {
-                for item in &self.wheels[level][slot] {
-                    if item.expire_at <= now && is_current(&item.key, item.expire_at) {
+            let shift = level * WHEEL_BITS;
+            let first = early >> shift;
+            let last = late >> shift;
+            if last - first >= WHEEL_SIZE as u64 - 1 {
+                // Every window of the level is in the stretch.
+                if self.wheels[level]
+                    .iter()
+                    .any(|bucket| bucket.iter().any(&mut matches))
+                {
+                    return true;
+                }
+            } else {
+                for window in first..=last {
+                    let bucket = &self.wheels[level][(window & WHEEL_MASK) as usize];
+                    if bucket.iter().any(&mut matches) {
                         return true;
                     }
                 }
@@ -276,5 +310,75 @@ mod tests {
         let mut fired = Vec::new();
         w.advance_to(1_001, |_, _| true, |_, expire_at| fired.push(expire_at));
         assert_eq!(fired, vec![500]);
+    }
+
+    /// Deterministic, so a failure repeats.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound
+        }
+    }
+
+    /// The plain reading of the question: look inside every bucket.
+    fn due_by_looking_in_every_bucket(
+        wheel: &TimerWheel,
+        now: u64,
+        live: &dyn Fn(&Bytes, u64) -> bool,
+    ) -> bool {
+        wheel
+            .wheels
+            .iter()
+            .flatten()
+            .flatten()
+            .any(|item| item.expire_at <= now && live(&item.key, item.expire_at))
+    }
+
+    #[test]
+    fn has_due_finds_what_a_look_in_every_bucket_finds() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for round in 0..300 {
+            let start = (1_u64 << 40) + rng.below(1 << 20);
+            let mut w = TimerWheel::new(start);
+            // From already due to years out, so every level gets its share.
+            for index in 0..48_u64 {
+                let offset = match rng.below(4) {
+                    0 => 0,
+                    1 => rng.below(300),
+                    2 => rng.below(70_000),
+                    _ => rng.below(1 << 33),
+                };
+                w.insert(Bytes::from(format!("{index}")), start + offset);
+            }
+            let live = |key: &Bytes, expire_at: u64| key[0] % 2 == 0 && expire_at % 3 != 0;
+            for _ in 0..12 {
+                let now = start
+                    + match rng.below(4) {
+                        0 => rng.below(4),
+                        1 => rng.below(300),
+                        2 => rng.below(70_000),
+                        _ => rng.below(1 << 26),
+                    };
+                assert_eq!(
+                    w.has_due(now, live),
+                    due_by_looking_in_every_bucket(&w, now, &live),
+                    "round {round}, wheel at {}, asking about {now}",
+                    w.current
+                );
+                // Leave the wheel partway through its timers now and then, so
+                // the next question meets cascaded and parked buckets.
+                if rng.below(3) == 0 {
+                    w.advance_to(start + rng.below(1 << 26), live, |_, _| {});
+                }
+            }
+        }
     }
 }
