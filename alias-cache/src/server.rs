@@ -4476,6 +4476,132 @@ stand_in_client(),
     }
 
     #[tokio::test]
+    async fn expireat_on_the_wire_keeps_a_key_with_a_future_deadline() {
+        // A real server on the real clock, with the timestamps a client
+        // sends: EXPIREAT counts seconds. Read as milliseconds they land in
+        // 1970, and the key the client asked to keep was deleted instead.
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let data_dir = std::env::temp_dir().join(format!(
+            "alias-cache-expireat-server-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let config = Config {
+            node_id: unique_node_id(),
+            client_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            raft_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            data_dir: data_dir.clone(),
+            ..Config::default()
+        };
+        let listener = TcpListener::bind(config.client_addr).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(shutdown_rx);
+        let raft = Arc::new(
+            open_single_node(
+                config.node_id,
+                &config.data_dir,
+                config.raft_addr.to_string(),
+                None,
+                10_000,
+            )
+            .await
+            .unwrap(),
+        );
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_raft_connection(
+                stream,
+                shutdown,
+                raft,
+                config.protocol_limits(),
+                SentinelContext::from_config(&config),
+                None,
+                None,
+                crate::info::StatsContext::new("target/stats-test", 0, None),
+                BatchCommitterHandle::direct(),
+                stand_in_client(),
+            )
+            .await
+        });
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let (seconds, millis) = (now.as_secs(), now.as_millis());
+        let in_seconds = |offset: i64| format!("{}", seconds as i64 + offset).into_bytes();
+        let in_millis = format!("{}", millis + 60_000).into_bytes();
+        let encode = |parts: &[&[u8]]| {
+            let mut out = format!("*{}\r\n", parts.len()).into_bytes();
+            for part in parts {
+                out.extend_from_slice(format!("${}\r\n", part.len()).as_bytes());
+                out.extend_from_slice(part);
+                out.extend_from_slice(b"\r\n");
+            }
+            out
+        };
+        let (soon, later, past) = (in_seconds(30), in_seconds(90), in_seconds(-5));
+        let mut script = Vec::new();
+        for parts in [
+            vec![&b"SET"[..], &b"k"[..], &b"v"[..]],
+            vec![&b"EXPIREAT"[..], &b"k"[..], &soon[..]],
+            vec![&b"TTL"[..], &b"k"[..]],
+            vec![&b"SET"[..], &b"j"[..], &b"v"[..], &b"EX"[..], &b"30"[..]],
+            vec![&b"PEXPIREAT"[..], &b"j"[..], &in_millis[..]],
+            vec![&b"TTL"[..], &b"j"[..]],
+            vec![&b"EXPIREAT"[..], &b"j"[..], &later[..]],
+            vec![&b"TTL"[..], &b"j"[..]],
+            vec![&b"SET"[..], &b"gone"[..], &b"v"[..]],
+            vec![&b"EXPIREAT"[..], &b"gone"[..], &past[..]],
+            vec![&b"EXISTS"[..], &b"gone"[..]],
+            vec![&b"GET"[..], &b"k"[..]],
+        ] {
+            script.extend(encode(&parts));
+        }
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&script).await.unwrap();
+        let mut reader = FrameReader::new();
+        // A TTL in seconds rounds the milliseconds still left, so it comes
+        // out at the deadline or one under it.
+        for (step, seconds_left) in [
+            ("SET", 0),
+            ("EXPIREAT", 1),
+            ("TTL", 30),
+            ("SET", 0),
+            ("PEXPIREAT", 1),
+            ("TTL", 60),
+            ("EXPIREAT", 1),
+            ("TTL", 90),
+            ("SET", 0),
+            ("EXPIREAT", 1),
+            ("EXISTS", 0),
+            ("GET", 0),
+        ] {
+            let frame = reader.next_frame(&mut client).await;
+            match (step, frame) {
+                ("SET", Frame::SimpleString(reply)) => assert_eq!(reply, "OK"),
+                ("EXPIREAT" | "PEXPIREAT", Frame::Integer(1)) => {}
+                ("EXISTS", Frame::Integer(0)) => {}
+                ("GET", Frame::BulkString(value)) => assert_eq!(value, "v"),
+                ("TTL", Frame::Integer(left)) => {
+                    assert!(
+                        (seconds_left - 1..=seconds_left).contains(&left),
+                        "a TTL of {left} s, expected {seconds_left} or one less"
+                    );
+                }
+                (_, other) => panic!("unexpected reply to {step}: {other:?}"),
+            }
+        }
+
+        shutdown_tx.send(true).unwrap();
+        let _ = task.await;
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
     async fn single_node_server_serves_read_only_sentinel_discovery() {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let data_dir = std::env::temp_dir().join(format!(

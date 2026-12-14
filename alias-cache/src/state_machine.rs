@@ -5907,7 +5907,13 @@ impl StateMachine {
         };
         // `None` is a deadline in the past: Redis deletes the key.
         let deadline = if absolute {
-            u64::try_from(value).ok().filter(|deadline| *deadline > now)
+            // The argument is in the command's unit, the clock in milliseconds.
+            let milliseconds = value.checked_mul(unit_ms).ok_or_else(|| {
+                Error::protocol(format!("ERR invalid expire time in '{name}' command"))
+            })?;
+            u64::try_from(milliseconds)
+                .ok()
+                .filter(|deadline| *deadline > now)
         } else {
             match value.checked_mul(unit_ms) {
                 Some(0..) => now
@@ -16118,6 +16124,107 @@ mod tests {
         assert_eq!(
             run(&mut state, &[b"EXPIREAT", b"missing", b"1"]).unwrap(),
             Frame::Integer(0)
+        );
+    }
+
+    #[test]
+    fn expireat_takes_seconds_pexpireat_milliseconds() {
+        // A real clock, not zero: 1,700,000 seconds after the epoch. With the
+        // clock at zero a timestamp in seconds passes for a deadline in
+        // milliseconds too, which is how EXPIREAT deleting every key it was
+        // asked to keep got past the tests.
+        let now = 1_700_000_000_000_u64;
+        let mut state = StateMachine::default();
+        state.apply(Operation::AdvanceTime { write_time: now });
+        let run = |state: &mut StateMachine, parts: &[&[u8]]| {
+            state
+                .execute_request(command(parts))
+                .map(|(_, frame)| frame)
+        };
+
+        // EXPIREAT: ten seconds out, written the way a client writes it.
+        let _ = run(&mut state, &[b"SET", b"seconds", b"v"]).unwrap();
+        assert_eq!(
+            run(&mut state, &[b"EXPIREAT", b"seconds", b"1700000010"]).unwrap(),
+            Frame::Integer(1)
+        );
+        assert_eq!(
+            run(&mut state, &[b"TTL", b"seconds"]).unwrap(),
+            Frame::Integer(10)
+        );
+        assert_eq!(
+            run(&mut state, &[b"PTTL", b"seconds"]).unwrap(),
+            Frame::Integer(10_000)
+        );
+        assert_eq!(
+            run(&mut state, &[b"GET", b"seconds"]).unwrap(),
+            Frame::bulk_string("v")
+        );
+
+        // PEXPIREAT: the same instant, in milliseconds.
+        let _ = run(&mut state, &[b"SET", b"millis", b"v"]).unwrap();
+        assert_eq!(
+            run(&mut state, &[b"PEXPIREAT", b"millis", b"1700000010000"]).unwrap(),
+            Frame::Integer(1)
+        );
+        assert_eq!(
+            run(&mut state, &[b"TTL", b"millis"]).unwrap(),
+            Frame::Integer(10)
+        );
+
+        // It moves a deadline that is already there.
+        let _ = run(&mut state, &[b"SET", b"moved", b"v", b"EX", b"5"]).unwrap();
+        assert_eq!(
+            run(&mut state, &[b"EXPIREAT", b"moved", b"1700000060"]).unwrap(),
+            Frame::Integer(1)
+        );
+        assert_eq!(
+            run(&mut state, &[b"TTL", b"moved"]).unwrap(),
+            Frame::Integer(60)
+        );
+
+        // GT and LT compare the new deadline with the old one.
+        assert_eq!(
+            run(&mut state, &[b"EXPIREAT", b"moved", b"1700000030", b"GT"]).unwrap(),
+            Frame::Integer(0)
+        );
+        assert_eq!(
+            run(&mut state, &[b"EXPIREAT", b"moved", b"1700000120", b"GT"]).unwrap(),
+            Frame::Integer(1)
+        );
+        assert_eq!(
+            run(&mut state, &[b"EXPIREAT", b"moved", b"1700000600", b"LT"]).unwrap(),
+            Frame::Integer(0)
+        );
+        assert_eq!(
+            run(&mut state, &[b"TTL", b"moved"]).unwrap(),
+            Frame::Integer(120)
+        );
+
+        // A deadline in the past still deletes.
+        let _ = run(&mut state, &[b"SET", b"gone", b"v"]).unwrap();
+        assert_eq!(
+            run(&mut state, &[b"EXPIREAT", b"gone", b"1699999995"]).unwrap(),
+            Frame::Integer(1)
+        );
+        assert_eq!(run(&mut state, &[b"GET", b"gone"]).unwrap(), Frame::Null);
+
+        // Too far out to be a deadline at all leaves the key alone.
+        let request = Request::Command(vec![
+            Bytes::copy_from_slice(b"EXPIREAT"),
+            Bytes::copy_from_slice(b"seconds"),
+            Bytes::copy_from_slice(b"9223372036854775807"),
+        ]);
+        assert_eq!(
+            state
+                .prepare_request_inner(request)
+                .unwrap_err()
+                .to_string(),
+            "ERR invalid expire time in 'expireat' command"
+        );
+        assert_eq!(
+            run(&mut state, &[b"TTL", b"seconds"]).unwrap(),
+            Frame::Integer(10)
         );
     }
 
