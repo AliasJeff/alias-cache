@@ -16,6 +16,11 @@ pub type ClientRequestId = u128;
 
 const CLIENT_RESULT_CACHE_CAPACITY: usize = 4_096;
 
+/// Timers one expiry sweep may look at. A sweep runs inside apply, where
+/// every read and write waits for it, so a mass expiry is reclaimed a slice
+/// at a time: a thousand timers is well under a millisecond.
+pub(crate) const EXPIRY_SWEEP_SLICE: usize = 1_000;
+
 const WRONG_TYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
 
 const OVERFLOW: &str = "ERR increment or decrement would overflow";
@@ -4311,14 +4316,19 @@ impl StateMachine {
             })
     }
 
-    /// Advance the wheel and unlink every due key. Pure memory reclamation:
-    /// reads already hide logically expired entries, and this runs on every
-    /// replica through the replicated sweep operation.
+    /// Advance the wheel and unlink the due keys it comes across. Pure
+    /// memory reclamation: reads already hide logically expired entries, and
+    /// this runs on every replica through the replicated sweep operation.
+    ///
+    /// One sweep looks at `EXPIRY_SWEEP_SLICE` timers, so a mass expiry is
+    /// reclaimed over several entries rather than in one apply that every
+    /// read and write would wait behind. What is left of it stays due, and
+    /// the leader's worker sweeps again until the wheel is clean.
     pub fn expire_sweep(&mut self) -> usize {
-        let mut wheel = std::mem::take(&mut self.expiry_wheel);
         let mut due: Vec<Bytes> = Vec::new();
-        wheel.advance_to(
+        self.expiry_wheel.advance_to(
             self.logical_time,
+            EXPIRY_SWEEP_SLICE,
             |key, expire_at| {
                 self.values
                     .get(key)
@@ -4326,7 +4336,6 @@ impl StateMachine {
             },
             |key, _| due.push(key),
         );
-        self.expiry_wheel = wheel;
         let mut unlinked = 0;
         for key in &due {
             if self.remove_entry(key) {
@@ -15480,6 +15489,39 @@ mod tests {
             );
         }
         assert!(state.values.contains_key(&Bytes::from_static(b"survivor")));
+        assert!(!state.expiration_due());
+    }
+
+    #[test]
+    fn a_mass_expiry_is_reclaimed_a_slice_at_a_time() {
+        let mut state = StateMachine::default();
+        // Two slices and a bit, all due at the same instant.
+        let keys = EXPIRY_SWEEP_SLICE * 2 + 500;
+        for index in 0..keys {
+            state.apply(Operation::SetWithExpiration {
+                key: Bytes::from(format!("burst-{index}")),
+                value: Bytes::from_static(b"v"),
+                expire_at: Some(10),
+                write_time: 0,
+                only_if_exists: false,
+                only_if_missing: false,
+                keep_ttl: false,
+                return_previous: false,
+            });
+        }
+        state.advance_logical_time(20);
+        // An apply holds the state machine, so one sweep takes only a slice:
+        // what it looked at is gone afterwards and the rest stays due.
+        state.apply(Operation::ExpireSweep { write_time: 20 });
+        assert_eq!(state.values.len(), keys - EXPIRY_SWEEP_SLICE);
+        assert!(state.expiration_due(), "the rest is still waiting");
+        state.apply(Operation::ExpireSweep { write_time: 20 });
+        assert_eq!(state.values.len(), 500);
+        assert!(state.expiration_due());
+        // The last slice empties the wheel and lets the clock arrive.
+        state.apply(Operation::ExpireSweep { write_time: 20 });
+        assert_eq!(state.values.len(), 0);
+        assert_eq!(state.memory_usage(), 0);
         assert!(!state.expiration_due());
     }
 

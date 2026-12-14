@@ -2373,6 +2373,11 @@ pub async fn run_clock_observer(
     }
 }
 
+/// Sweeps the expiry worker will start in one tick before it waits for the
+/// next one. A guard against a wheel that never comes clean, not a tuning
+/// knob: ten thousand entries a second is far past any backlog.
+const SWEEPS_PER_TICK: usize = 10_000;
+
 pub async fn run_expiration_worker(
     raft: Arc<RaftHandle>,
     node_id: NodeId,
@@ -2389,9 +2394,9 @@ pub async fn run_expiration_worker(
                 }
                 // A due peek. It opens only the buckets that can hold a due
                 // timer, so a wheel holding millions of timers costs no more
-                // than an empty one. Only when something is due does the
-                // leader spend one consensus entry, whose apply unlinks every
-                // due key on every replica.
+                // than an empty one. A sweep looks at a bounded number of
+                // timers, and its apply unlinks what it found on every
+                // replica.
                 let now = current_time_millis();
                 let due = raft
                     .with_state_machine(move |state_machine| {
@@ -2405,11 +2410,26 @@ pub async fn run_expiration_worker(
                 if !due {
                     continue;
                 }
-                let operation = Operation::ExpireSweep {
-                    write_time: current_time_millis(),
-                };
-                if let Err(error) = raft.client_write(RaftRequest::Apply(operation)).await {
-                    tracing::debug!(node_id, %error, "expiration sweep skipped");
+                // After a mass expiry the wheel still has work in it when a
+                // sweep comes back: keep sweeping, one entry at a time, rather
+                // than leaving the rest of it for the next tick.
+                for _ in 0..SWEEPS_PER_TICK {
+                    let operation = Operation::ExpireSweep {
+                        write_time: current_time_millis(),
+                    };
+                    if let Err(error) = raft.client_write(RaftRequest::Apply(operation)).await {
+                        tracing::debug!(node_id, %error, "expiration sweep skipped");
+                        break;
+                    }
+                    let due = raft
+                        .with_state_machine(move |state_machine| {
+                            Box::pin(async move { state_machine.expiration_due().await })
+                        })
+                        .await
+                        .unwrap_or(false);
+                    if !due {
+                        break;
+                    }
                 }
             }
             changed = shutdown.changed() => {
@@ -6847,6 +6867,79 @@ mod tests {
                 .snapshot()
                 .contains_key(&Bytes::from_static(b"cleanup-key"))
         );
+
+        shutdown_tx.send(true).expect("worker shutdown should send");
+        timeout(Duration::from_secs(3), worker)
+            .await
+            .expect("worker should stop")
+            .expect("worker task should join");
+        raft.shutdown().await.expect("raft should shut down");
+    }
+
+    #[tokio::test]
+    async fn expiration_worker_keeps_sweeping_until_a_mass_expiry_is_gone() {
+        let peers = Arc::new(Mutex::new(BTreeMap::new()));
+        let raft = new_mem_raft(1, Arc::clone(&peers))
+            .await
+            .expect("raft node should start");
+        raft.initialize(BTreeMap::from([(
+            1,
+            Node {
+                addr: "mem://1".into(),
+            },
+        )]))
+        .await
+        .expect("single node should initialize");
+        timeout(
+            Duration::from_secs(3),
+            raft.wait(None).current_leader(1, "single node should lead"),
+        )
+        .await
+        .expect("leader election should finish")
+        .expect("leader election should succeed");
+
+        // More than one sweep's slice, all due ten milliseconds after they land.
+        let keys = (crate::state_machine::EXPIRY_SWEEP_SLICE * 2 + 500) as u64;
+        for index in 0..keys {
+            let request = Request::Command(vec![
+                Bytes::from_static(b"SET"),
+                Bytes::from(format!("mass-{index}")),
+                Bytes::from_static(b"v"),
+                Bytes::from_static(b"PX"),
+                Bytes::from_static(b"10"),
+            ]);
+            execute_client_request(&raft, request)
+                .await
+                .expect("ttl write should succeed");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Ticks an hour apart: whatever the worker does, it does in its first.
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let worker = tokio::spawn(run_expiration_worker(
+            Arc::new(raft.clone()),
+            1,
+            shutdown_rx,
+            Duration::from_secs(3600),
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let due = loop {
+            let due = raft
+                .with_state_machine(|state_machine| {
+                    Box::pin(async move { state_machine.expiration_due().await })
+                })
+                .await
+                .expect("state should be readable");
+            if !due {
+                break false;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "part of the mass expiry was left for a tick an hour away"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(!due);
 
         shutdown_tx.send(true).expect("worker shutdown should send");
         timeout(Duration::from_secs(3), worker)
