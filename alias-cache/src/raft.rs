@@ -1135,10 +1135,16 @@ impl MemStateMachine {
         self.inner.read().await.state.clone()
     }
 
-    /// Whether any tracked TTL is due. A peek through the wheel under the
-    /// read guard: unlike `state()`, nothing is cloned.
+    /// Whether the expiry wheel has a timer at or before the clock. A peek
+    /// through the wheel under the read guard: unlike `state()`, nothing is
+    /// cloned.
     pub async fn expiration_due(&self) -> bool {
         self.inner.read().await.state.expiration_due()
+    }
+
+    /// Timers the expiry wheel is holding, stale ones included.
+    pub async fn expiry_timers(&self) -> usize {
+        self.inner.read().await.state.expiry_timers()
     }
 
     /// Current live payload size, without cloning the state.
@@ -2394,9 +2400,10 @@ pub async fn run_expiration_worker(
                 }
                 // A due peek. It opens only the buckets that can hold a due
                 // timer, so a wheel holding millions of timers costs no more
-                // than an empty one. A sweep looks at a bounded number of
-                // timers, and its apply unlinks what it found on every
-                // replica.
+                // than an empty one. Timers no key is using any more count
+                // as due too: the sweep is what takes them out. A sweep
+                // looks at a bounded number of timers, and its apply unlinks
+                // what it found on every replica.
                 let now = current_time_millis();
                 let due = raft
                     .with_state_machine(move |state_machine| {
@@ -6940,6 +6947,94 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         };
         assert!(!due);
+
+        shutdown_tx.send(true).expect("worker shutdown should send");
+        timeout(Duration::from_secs(3), worker)
+            .await
+            .expect("worker should stop")
+            .expect("worker task should join");
+        raft.shutdown().await.expect("raft should shut down");
+    }
+
+    #[tokio::test]
+    async fn expiration_worker_takes_out_timers_no_key_uses_any_more() {
+        let peers = Arc::new(Mutex::new(BTreeMap::new()));
+        let raft = new_mem_raft(1, Arc::clone(&peers))
+            .await
+            .expect("raft node should start");
+        raft.initialize(BTreeMap::from([(
+            1,
+            Node {
+                addr: "mem://1".into(),
+            },
+        )]))
+        .await
+        .expect("single node should initialize");
+        timeout(
+            Duration::from_secs(3),
+            raft.wait(None).current_leader(1, "single node should lead"),
+        )
+        .await
+        .expect("leader election should finish")
+        .expect("leader election should succeed");
+
+        // Keys that get a TTL of ten milliseconds and lose it again right
+        // away: the wheel keeps a timer for each and no key is using any.
+        let keys = 500_u64;
+        for index in 0..keys {
+            for ttl in [Some(b"10".to_vec()), None] {
+                let mut parts = vec![
+                    Bytes::from_static(b"SET"),
+                    Bytes::from(format!("stale-{index}")),
+                    Bytes::from_static(b"v"),
+                ];
+                if let Some(ttl) = ttl {
+                    parts.push(Bytes::from_static(b"PX"));
+                    parts.push(ttl.into());
+                }
+                execute_client_request(&raft, Request::Command(parts))
+                    .await
+                    .expect("write should succeed");
+            }
+        }
+        let timers = || async {
+            raft.with_state_machine(|state_machine| {
+                Box::pin(async move { state_machine.expiry_timers().await })
+            })
+            .await
+            .expect("state should be readable")
+        };
+        assert_eq!(timers().await, keys as usize);
+        // Nothing counts as due until the stale timers' time has arrived.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Ticks an hour apart: the first tick has to do all of it.
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let worker = tokio::spawn(run_expiration_worker(
+            Arc::new(raft.clone()),
+            1,
+            shutdown_rx,
+            Duration::from_secs(3600),
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let timers = loop {
+            let timers = timers().await;
+            if timers == 0 {
+                break timers;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timers no key was using any more stayed in the wheel"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert_eq!(timers, 0);
+        // The keys themselves were left alone.
+        let outcome =
+            execute_client_request(&raft, Request::Command(vec![Bytes::from_static(b"DBSIZE")]))
+                .await
+                .expect("dbsize should succeed");
+        assert_eq!(outcome, ClientRequestOutcome::Applied(Frame::Integer(500)));
 
         shutdown_tx.send(true).expect("worker shutdown should send");
         timeout(Duration::from_secs(3), worker)

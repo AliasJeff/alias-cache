@@ -4301,19 +4301,23 @@ impl StateMachine {
     /// so overwrites, persists, and deletes render stale timers harmless.
     fn schedule_expiry(&mut self, key: &Bytes, expire_at: Option<u64>) {
         if let Some(expire_at) = expire_at {
-            self.expiry_wheel.insert(key.clone(), expire_at);
+            // The replicated clock, so the timer lands in the same bucket
+            // on every replica.
+            self.expiry_wheel
+                .insert_at(self.logical_time, key.clone(), expire_at);
         }
     }
 
-    /// Whether any tracked TTL is due relative to the logical clock. A peek
-    /// through the wheel — no keyspace scan.
+    /// Whether the wheel holds a timer at or before the logical clock, live
+    /// or stale: a sweep is what takes both kinds out again. A peek through
+    /// the wheel — no keyspace scan.
     pub fn expiration_due(&self) -> bool {
-        self.expiry_wheel
-            .has_due(self.visible_now(), |key, expire_at| {
-                self.values
-                    .get(key)
-                    .is_some_and(|entry| entry.expire_at == Some(expire_at))
-            })
+        self.expiry_wheel.needs_sweep(self.visible_now())
+    }
+
+    /// Timers the expiry wheel is holding, stale ones included.
+    pub fn expiry_timers(&self) -> usize {
+        self.expiry_wheel.len()
     }
 
     /// Advance the wheel and unlink the due keys it comes across. Pure
@@ -4486,18 +4490,6 @@ impl StateMachine {
     /// `replicated_time`.
     pub fn advance_local_clock(&mut self, logical_time: u64) {
         self.logical_time = self.logical_time.max(logical_time);
-    }
-
-    pub fn expired_entries(&self) -> Vec<(Bytes, u64)> {
-        self.values
-            .iter()
-            .filter_map(|(key, entry)| {
-                entry
-                    .expire_at
-                    .filter(|_| self.is_expired(entry))
-                    .map(|expire_at| (key.clone(), expire_at))
-            })
-            .collect()
     }
 
     /// The clock expiry checks read. Inside apply it is the replicated
@@ -15454,6 +15446,9 @@ mod tests {
             state.execute_request(command(&[b"GET", b"key"])).unwrap().1,
             Frame::BulkString(Bytes::from_static(b"persistent"))
         );
+        // Both stale timers are gone from the wheel, not just ignored.
+        assert_eq!(state.expiry_timers(), 0);
+        assert!(!state.expiration_due());
     }
 
     #[test]
@@ -15523,6 +15518,47 @@ mod tests {
         assert_eq!(state.values.len(), 0);
         assert_eq!(state.memory_usage(), 0);
         assert!(!state.expiration_due());
+    }
+
+    #[test]
+    fn a_burst_on_the_last_tick_of_a_window_is_reclaimed_like_any_other() {
+        let mut state = StateMachine::default();
+        // All due on the last tick of a 256-tick window, and more than a
+        // slice of them. They come down a level at the window's start,
+        // which is also where the wheel's own slot is the one they land in.
+        let window_start = 256_000;
+        let keys = EXPIRY_SWEEP_SLICE + 500;
+        for index in 0..keys {
+            state.apply(Operation::SetWithExpiration {
+                key: Bytes::from(format!("burst-{index}")),
+                value: Bytes::from_static(b"v"),
+                expire_at: Some(window_start + 255),
+                write_time: window_start - 1,
+                only_if_exists: false,
+                only_if_missing: false,
+                keep_ttl: false,
+                return_previous: false,
+            });
+        }
+        assert_eq!(state.expiry_timers(), keys);
+        state.advance_logical_time(window_start + 300);
+        // The worker sweeps again for as long as the wheel says something
+        // is due.
+        let mut sweeps = 0;
+        while state.expiration_due() {
+            state.apply(Operation::ExpireSweep {
+                write_time: window_start + 300,
+            });
+            sweeps += 1;
+            assert!(
+                sweeps < 10,
+                "{} keys left after {sweeps} sweeps",
+                state.values.len()
+            );
+        }
+        assert_eq!(state.values.len(), 0);
+        assert_eq!(state.memory_usage(), 0);
+        assert_eq!(state.expiry_timers(), 0);
     }
 
     #[test]
@@ -16025,15 +16061,79 @@ mod tests {
             Frame::bulk_string("v")
         );
 
-        // PERSIST takes the key back off the wheel.
+        // PERSIST leaves the key's timer in the wheel. The sweep that comes
+        // across it drops the timer and leaves the key alone.
         let _ = state
             .execute_request(command(&[b"SET", b"later", b"v", b"EX", b"100"]))
             .unwrap();
         let _ = state
             .execute_request(command(&[b"PERSIST", b"later"]))
             .unwrap();
+        assert_eq!(state.expiry_timers(), 1);
         state.advance_logical_time(1_000_000);
+        assert!(
+            state.expiration_due(),
+            "the stale timer still asks for a sweep"
+        );
+        state.apply(Operation::ExpireSweep {
+            write_time: state.logical_time,
+        });
         assert!(!state.expiration_due());
+        assert_eq!(state.expiry_timers(), 0);
+        assert_eq!(
+            state.memory_usage(),
+            memory_of(b"plain") + memory_of(b"later")
+        );
+        assert_eq!(
+            state
+                .execute_request(command(&[b"GET", b"later"]))
+                .unwrap()
+                .1,
+            Frame::bulk_string("v")
+        );
+    }
+
+    #[test]
+    fn a_refreshed_key_leaves_a_stale_timer_that_a_sweep_takes_out() {
+        let mut state = StateMachine::default();
+        state.apply(Operation::AdvanceTime { write_time: 1_000 });
+        let set = |state: &mut StateMachine, seconds: &str| {
+            let _ = state
+                .execute_request(command(&[b"SET", b"k", b"v", b"EX", seconds.as_bytes()]))
+                .unwrap();
+        };
+        set(&mut state, "10");
+        set(&mut state, "3600");
+        // Two timers for one key, and only the second is still the key's.
+        assert_eq!(state.expiry_timers(), 2);
+
+        // The first timer's time arrives. Nothing expires because of it, but
+        // it is at the clock, so a sweep comes and takes it out.
+        state.advance_logical_time(11_000);
+        assert!(state.expiration_due());
+        state.apply(Operation::ExpireSweep { write_time: 11_000 });
+        assert_eq!(state.expiry_timers(), 1);
+        assert!(!state.expiration_due());
+        assert_eq!(
+            state.execute_request(command(&[b"GET", b"k"])).unwrap().1,
+            Frame::bulk_string("v")
+        );
+        assert_eq!(
+            state.execute_request(command(&[b"PTTL", b"k"])).unwrap().1,
+            Frame::Integer(3_590_000)
+        );
+
+        // The deadline the key still has fires as usual.
+        state.advance_logical_time(3_601_000);
+        assert!(state.expiration_due());
+        state.apply(Operation::ExpireSweep {
+            write_time: 3_601_000,
+        });
+        assert_eq!(state.expiry_timers(), 0);
+        assert_eq!(
+            state.execute_request(command(&[b"GET", b"k"])).unwrap().1,
+            Frame::Null
+        );
     }
 
     #[test]

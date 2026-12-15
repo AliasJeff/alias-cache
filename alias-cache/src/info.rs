@@ -223,6 +223,13 @@ pub async fn execute(raft: &RaftHandle, stats: &StatsContext, request: &Request)
             .await
             .unwrap_or(0);
         let _ = writeln!(output, "memory_usage_bytes:{memory}");
+        let expiry_timers = raft
+            .with_state_machine(|state_machine| {
+                Box::pin(async move { state_machine.expiry_timers().await })
+            })
+            .await
+            .unwrap_or(0);
+        let _ = writeln!(output, "expiry_timers:{expiry_timers}");
         let max_memory_bytes = stats.max_memory.unwrap_or(0);
         let _ = writeln!(output, "max_memory_bytes:{max_memory_bytes}");
         let raft_log_bytes = stats.file_bytes("raft/raft-engine");
@@ -509,6 +516,70 @@ mod tests {
             text.contains("raft_log_sync_data_total_us:"),
             "sync duration counter must be reported"
         );
+
+        raft.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn stats_section_counts_the_timers_in_the_expiry_wheel() {
+        let data_dir = temp_dir("stats-timers");
+        let (raft, log_store_metrics) = crate::raft::open_single_node_with_metrics(
+            11,
+            &data_dir,
+            "127.0.0.1:1",
+            Some(1_048_576),
+            10_000,
+        )
+        .await
+        .unwrap();
+        let mut stats = StatsContext::new(&data_dir, 12, Some(1_048_576));
+        stats.log_store_metrics = log_store_metrics;
+        let stats = &stats;
+        let count = || async {
+            let frame = execute(&raft, stats, &request(&[b"INFO", b"stats"]))
+                .await
+                .unwrap();
+            let Frame::VerbatimString { data, .. } = frame else {
+                panic!("INFO stats must return a verbatim string");
+            };
+            String::from_utf8(data.to_vec())
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("expiry_timers:"))
+                .expect("expiry_timers line")
+                .parse::<usize>()
+                .unwrap()
+        };
+        assert_eq!(count().await, 0);
+
+        // One key, two deadlines, plus a key without any: the wheel holds a
+        // timer for every deadline ever set, not one per key.
+        for expire_at in [60_000, 120_000] {
+            raft.client_write(crate::raft::RaftRequest::Apply(
+                crate::state_machine::Operation::SetWithExpiration {
+                    key: Bytes::from_static(b"key"),
+                    value: Bytes::from_static(b"value"),
+                    expire_at: Some(expire_at),
+                    write_time: 0,
+                    only_if_exists: false,
+                    only_if_missing: false,
+                    keep_ttl: false,
+                    return_previous: false,
+                },
+            ))
+            .await
+            .unwrap();
+        }
+        raft.client_write(crate::raft::RaftRequest::Apply(
+            crate::state_machine::Operation::Set {
+                key: Bytes::from_static(b"plain"),
+                value: Bytes::from_static(b"value"),
+            },
+        ))
+        .await
+        .unwrap();
+        assert_eq!(count().await, 2);
 
         raft.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(data_dir);
