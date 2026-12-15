@@ -22,7 +22,7 @@ And it's fast. Not "fast for a consistent database". Fast:
 
 Latency holds up where throughput numbers say nothing. One connection sending one command at a time and waiting for each answer gets a linearizable GET back in 0.017 ms and an acknowledged SET back in 0.16 ms, p50. Group commit has no timer in it: a batch commits with whatever is queued the moment it is formed, so a lone write doesn't wait for one.
 
-Expiry at scale is a solved problem too: 100,000 keys expiring in the same second are reclaimed by a **single Raft log entry**, through a hierarchical timing wheel that finds due keys in O(1) amortized time — no keyspace scanning, no latency spikes, no per-key overhead.
+Expiry at scale is a solved problem too: 100,000 keys expiring in the same second are reclaimed through a hierarchical timing wheel that finds due keys in O(1) amortized time, one Raft log entry per thousand timers — no keyspace scanning, no latency spikes, and no entry per key.
 
 ## Quick start
 
@@ -72,7 +72,7 @@ docker compose up --build --detach
 - **Rich data types** — Strings with the full SET option matrix, Hash, List, Set, Sorted Set, Bitmap (including BITOP), Streams, and Bloom filters with deterministic cross-replica hashing. Sets and hashes are insertion-ordered arrays with an O(1) side index: SPOP/SRANDMEMBER/HRANDFIELD sample at O(1), and the sampling seed rides in the Raft entry, so every replica pops the same members without replicating the choice.
 - **Transactions without races** — MULTI/EXEC with WATCH optimistic locking; the CAS check and the writes commit in the same log entry, so there is no check-then-write window on any replica.
 - **Lua scripting** — EVAL/EVALSHA/SCRIPT, inside MULTI too. A script runs on the leader against a private view of the state, so it reads what it wrote, and what its commands did goes into the log as one transaction of concrete operations: a random pop replays the same on every replica. A script asked of a follower is run by the leader, with its source attached. Sandboxed interpreter, memory cap, instruction budget, SCRIPT KILL.
-- **TTL done right** — a hierarchical timing wheel tracks every TTL'd key with O(1) amortized discovery; mass expiration is reclaimed in one log entry, and WAL fsync stays flat at ~0.3ms even as the log grows to gigabytes.
+- **TTL done right** — a hierarchical timing wheel tracks every TTL'd key with O(1) amortized discovery; a mass expiration is reclaimed a thousand keys at a time, in back-to-back log entries, and WAL fsync stays flat at ~0.3ms even as the log grows to gigabytes.
 - **Fast crash recovery** — incremental snapshots (base + delta segments) bring a restarted node back in seconds, not minutes.
 - **Security & operations** — password auth, client TLS, mTLS for replication traffic, max-memory and max-connection limits, five-section `INFO`, Sentinel-style discovery.
 - **Idempotent writes** — client request IDs deduplicate retried commands at the state machine.
@@ -84,13 +84,13 @@ docker compose up --build --detach
 - **Pipelined replication** — each replication stream is one persistent connection with bounded in-flight AppendEntries and in-order streaming responses, instead of the default send-one-wait-one round trips. The other RPCs between nodes go over kept connections as well, each with its length prefix and its payload in a single write.
 - **Group commit without a timer** — the leader merges every connection's pipeline into batched commits, and a batch goes the moment it is formed, with whatever is queued: a lone SET isn't held for a timer, and a burst isn't held for company.
 - **Reads where the data is** — a read takes the state lock on its own connection's task, sixty-four reads to a taking of it, instead of queueing on the state machine's worker behind every apply. A read that has to wait for a committed entry to be applied stands in a queue keyed by log index and is woken by that entry alone.
-- **Timing wheel expiry** — see above. Mass TTL churn costs one consensus entry, not one per key.
+- **Timing wheel expiry** — see above. Mass TTL churn costs one consensus entry per thousand keys, not one per key.
 - **Snapshots off the hot path** — a build is one small delta append beside a durable base, and the blob is put together only when a node really needs it, which is rare. When the deltas outgrow their bounds the base is rebuilt from the files alone: no lock on the live state, and nothing for a read or a write to wait for.
 
 ## Verify it yourself
 
 ```bash
-cargo test --workspace --locked      # 286 tests, including OpenRaft's full storage contract suite
+cargo test --workspace --locked      # 314 tests, including OpenRaft's full storage contract suite
 python3 scripts/smoke_cluster.py     # real 3-node failover: kill the leader, watch recovery
 
 cargo build --release
