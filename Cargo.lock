@@ -31,6 +31,7 @@ dependencies = [
  "bincode2",
  "bytes",
  "futures-util",
+ "libc",
  "mlua",
  "openraft",
  "raft-engine",

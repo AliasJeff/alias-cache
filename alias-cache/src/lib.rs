@@ -12,6 +12,7 @@ pub mod sentinel;
 pub mod server;
 pub mod snapshot;
 pub mod state_machine;
+pub mod tasks;
 pub mod time;
 pub mod timer_wheel;
 pub mod tls;

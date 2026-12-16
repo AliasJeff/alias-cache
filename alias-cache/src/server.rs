@@ -14,10 +14,11 @@ use crate::error::{Error, Result};
 use crate::node_state::{NodeState, SharedNodeState};
 use crate::protocol::{Decoder, Frame, Request, RespVersion, command_from_frame, integer};
 use crate::raft::{
-    BatchCommitterHandle, ClientBatchOutcome, ClientRequestOutcome, RaftHandle, client_batch_fits,
-    enable_raft_runtime, execute_client_request_with_id, execute_transaction_request_with_id,
-    new_client_request_id, new_tcp_raft_for_server_with_metrics, open_single_node_with_metrics,
-    run_clock_observer, run_expiration_worker, save_raft_snapshot,
+    ACCEPT_RETRY_DELAY, BatchCommitterHandle, ClientBatchOutcome, ClientRequestOutcome, RaftHandle,
+    accept_failure_passes, client_batch_fits, enable_raft_runtime, execute_client_request_with_id,
+    execute_transaction_request_with_id, new_client_request_id,
+    new_tcp_raft_for_server_with_metrics, open_single_node_with_metrics, run_clock_observer,
+    run_core_watchdog, run_expiration_worker, save_raft_snapshot,
     send_client_batch_request_with_ids, send_client_request_with_id,
     send_transaction_request_with_id, serve_raft_rpc_with_tls, split_client_batch_requests,
     wait_for_any_leader, watch_key_versions,
@@ -26,6 +27,7 @@ use crate::sentinel::{self, SentinelContext};
 use crate::state_machine::{
     ClientRequestId, batch_request_has_unique_keys, is_batchable_write, is_replicated_write,
 };
+use crate::tasks::{CriticalTasks, FatalSignal};
 use crate::tls::TlsContext;
 
 pub struct Server {
@@ -78,6 +80,16 @@ impl Server {
     }
 
     pub async fn run(self) -> Result<()> {
+        let (fatal, stopped) = FatalSignal::channel();
+        self.serve(fatal, stopped).await
+    }
+
+    /// `run`, with the signal that stops the node where a test can raise it.
+    async fn serve(
+        self,
+        fatal: FatalSignal,
+        mut stopped: watch::Receiver<Option<String>>,
+    ) -> Result<()> {
         crate::raft::set_request_id_node(self.config.node_id);
         self.config.ensure_data_dir()?;
         let tls_context = TlsContext::load(&self.config)?;
@@ -93,31 +105,32 @@ impl Server {
             .await
             .map_err(|source| Error::io("bind raft listener", source))?;
         let (raft, log_store_metrics) = self.open_raft(tls_connector.clone()).await?;
+        // What the node cannot do without is started through `critical`:
+        // when one of those tasks dies, `stopped` says so and the node goes
+        // down with an error instead of serving on without it.
+        let critical = CriticalTasks::new(fatal.clone(), self.shutdown.clone());
         let shutdown = Arc::new(self.shutdown);
         let raft_shutdown = shutdown.as_ref().clone();
         let rpc_raft = raft.clone();
-        tokio::spawn(async move {
-            if let Err(error) = serve_raft_rpc_with_tls(
+        critical.spawn_fallible("raft rpc listener", async move {
+            serve_raft_rpc_with_tls(
                 raft_listener,
                 (*rpc_raft).clone(),
                 raft_shutdown,
                 raft_tls_acceptor,
             )
             .await
-            {
-                warn!(%error, "raft rpc listener failed");
-            }
         });
         let time_worker_raft = raft.clone();
         let time_worker_shutdown = shutdown.as_ref().clone();
-        tokio::spawn(async move {
+        critical.spawn(
+            "clock observer",
             run_clock_observer(
                 time_worker_raft,
                 time_worker_shutdown,
                 std::time::Duration::from_millis(200),
-            )
-            .await;
-        });
+            ),
+        );
         let expiration_worker_raft = raft.clone();
         let expiration_worker_shutdown = shutdown.as_ref().clone();
         let node_id = self.config.node_id;
@@ -131,32 +144,50 @@ impl Server {
         let live_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         // What SHUTDOWN raises: the listener stops and the node goes down.
         let stop_server = Arc::new(tokio::sync::Notify::new());
-        tokio::spawn(async move {
+        critical.spawn(
+            "expiry worker",
             run_expiration_worker(
                 expiration_worker_raft,
                 node_id,
                 expiration_worker_shutdown,
                 std::time::Duration::from_secs(1),
-            )
-            .await;
-        });
+            ),
+        );
         // One coalescing committer per node: every connection's batch joins
         // whatever is already queued, so raft appends grow with load instead
         // of connection count.
-        let batch_committer = BatchCommitterHandle::spawn((*raft).clone());
+        let batch_committer = BatchCommitterHandle::spawn_watched((*raft).clone(), &critical);
+        // Set on the way out, before the raft node is shut down: the
+        // watchdog must not take a shutdown of the node's own making for
+        // the raft core dying.
+        let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        critical.spawn(
+            "raft core watchdog",
+            run_core_watchdog(Arc::clone(&raft), Arc::clone(&closing), critical.clone()),
+        );
         if !self.config.cluster_nodes.is_empty() {
             wait_for_any_leader(&raft).await?;
         }
         loop {
             tokio::select! {
                 result = listener.accept() => {
-                    let (stream, peer) = result
-                        .map_err(|source| Error::io("accept client connection", source))?;
+                    let (stream, peer) = match result {
+                        Ok(accepted) => accepted,
+                        Err(error) if accept_failure_passes(&error) => {
+                            warn!(%error, "accepting a client connection failed, going on");
+                            tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                            continue;
+                        }
+                        Err(source) => {
+                            return Err(Error::io("accept client connection", source));
+                        }
+                    };
                     // Small RESP replies must not wait on Nagle + delayed-ACK
                     // (worth tens of ms per exchange on interactive workloads).
-                    stream.set_nodelay(true).map_err(|source| {
-                        Error::io("enable TCP_NODELAY on client connection", source)
-                    })?;
+                    if let Err(error) = stream.set_nodelay(true) {
+                        warn!(%peer, %error, "a client connection could not skip Nagle, dropping it");
+                        continue;
+                    }
                     let child_shutdown = shutdown.clone();
                     let limits = self.config.protocol_limits();
                     let child_raft = raft.clone();
@@ -236,21 +267,64 @@ impl Server {
                 }
                 _ = stop_server.notified() => {
                     info!("shutdown asked for by a client");
-                    raft.shutdown()
-                        .await
-                        .map_err(|error| Error::server(format!("shutdown raft node: {error}")))?;
-                    return Ok(());
+                    return stop_node(&raft, &closing, &critical, Stop::Asked).await;
                 }
                 result = wait_for_shutdown(shutdown.clone()) => {
                     result?;
                     info!("client listener stopped");
-                    raft.shutdown()
-                        .await
-                        .map_err(|error| Error::server(format!("shutdown raft node: {error}")))?;
-                    return Ok(());
+                    return stop_node(&raft, &closing, &critical, Stop::Asked).await;
+                }
+                // Only a task raising a reason gets here.
+                _ = stopped.changed() => {
+                    return stop_node(&raft, &closing, &critical, Stop::Fault).await;
                 }
             }
         }
+    }
+}
+
+/// Why the node stops.
+#[derive(Clone, Copy)]
+enum Stop {
+    /// SHUTDOWN from a client, or the shutdown signal.
+    Asked,
+    /// A task the node needs is gone; the reason is with [`CriticalTasks`].
+    Fault,
+}
+
+/// Take the raft node down and say how the run ended. Whoever asked for the
+/// stop, the first task that went down is the cause, and a shutdown that
+/// came after it is not.
+async fn stop_node(
+    raft: &RaftHandle,
+    closing: &std::sync::atomic::AtomicBool,
+    critical: &CriticalTasks,
+    stop: Stop,
+) -> Result<()> {
+    // From here on nothing that ends is a fault, and the watchdog must not
+    // take the raft node's shutdown for the core dying.
+    critical.stop();
+    closing.store(true, std::sync::atomic::Ordering::SeqCst);
+    let shut_down = match stop {
+        Stop::Asked => raft.shutdown().await,
+        // The raft core may be what died: shut what is left of it down as
+        // well as it can be, but not for ever.
+        Stop::Fault => {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), raft.shutdown()).await {
+                Ok(shut_down) => shut_down,
+                Err(_) => {
+                    warn!("shutting the raft node down did not finish in time");
+                    Ok(())
+                }
+            }
+        }
+    };
+    match critical.reason() {
+        Some(cause) => Err(Error::server(cause)),
+        None if matches!(stop, Stop::Asked) => {
+            shut_down.map_err(|error| Error::server(format!("shutdown raft node: {error}")))
+        }
+        None => Err(Error::server("a task the node needs is gone")),
     }
 }
 
@@ -4472,6 +4546,81 @@ stand_in_client(),
 
         shutdown_tx.send(true).unwrap();
         let _ = task.await;
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    /// An address for the clients and one for raft that nothing else holds,
+    /// for a test that runs the whole server.
+    async fn two_free_ports() -> (SocketAddr, SocketAddr) {
+        let client = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let raft = loop {
+            let bound = TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            if bound.port() != client.port() {
+                break bound;
+            }
+        };
+        (client, raft)
+    }
+
+    #[tokio::test]
+    async fn a_dead_critical_task_takes_the_server_down_with_an_error() {
+        let data_dir = unique_server_dir("fatal");
+        let (client_addr, raft_addr) = two_free_ports().await;
+        let config = Config {
+            node_id: unique_node_id(),
+            client_addr,
+            raft_addr,
+            data_dir: data_dir.clone(),
+            ..Config::default()
+        };
+        // Whoever runs the node holds on to the shutdown signal, as the
+        // binary does.
+        let (_shutdown, shutdown_rx) = watch::channel(false);
+        let server = Server::new(config, shutdown_rx).unwrap();
+        let (fatal, stopped) = FatalSignal::channel();
+        let task = tokio::spawn(server.serve(fatal.clone(), stopped));
+        // Whichever task it was, the server goes down and says which one.
+        fatal.raise("commit loop", "panicked");
+        let error = timeout(Duration::from_secs(20), task)
+            .await
+            .expect("the server should stop")
+            .expect("the server task should join")
+            .expect_err("a dead critical task is an error, not a clean stop");
+        assert_eq!(error.to_string(), "server error: commit loop panicked");
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_is_still_a_clean_stop() {
+        let data_dir = unique_server_dir("clean-stop");
+        let (client_addr, raft_addr) = two_free_ports().await;
+        let config = Config {
+            node_id: unique_node_id(),
+            client_addr,
+            raft_addr,
+            data_dir: data_dir.clone(),
+            ..Config::default()
+        };
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let server = Server::new(config, shutdown_rx).unwrap();
+        let (fatal, stopped) = FatalSignal::channel();
+        let task = tokio::spawn(server.serve(fatal.clone(), stopped));
+        // Asked before the node is even up: nothing that ends early counts.
+        shutdown.send(true).unwrap();
+        timeout(Duration::from_secs(20), task)
+            .await
+            .expect("the server should stop")
+            .expect("the server task should join")
+            .expect("a shutdown is not a fault");
+        assert_eq!(fatal.reason(), None);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

@@ -10,7 +10,7 @@ use alias_cache::{Error, Result};
 use bytes::Bytes;
 use clap::Parser;
 use tokio::sync::watch;
-use tracing::{error, info};
+use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 /// Redis-compatible, strongly consistent in-memory KV store backed by Raft.
@@ -134,13 +134,27 @@ fn worker_threads() -> usize {
         })
 }
 
-fn main() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+fn main() -> std::process::ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads())
         .enable_all()
         .build()
-        .map_err(|error| Error::server(format!("start tokio runtime: {error}")))?;
-    runtime.block_on(run())
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("alias-cache: start tokio runtime: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    // Said whatever the log filter is: a node that will not start, or that
+    // went down, says so where whoever ran it looks.
+    match runtime.block_on(run()) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("alias-cache: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 async fn run() -> Result<()> {
@@ -148,10 +162,7 @@ async fn run() -> Result<()> {
         .with_env_filter(EnvFilter::from_default_env())
         .init();
     let args = Args::parse();
-    let config = build_config(&args).map_err(|error| {
-        error!("{error}");
-        error
-    })?;
+    let config = build_config(&args)?;
     info!(
         node_id = config.node_id,
         client_addr = %config.client_addr,
@@ -167,6 +178,8 @@ async fn run() -> Result<()> {
 
     tokio::select! {
         result = &mut server_task => {
+            // However the server ended, what it left running is told to stop.
+            let _ = shutdown_tx.send(true);
             result.map_err(|error| Error::server(format!("join server task: {error}")))?
         }
         signal = tokio::signal::ctrl_c() => {

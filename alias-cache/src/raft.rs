@@ -6,6 +6,7 @@ use crate::state_machine::{
     ApplyResult, ClientRequestId, Operation, StateMachine, batchable_write_has_bounded_response,
     is_replicated_write,
 };
+use crate::tasks::CriticalTasks;
 use bytes::{Buf, Bytes};
 use futures_util::StreamExt;
 use openraft::entry::RaftEntry;
@@ -1840,8 +1841,15 @@ impl BatchCommitterHandle {
 
     /// Spawn the committer loop for one raft node.
     pub fn spawn(raft: RaftHandle) -> Self {
+        Self::spawn_watched(raft, &CriticalTasks::detached())
+    }
+
+    /// `spawn`, with the loop among the tasks the node watches. Every write
+    /// goes through it, so a loop that has died leaves a node that can
+    /// answer reads and nothing else.
+    pub fn spawn_watched(raft: RaftHandle, critical: &CriticalTasks) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<QueuedBatch>(256);
-        tokio::spawn(async move {
+        critical.spawn("commit loop", async move {
             let mut group: Vec<QueuedBatch> = Vec::new();
             while let Some(queued) = rx.recv().await {
                 // Group commit, no timer: the batch that wakes the loop
@@ -2375,6 +2383,35 @@ pub async fn run_clock_observer(
                     return;
                 }
             }
+        }
+    }
+}
+
+/// Stop the node when its raft core stops on its own. The core is a task of
+/// its own inside openraft: a panic while applying an entry takes it down,
+/// and the node would keep its port open and answer errors for ever. Four
+/// times a second this asks the core for something; a core that is gone
+/// answers with the error that took it. `closing` is set when the node shuts
+/// its raft node down itself.
+pub async fn run_core_watchdog(
+    raft: Arc<RaftHandle>,
+    closing: Arc<std::sync::atomic::AtomicBool>,
+    critical: CriticalTasks,
+) {
+    let mut ticker = interval(Duration::from_millis(250));
+    loop {
+        ticker.tick().await;
+        if closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let probe = raft
+            .with_state_machine(|_state_machine| {
+                Box::pin(async { Ok::<(), openraft::error::Fatal<TypeConfig>>(()) })
+            })
+            .await;
+        if let Err(stopped) = probe {
+            critical.raise_unless_stopping("raft core", format_args!("stopped: {stopped}"));
+            return;
         }
     }
 }
@@ -3991,6 +4028,27 @@ pub async fn serve_raft_rpc(
     serve_raft_rpc_with_tls(listener, raft, shutdown, None).await
 }
 
+/// How long a listener that could not accept waits before trying again.
+pub(crate) const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+/// Whether an `accept` that failed says nothing about the listener: the
+/// connection was reset before it could be accepted, or the process ran out
+/// of file descriptors or buffers. The next `accept` may well work, so the
+/// listener goes on. Any other error is the listener's own, and ends it.
+pub(crate) fn accept_failure_passes(error: &io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionAborted
+            | ErrorKind::Interrupted
+            | ErrorKind::OutOfMemory
+            | ErrorKind::WouldBlock
+    ) || matches!(
+        error.raw_os_error(),
+        Some(libc::ECONNABORTED | libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
+}
+
 pub async fn serve_raft_rpc_with_tls(
     listener: TcpListener,
     raft: RaftHandle,
@@ -4001,13 +4059,22 @@ pub async fn serve_raft_rpc_with_tls(
     loop {
         tokio::select! {
             result = listener.accept() => {
-                let (stream, _) = result.map_err(|error| Error::io("accept raft rpc connection", error))?;
+                let (stream, _) = match result {
+                    Ok(accepted) => accepted,
+                    Err(error) if accept_failure_passes(&error) => {
+                        tracing::warn!(%error, "accepting a raft connection failed, going on");
+                        tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                        continue;
+                    }
+                    Err(source) => return Err(Error::io("accept raft rpc connection", source)),
+                };
                 // Raft RPC traffic is many small messages (votes, appends,
                 // heartbeats): Nagle + delayed-ACK would add tens of ms to
                 // every replication round.
-                stream.set_nodelay(true).map_err(|error| {
-                    Error::io("enable TCP_NODELAY on raft rpc connection", error)
-                })?;
+                if let Err(error) = stream.set_nodelay(true) {
+                    tracing::warn!(%error, "a raft connection could not skip Nagle, dropping it");
+                    continue;
+                }
                 let raft = raft.clone();
                 let shutdown = shutdown.clone();
                 let tls_acceptor = tls_acceptor.clone();
@@ -5383,6 +5450,7 @@ mod storage_suite {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tasks::FatalSignal;
     use bytes::Bytes;
     use openraft::vote::RaftLeaderId;
     use std::collections::BTreeMap;
@@ -5405,6 +5473,17 @@ mod tests {
                 .map(|part| Bytes::copy_from_slice(part))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn only_the_listeners_own_errors_end_it() {
+        let out_of = |code| std::io::Error::from_raw_os_error(code);
+        assert!(accept_failure_passes(&out_of(libc::EMFILE)));
+        assert!(accept_failure_passes(&out_of(libc::ENFILE)));
+        assert!(accept_failure_passes(&out_of(libc::ECONNABORTED)));
+        assert!(accept_failure_passes(&out_of(libc::ENOBUFS)));
+        assert!(!accept_failure_passes(&out_of(libc::EBADF)));
+        assert!(!accept_failure_passes(&std::io::Error::other("closed")));
     }
 
     #[test]
@@ -6881,6 +6960,79 @@ mod tests {
             .expect("worker should stop")
             .expect("worker task should join");
         raft.shutdown().await.expect("raft should shut down");
+    }
+
+    #[tokio::test]
+    async fn the_node_stops_when_the_raft_core_does() {
+        let peers = Arc::new(Mutex::new(BTreeMap::new()));
+        let raft = new_mem_raft(1, Arc::clone(&peers))
+            .await
+            .expect("raft node should start");
+        raft.initialize(BTreeMap::from([(
+            1,
+            Node {
+                addr: "mem://1".into(),
+            },
+        )]))
+        .await
+        .expect("single node should initialize");
+        let (fatal, _stopped) = FatalSignal::channel();
+        let (_shutdown, shutdown) = watch::channel(false);
+        let critical = CriticalTasks::new(fatal.clone(), shutdown);
+        let watchdog = tokio::spawn(run_core_watchdog(
+            Arc::new(raft.clone()),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            critical,
+        ));
+        // A core that is running is not a fault, however long it is watched.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(fatal.reason(), None);
+        raft.shutdown().await.expect("raft should shut down");
+        timeout(Duration::from_secs(3), async {
+            while fatal.reason().is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the watchdog should notice the core is gone");
+        let reason = fatal.reason().expect("a reason");
+        assert!(reason.starts_with("raft core stopped"), "{reason}");
+        timeout(Duration::from_secs(1), watchdog)
+            .await
+            .expect("the watchdog should stop")
+            .expect("the watchdog task should join");
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_of_the_nodes_own_making_is_not_the_core_dying() {
+        let peers = Arc::new(Mutex::new(BTreeMap::new()));
+        let raft = new_mem_raft(1, Arc::clone(&peers))
+            .await
+            .expect("raft node should start");
+        raft.initialize(BTreeMap::from([(
+            1,
+            Node {
+                addr: "mem://1".into(),
+            },
+        )]))
+        .await
+        .expect("single node should initialize");
+        let (fatal, _stopped) = FatalSignal::channel();
+        let (_shutdown, shutdown) = watch::channel(false);
+        let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watchdog = tokio::spawn(run_core_watchdog(
+            Arc::new(raft.clone()),
+            Arc::clone(&closing),
+            CriticalTasks::new(fatal.clone(), shutdown),
+        ));
+        closing.store(true, std::sync::atomic::Ordering::SeqCst);
+        raft.shutdown().await.expect("raft should shut down");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(fatal.reason(), None);
+        timeout(Duration::from_secs(1), watchdog)
+            .await
+            .expect("the watchdog should stop")
+            .expect("the watchdog task should join");
     }
 
     #[tokio::test]
