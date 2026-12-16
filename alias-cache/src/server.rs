@@ -166,7 +166,20 @@ impl Server {
             run_core_watchdog(Arc::clone(&raft), Arc::clone(&closing), critical.clone()),
         );
         if !self.config.cluster_nodes.is_empty() {
-            wait_for_any_leader(&raft).await?;
+            // A node without a quorum waits here for as long as it takes. A
+            // shutdown or a dead task stops it here as much as it would
+            // once it serves.
+            tokio::select! {
+                result = wait_for_any_leader(&raft) => result?,
+                result = wait_for_shutdown(shutdown.clone()) => {
+                    result?;
+                    info!("client listener stopped");
+                    return stop_node(&raft, &closing, &critical, Stop::Asked).await;
+                }
+                _ = stopped.changed() => {
+                    return stop_node(&raft, &closing, &critical, Stop::Fault).await;
+                }
+            }
         }
         loop {
             tokio::select! {
@@ -2674,6 +2687,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+    use crate::config::PeerSpec;
     use crate::raft::{open_single_node, serve_raft_rpc};
 
     fn unique_server_dir(name: &str) -> std::path::PathBuf {
@@ -4621,6 +4635,71 @@ stand_in_client(),
             .expect("the server task should join")
             .expect("a shutdown is not a fault");
         assert_eq!(fatal.reason(), None);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    /// A cluster node whose only peer is nowhere: with no quorum it waits
+    /// for a leader for as long as it runs.
+    async fn node_without_a_quorum(name: &str) -> (Config, SocketAddr) {
+        let data_dir = unique_server_dir(name);
+        let (client_addr, raft_addr) = two_free_ports().await;
+        let (gone, _) = two_free_ports().await;
+        let node_id = unique_node_id();
+        let config = Config {
+            node_id,
+            client_addr,
+            raft_addr,
+            data_dir: data_dir.clone(),
+            ..Config::default()
+        }
+        .with_peers(&[
+            PeerSpec::parse(&format!("{node_id}={raft_addr}/{client_addr}")).unwrap(),
+            PeerSpec::parse(&format!("{}={gone}", node_id + 1)).unwrap(),
+        ])
+        .unwrap();
+        (config, client_addr)
+    }
+
+    #[tokio::test]
+    async fn a_node_without_a_quorum_still_stops_when_asked() {
+        // It used to log the ctrl-c and then wait for a leader for ever.
+        let (config, _client_addr) = node_without_a_quorum("no-quorum").await;
+        let data_dir = config.data_dir.clone();
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let server = Server::new(config, shutdown_rx).unwrap();
+        let (fatal, stopped) = FatalSignal::channel();
+        let task = tokio::spawn(server.serve(fatal.clone(), stopped));
+        // Long enough to be waiting for a leader that will not come.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        shutdown.send(true).unwrap();
+        timeout(Duration::from_secs(20), task)
+            .await
+            .expect("a shutdown stops a node that has no quorum")
+            .expect("the server task should join")
+            .expect("waiting for a leader is not a fault");
+        assert_eq!(fatal.reason(), None);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_node_without_a_quorum_goes_down_when_a_task_dies() {
+        let (config, _client_addr) = node_without_a_quorum("no-quorum-fault").await;
+        let data_dir = config.data_dir.clone();
+        let (_shutdown, shutdown_rx) = watch::channel(false);
+        let server = Server::new(config, shutdown_rx).unwrap();
+        let (fatal, stopped) = FatalSignal::channel();
+        let task = tokio::spawn(server.serve(fatal.clone(), stopped));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        fatal.raise("raft rpc listener", "failed: closed");
+        let error = timeout(Duration::from_secs(20), task)
+            .await
+            .expect("the server should stop")
+            .expect("the server task should join")
+            .expect_err("a dead critical task is an error, not a clean stop");
+        assert_eq!(
+            error.to_string(),
+            "server error: raft rpc listener failed: closed"
+        );
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
