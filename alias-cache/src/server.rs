@@ -1174,19 +1174,19 @@ fn verbatim(lines: String) -> Frame {
 
 /// CLIENT LIST [TYPE type | ID id...]: a line for every matching connection.
 fn client_list(filters: &[Bytes]) -> Frame {
-    if let [keyword, kind] = filters {
-        if keyword.eq_ignore_ascii_case(b"TYPE") {
-            if !is_client_kind(kind) {
-                return Frame::error(format!("ERR Unknown client type '{}'", text(kind)));
-            }
-            return verbatim(
-                live_clients()
-                    .iter()
-                    .filter(|record| is_of_kind(record, kind))
-                    .map(|record| line_of(record))
-                    .collect(),
-            );
+    if let [keyword, kind] = filters
+        && keyword.eq_ignore_ascii_case(b"TYPE")
+    {
+        if !is_client_kind(kind) {
+            return Frame::error(format!("ERR Unknown client type '{}'", text(kind)));
         }
+        return verbatim(
+            live_clients()
+                .iter()
+                .filter(|record| is_of_kind(record, kind))
+                .map(|record| line_of(record))
+                .collect(),
+        );
     }
     if filters.len() > 1 && filters[0].eq_ignore_ascii_case(b"ID") {
         let live = live_clients();
@@ -1978,8 +1978,8 @@ async fn handle_transaction_command(
     // QUIT does not wait for EXEC either: it closes the connection the
     // moment it arrives. AUTH and HELLO are queued like the rest.
     let immediate = command.is_some_and(|command| command.eq_ignore_ascii_case(b"QUIT"));
-    if transaction.is_none() || immediate {
-        if let Some(response) = local_command(
+    if (transaction.is_none() || immediate)
+        && let Some(response) = local_command(
             raft,
             client,
             &request,
@@ -1991,9 +1991,8 @@ async fn handle_transaction_command(
             tls_connector.clone(),
         )
         .await
-        {
-            return response;
-        }
+    {
+        return response;
     }
     if command.is_some_and(|command| command.eq_ignore_ascii_case(b"MULTI")) {
         if arguments.len() != 1 {

@@ -984,8 +984,7 @@ impl ScalableBloom {
         } else {
             current
                 .capacity
-                .checked_mul(u64::from(self.growth))
-                .unwrap_or(u64::MAX)
+                .saturating_mul(u64::from(self.growth))
                 .min(MAX_BLOOM_CAPACITY)
         })
     }
@@ -5281,7 +5280,7 @@ impl StateMachine {
             }
         }
         let rest = &arguments[index..];
-        if rest.len() < 3 || rest.len() % 2 == 0 {
+        if rest.len() < 3 || rest.len().is_multiple_of(2) {
             return Err(Error::protocol(
                 "ERR wrong number of arguments for 'xadd' command",
             ));
@@ -5476,7 +5475,7 @@ impl StateMachine {
             }
         };
         let rest = &arguments[streams_at..];
-        if rest.is_empty() || rest.len() % 2 != 0 {
+        if rest.is_empty() || !rest.len().is_multiple_of(2) {
             return Err(Error::protocol(
                 "ERR Unbalanced XREAD list of streams: for each stream key an ID or '$' must be specified.",
             ));

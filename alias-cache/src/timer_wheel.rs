@@ -656,7 +656,9 @@ mod tests {
             }
             // Most of them are stale the moment a sweep reaches them, which
             // is the case the question used to miss.
-            let live = |key: &Bytes, expire_at: u64| key[0] % 2 == 0 && expire_at % 3 != 0;
+            let live = |key: &Bytes, expire_at: u64| {
+                key[0].is_multiple_of(2) && !expire_at.is_multiple_of(3)
+            };
             for _ in 0..12 {
                 let now = start
                     + match rng.below(4) {
