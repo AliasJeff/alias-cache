@@ -401,10 +401,13 @@ impl RaftLogStorage<TypeConfig> for RaftEngineLogStore {
     async fn save_committed(&mut self, committed: Option<LogId>) -> Result<(), io::Error> {
         // The commit pointer is recovery acceleration, not a correctness
         // record: openraft tolerates a stale value because a restarting node
-        // re-confirms a cluster commit before serving reads again, and the
-        // log replay covers whatever the stale sidecar missed. The rewrite is
-        // therefore debounced (at most one every 200ms) so the per-commit
-        // tmp-write+rename never sits on the quorum-acknowledgment path.
+        // is a follower until it wins an election (leader restore is off in
+        // the raft config), so it re-confirms the cluster commit, from the
+        // leader or from its own election, before it answers anything, and
+        // the log replay covers whatever the stale sidecar missed. The
+        // rewrite is therefore debounced (at most one every 200ms) so the
+        // per-commit tmp-write+rename never sits on the quorum-acknowledgment
+        // path.
         self.committed = committed;
         let due = self
             .last_sidecar_flush

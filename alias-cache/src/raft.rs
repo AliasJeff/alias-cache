@@ -4689,6 +4689,14 @@ pub async fn new_durable_raft_with_metrics(
         // rate to (300 / replication RTT). Large commit batches need large
         // payloads or the follower fsync latency dominates throughput.
         max_payload_entries: 4096,
+        // A leader that restarts is a follower until it wins an election.
+        // Openraft would bring it straight back as leader on the vote it
+        // stored, and what it recovered stops at the last commit that
+        // reached disk: nothing would tell it what the cluster committed
+        // since, and its lease would vouch for reads from behind. An
+        // election costs a few hundred milliseconds and its first commit
+        // brings the rest along.
+        enable_leader_restore: Some(false),
         enable_tick: true,
         ..Default::default()
     }
@@ -4838,6 +4846,9 @@ async fn new_tcp_raft_inner_with_metrics(
         snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(snapshot_policy.max(1)),
         // Replication flow control: see new_durable_raft_with_metrics.
         max_payload_entries: 4096,
+        // A restarted leader is a follower until it wins an election; see
+        // new_durable_raft_with_metrics.
+        enable_leader_restore: Some(false),
         enable_tick: bootstrap,
         ..Default::default()
     }
@@ -9717,6 +9728,196 @@ mod tests {
             .send(true)
             .expect("restart rpc shutdown should send");
         restart_task.await.expect("restart rpc task should join");
+        for raft in rafts {
+            raft.shutdown().await.expect("raft node should stop");
+        }
+        for (shutdown_tx, task) in rpc_tasks {
+            shutdown_tx.send(true).expect("rpc shutdown should send");
+            task.await.expect("rpc task should join");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_crashed_leader_leads_again_only_after_an_election() {
+        // Openraft brings a leader that restarts straight back as leader, on
+        // the strength of the vote it stored, unless told not to. What it
+        // recovers stops at the last commit that reached disk, and without an
+        // election nothing tells it what the cluster committed past that: its
+        // lease would vouch for reads from behind. Leading again has to go
+        // through an election, whose first commit brings the rest along.
+        let root = std::env::temp_dir().join(format!(
+            "alias-cache-tcp-crashed-leader-{}-{}",
+            std::process::id(),
+            unique_test_id()
+        ));
+        let control = TcpNetworkControl::default();
+        let mut listeners = Vec::new();
+        let mut nodes = BTreeMap::new();
+        for index in 0..3 {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("rpc listener should bind");
+            let address = listener.local_addr().expect("rpc address should resolve");
+            listeners.push(listener);
+            nodes.insert(
+                (index + 1) as NodeId,
+                Node {
+                    addr: address.to_string(),
+                },
+            );
+        }
+        let key = Bytes::from_static(b"crashed-leader-key");
+        async fn read_key(raft: &RaftHandle, key: Bytes) -> Option<crate::state_machine::Value> {
+            raft.with_state_machine(move |state_machine| {
+                Box::pin(async move { state_machine.state().await.snapshot().get(&key).cloned() })
+            })
+            .await
+            .unwrap()
+        }
+
+        let mut rafts = Vec::new();
+        let mut rpc_tasks = Vec::new();
+        for (index, listener) in listeners.into_iter().enumerate() {
+            let raft = if index == 0 {
+                new_tcp_raft_with_control(1, root.join("node-1"), nodes.clone(), control.clone())
+                    .await
+            } else {
+                new_tcp_raft_joiner_with_control(
+                    (index + 1) as NodeId,
+                    root.join(format!("node-{}", index + 1)),
+                    nodes.clone(),
+                    control.clone(),
+                )
+                .await
+            }
+            .expect("raft node should start");
+            if index > 0 {
+                // A joiner only campaigns once told to, as the server tells it.
+                enable_raft_runtime(&raft);
+            }
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let rpc_raft = raft.clone();
+            rpc_tasks.push((
+                shutdown_tx,
+                tokio::spawn(async move {
+                    serve_raft_rpc(listener, rpc_raft, shutdown_rx)
+                        .await
+                        .expect("rpc server should stop");
+                }),
+            ));
+            rafts.push(raft);
+        }
+        initialize_if_pristine(&rafts[0], nodes.clone())
+            .await
+            .expect("cluster should initialize");
+        timeout(
+            Duration::from_secs(5),
+            rafts[0].wait(None).current_leader(1, "node 1 should lead"),
+        )
+        .await
+        .expect("leader election should finish")
+        .expect("leader election should succeed");
+        let led_as = rafts[0]
+            .with_raft_state(|state| *state.vote_ref())
+            .await
+            .expect("the leader's vote should read");
+
+        // Node 1 commits a write, and everyone applies it.
+        timeout(Duration::from_secs(5), async {
+            loop {
+                match rafts[0]
+                    .client_write(RaftRequest::Apply(Operation::Set {
+                        key: key.clone(),
+                        value: Bytes::from_static(b"before"),
+                    }))
+                    .await
+                {
+                    Ok(_) => break,
+                    Err(openraft::error::RaftError::APIError(
+                        openraft::error::ClientWriteError::ForwardToLeader(_),
+                    )) => tokio::time::sleep(Duration::from_millis(25)).await,
+                    Err(error) => panic!("the leader should commit: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("the leader should commit");
+        timeout(Duration::from_secs(5), async {
+            while read_key(&rafts[2], key.clone()).await.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("everyone should apply");
+
+        // Node 1 dies with the commit pointer on disk still from before the
+        // write, the way a crash between a commit and its rewrite leaves it.
+        // The others do not time out while it is gone: the quick return the
+        // restore is there for.
+        for follower in &rafts[1..] {
+            follower.runtime_config().tick(false);
+        }
+        let (shutdown_tx, shutdown_task) = rpc_tasks.remove(0);
+        shutdown_tx.send(true).expect("rpc shutdown should send");
+        shutdown_task.await.expect("rpc task should stop");
+        rafts
+            .remove(0)
+            .shutdown()
+            .await
+            .expect("node 1 should stop");
+        {
+            use openraft::storage::RaftLogStorage;
+            let mut store = crate::raft_engine_store::RaftEngineLogStore::open(
+                root.join("node-1").join("raft").join("raft-engine"),
+            )
+            .expect("node 1's log should open");
+            store
+                .save_committed(None)
+                .await
+                .expect("the commit pointer should save");
+        }
+
+        let restarted = restart_tcp_raft_with_control(1, root.join("node-1"), nodes, control)
+            .await
+            .expect("node 1 should restart");
+        enable_raft_runtime(&restarted);
+        timeout(
+            Duration::from_secs(5),
+            restarted
+                .wait(None)
+                .current_leader(1, "node 1 should lead again"),
+        )
+        .await
+        .expect("the election should finish")
+        .expect("the election should succeed");
+        let leads_as = restarted
+            .with_raft_state(|state| *state.vote_ref())
+            .await
+            .expect("the leader's vote should read");
+        assert_ne!(
+            leads_as, led_as,
+            "it leads again on the vote it died with, so nothing told it what the cluster committed since"
+        );
+
+        // What it acknowledged before it died is what a read gets.
+        let request = Request::Command(vec![Bytes::from_static(b"GET"), key.clone()]);
+        let response = timeout(Duration::from_secs(5), async {
+            loop {
+                match execute_client_request(&restarted, request.clone()).await {
+                    Ok(response) => break response,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("the read should finish");
+        assert_eq!(
+            response,
+            ClientRequestOutcome::Applied(Frame::bulk_string("before"))
+        );
+
+        restarted.shutdown().await.expect("node 1 should stop");
         for raft in rafts {
             raft.shutdown().await.expect("raft node should stop");
         }
