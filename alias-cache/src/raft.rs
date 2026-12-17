@@ -1343,6 +1343,47 @@ pub enum ClientBatchOutcome {
     Redirect(String),
 }
 
+/// What a write gets when it left this node and no answer came back. It
+/// may still be committed: another leader finishes what a quorum holds. A
+/// repeated request id is answered from the record, a script is not run
+/// again.
+const LEADER_CHANGED_BEFORE_ANSWERED: &str = "raft leader changed before the write was answered";
+
+/// The leader lease, `election_timeout_max` in the raft config: a leader
+/// is one for this long after a quorum last answered it.
+const LEADER_LEASE: Duration = Duration::from_millis(300);
+
+/// Whether this node takes a write now: it leads on a vote a quorum
+/// committed, and a quorum has answered it within the lease (a cluster of
+/// one asks nobody). Openraft writes nothing for a leader whose lease ran
+/// out, and says so with the same empty forward it gives once a write is
+/// in the log and the leadership moved on. Asking first keeps the two
+/// apart: the first never ran, the second is not known either way.
+fn writable_leader(raft: &RaftHandle) -> Result<(), openraft::error::ForwardToLeader<TypeConfig>> {
+    use openraft::rt::WatchReceiver;
+    let leader = raft.as_leader()?;
+    let answered_lately = leader
+        .last_quorum_acked()
+        .is_some_and(|acked| openraft::Instant::elapsed(&acked) < LEADER_LEASE);
+    // A leader a quorum answered lately needs no more; only then is it
+    // worth a look at the membership.
+    if answered_lately {
+        return Ok(());
+    }
+    let alone = raft
+        .metrics()
+        .borrow_watched()
+        .membership_config
+        .membership()
+        .voter_ids()
+        .count()
+        == 1;
+    if alone {
+        return Ok(());
+    }
+    Err(openraft::error::ForwardToLeader::empty())
+}
+
 pub async fn execute_client_request(
     raft: &RaftHandle,
     request: Request,
@@ -1589,6 +1630,14 @@ pub async fn execute_client_request_with_id(
         max_memory,
         max_batch_memory: u64::MAX,
     };
+    // Not the leader, or one a quorum has stopped answering: nothing is
+    // sent, so nothing ran, and the one that leads takes it.
+    if let Err(forward) = writable_leader(raft) {
+        return match forward.leader_node {
+            Some(node) => Ok(ClientRequestOutcome::Redirect(node.addr)),
+            None => Err("raft leader is not known".to_string()),
+        };
+    }
     let result = raft.client_write(RaftRequest::Apply(operation)).await;
     match result {
         Ok(response) => match response.data {
@@ -1597,10 +1646,13 @@ pub async fn execute_client_request_with_id(
         },
         Err(error) => {
             if let Some(forward) = error.forward_to_leader() {
+                // Sent. The leader that comes next finishes what a quorum
+                // holds, this node included if a snapshot reaches it, and
+                // answers a repeat of the request id from its record.
                 if let Some(node) = &forward.leader_node {
                     return Ok(ClientRequestOutcome::Redirect(node.addr.clone()));
                 }
-                return Err("raft leader is not known".to_string());
+                return Err(LEADER_CHANGED_BEFORE_ANSWERED.to_string());
             }
             Err(format!("raft write failed: {error}"))
         }
@@ -2004,7 +2056,7 @@ async fn commit_batch_items(
     {
         return Err("client batch request IDs must be unique".to_string());
     }
-    if let Err(forward) = raft.as_leader() {
+    if let Err(forward) = writable_leader(raft) {
         return forward
             .leader_node
             .map(|node| ClientBatchOutcome::Redirect(node.addr))
@@ -2068,11 +2120,12 @@ async fn commit_batch_items(
             match result.map_err(|error| format!("raft batch response stream failed: {error}"))? {
                 Ok(result) => result,
                 Err(forward) => {
+                    // Sent: see `execute_client_request_with_id`.
                     return Ok(ClientBatchOutcome::Redirect(
                         forward
                             .leader_node
                             .map(|node| node.addr)
-                            .ok_or_else(|| "raft leader is not known".to_string())?,
+                            .ok_or_else(|| LEADER_CHANGED_BEFORE_ANSWERED.to_string())?,
                     ));
                 }
             };
@@ -2114,6 +2167,14 @@ pub async fn execute_transaction_request_with_id(
     requests: Vec<Request>,
     watch_expectations: Vec<(Bytes, Option<u64>)>,
 ) -> Result<ClientRequestOutcome, String> {
+    // Not the leader a write goes to: nothing is sent, and the one that
+    // leads takes it.
+    if let Err(forward) = writable_leader(raft) {
+        return match forward.leader_node {
+            Some(node) => Ok(ClientRequestOutcome::Redirect(node.addr)),
+            None => Err("raft leader is not known".to_string()),
+        };
+    }
     let write_time = current_time_millis();
     let operation = raft
         .with_state_machine(move |state_machine| {
@@ -2132,10 +2193,11 @@ pub async fn execute_transaction_request_with_id(
         },
         Err(error) => {
             if let Some(forward) = error.forward_to_leader() {
+                // Sent: see `execute_client_request_with_id`.
                 if let Some(node) = &forward.leader_node {
                     return Ok(ClientRequestOutcome::Redirect(node.addr.clone()));
                 }
-                return Err("raft leader is not known".to_string());
+                return Err(LEADER_CHANGED_BEFORE_ANSWERED.to_string());
             }
             Err(format!("transaction failed: {error}"))
         }
@@ -2193,6 +2255,14 @@ pub async fn commit_view(
         write_time: view.write_time,
         watch_expectations,
     };
+    // Not the leader a write goes to: nothing is sent, and the leader may
+    // run the script.
+    if let Err(forward) = writable_leader(raft) {
+        return match forward.leader_node {
+            Some(_) => Ok(ScriptCommit::NotLeader),
+            None => Err("raft leader is not known".to_string()),
+        };
+    }
     let operation = Operation::Client {
         request_id: new_client_request_id(),
         operation: Box::new(operation),
@@ -2204,11 +2274,11 @@ pub async fn commit_view(
             RaftResponse::Noop => Err("script transaction produced no response".to_string()),
         },
         Err(error) => {
-            if let Some(forward) = error.forward_to_leader() {
-                if forward.leader_node.is_some() {
-                    return Ok(ScriptCommit::NotLeader);
-                }
-                return Err("raft leader is not known".to_string());
+            if error.forward_to_leader().is_some() {
+                // Sent and not answered. The cluster may still commit it,
+                // and a script run again would do its writes twice, so it is
+                // not run again: the one who asked is told what happened.
+                return Err(LEADER_CHANGED_BEFORE_ANSWERED.to_string());
             }
             Err(format!("script transaction failed: {error}"))
         }
@@ -3444,11 +3514,15 @@ fn keep_connection(address: &str, tls: bool, stream: NetworkStream) {
 /// How an exchange ended when the peer gave no response.
 enum Answered {
     Response(NetworkResponse),
-    /// Nothing came back and nothing will: the request could not be written
-    /// whole, or the peer closed the connection before answering. Either
-    /// nothing ran, or what ran was a raft rpc, which says the same thing
-    /// twice, or a client request, which is answered again from its request
-    /// id. So the same bytes may go out once more on another connection.
+    /// The request did not leave whole: a part of it is nothing to the
+    /// peer, so it never ran.
+    Unsent,
+    /// The request left whole and the peer closed the connection without
+    /// answering: one that went stale while it waited, or a peer that did
+    /// the work and died before it could say so. Either nothing ran, or
+    /// what ran was a raft rpc, which says the same thing twice, or a
+    /// client request, which is answered again from its request id. So the
+    /// same bytes may go out once more on another connection.
     Unanswered,
 }
 
@@ -3480,8 +3554,7 @@ async fn exchange(
     .await;
     match written {
         Ok(Ok(_)) => {}
-        // A request that did not leave whole never runs.
-        Ok(Err(_)) => return Ok(Answered::Unanswered),
+        Ok(Err(_)) => return Ok(Answered::Unsent),
         Err(_) => {
             return Err(rpc_timed_out("raft rpc request write timed out"));
         }
@@ -3542,26 +3615,38 @@ async fn send_rpc(
     // its request gets a second try on a new one. A connection opened for
     // this request that closes without a word says the peer is down, and
     // asking again at once says it twice.
+    let closed_without_an_answer = || {
+        RPCError::Unreachable(Unreachable::from_string(
+            "raft rpc connection closed before a response",
+        ))
+    };
     let mut second_try = waiting.is_some();
+    // Whether the request already left whole once. A second try that cannot
+    // connect then says nothing about the first: the peer may have done the
+    // work and died before it could answer, so the caller is told that, and
+    // never that the request was refused.
+    let mut left_whole = false;
     loop {
         let mut stream = match waiting.take() {
             Some(waiting) => waiting,
-            None => connect(address, option, tls_connector.clone()).await?,
+            None => match connect(address, option, tls_connector.clone()).await {
+                Ok(stream) => stream,
+                Err(_) if left_whole => return Err(closed_without_an_answer()),
+                Err(error) => return Err(error),
+            },
         };
         match exchange(&mut stream, &payload, option).await? {
             Answered::Response(response) => {
                 keep_connection(address, tls, stream);
                 return Ok(response);
             }
-            Answered::Unanswered => {
-                if !second_try {
-                    return Err(RPCError::Unreachable(Unreachable::from_string(
-                        "raft rpc connection closed before a response",
-                    )));
-                }
-                second_try = false;
-            }
+            Answered::Unanswered => left_whole = true,
+            Answered::Unsent => {}
         }
+        if !second_try {
+            return Err(closed_without_an_answer());
+        }
+        second_try = false;
     }
 }
 
@@ -11714,6 +11799,195 @@ mod tests {
             .unwrap()
             .expect("coverage should be durable");
         assert_eq!(current.meta.last_log_id, Some(first));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_left_whole_is_never_said_to_be_refused() {
+        // A peer that takes a request, answers nothing and is gone for good,
+        // on a connection that waited in the pool.
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener should bind");
+        let address = listener.local_addr().expect("address").to_string();
+        let pooled = TcpStream::connect(&address)
+            .await
+            .expect("pooled connection should connect");
+        let (peer, _) = listener.accept().await.expect("peer should accept");
+        keep_connection(&address, false, Box::pin(pooled));
+        let gone = tokio::spawn(async move {
+            let (mut reader, _) = peer.into_split();
+            let mut header = [0_u8; 4];
+            reader.read_exact(&mut header).await.unwrap();
+            let mut taken = vec![0_u8; u32::from_be_bytes(header) as usize];
+            reader.read_exact(&mut taken).await.unwrap();
+            drop(reader);
+            drop(listener);
+            taken
+        });
+        let error = send_rpc(
+            &address,
+            NetworkRequest::Reads(Vec::new()),
+            &RPCOption::new(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .expect_err("nobody answered");
+        let taken = gone.await.unwrap();
+        assert_eq!(
+            taken,
+            bincode::serialize(&NetworkRequest::Reads(Vec::new())).unwrap()
+        );
+        let said = error.to_string();
+        assert!(said.contains("closed before a response"), "{said}");
+        assert!(
+            !said.contains("refused"),
+            "{said}: the request was taken, so it may have been done"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_script_commit_that_left_and_got_no_answer_is_not_run_again() {
+        let root = std::env::temp_dir().join(format!(
+            "alias-cache-script-commit-unanswered-{}-{}",
+            std::process::id(),
+            unique_test_id()
+        ));
+        let control = TcpNetworkControl::default();
+        let mut listeners = Vec::new();
+        let mut nodes = BTreeMap::new();
+        for index in 0..3 {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("rpc listener should bind");
+            let address = listener.local_addr().expect("rpc address should resolve");
+            listeners.push(listener);
+            nodes.insert(
+                (index + 1) as NodeId,
+                Node {
+                    addr: address.to_string(),
+                },
+            );
+        }
+        let mut rafts = Vec::new();
+        let mut rpc_tasks = Vec::new();
+        for (index, listener) in listeners.into_iter().enumerate() {
+            let raft = if index == 0 {
+                new_tcp_raft_with_control(1, root.join("node-1"), nodes.clone(), control.clone())
+                    .await
+            } else {
+                new_tcp_raft_joiner_with_control(
+                    (index + 1) as NodeId,
+                    root.join(format!("node-{}", index + 1)),
+                    nodes.clone(),
+                    control.clone(),
+                )
+                .await
+            }
+            .expect("tcp raft node should start");
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let rpc_raft = raft.clone();
+            rpc_tasks.push((
+                shutdown_tx,
+                tokio::spawn(async move {
+                    serve_raft_rpc(listener, rpc_raft, shutdown_rx)
+                        .await
+                        .expect("rpc server should stop");
+                }),
+            ));
+            rafts.push(raft);
+        }
+        initialize_if_pristine(&rafts[0], nodes.clone())
+            .await
+            .expect("cluster should initialize");
+        for raft in &rafts[1..] {
+            enable_raft_runtime(raft);
+        }
+        timeout(
+            Duration::from_secs(5),
+            rafts[0].wait(None).current_leader(1, "node 1 should lead"),
+        )
+        .await
+        .expect("initial leader election should finish")
+        .expect("initial leader election should succeed");
+
+        // Node 1 leads, and its way out is cut: what it appends from here
+        // reaches nobody. The other two elect between themselves, and what
+        // node 1 appended is cut off its log again.
+        // A leader takes writes once a quorum has answered it.
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let answered = rafts[0]
+                    .as_leader()
+                    .ok()
+                    .and_then(|leader| leader.last_quorum_acked());
+                if answered.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a quorum should answer the leader");
+        control.block_link(1, 2).await;
+        control.block_link(1, 3).await;
+        let mut view = ScriptView::open(&rafts[0], current_time_millis())
+            .await
+            .expect("view should open");
+        view.load(&[Bytes::from_static(b"script-key")]).await;
+        view.execute(&Request::Command(vec![
+            Bytes::from_static(b"SET"),
+            Bytes::from_static(b"script-key"),
+            Bytes::from_static(b"from the script"),
+        ]))
+        .expect("the script's write should run on the view");
+        let commit = timeout(
+            Duration::from_secs(10),
+            commit_view(&rafts[0], &mut view, Vec::new()),
+        )
+        .await
+        .expect("the commit should be answered")
+        .expect_err("a commit nobody answered is not a commit");
+        assert_eq!(commit, LEADER_CHANGED_BEFORE_ANSWERED);
+
+        let leader = timeout(Duration::from_secs(8), async {
+            loop {
+                let second = rafts[1].current_leader().await;
+                let third = rafts[2].current_leader().await;
+                if second == third && matches!(second, Some(2 | 3)) {
+                    break second.expect("a leader should be known");
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the other two should elect");
+        let leader_raft = &rafts[usize::try_from(leader).expect("leader id") - 1];
+        leader_raft
+            .wait(None)
+            .current_leader(leader, "the new leader should settle")
+            .await
+            .expect("the new leader should settle");
+        // Not run again anywhere: the cluster never holds what the script
+        // wrote.
+        let held = execute_client_request(
+            leader_raft,
+            Request::Command(vec![
+                Bytes::from_static(b"GET"),
+                Bytes::from_static(b"script-key"),
+            ]),
+        )
+        .await
+        .expect("the leader should answer");
+        assert_eq!(held, ClientRequestOutcome::Applied(Frame::Null));
+
+        for raft in rafts {
+            raft.shutdown().await.expect("raft node should stop");
+        }
+        for (shutdown_tx, task) in rpc_tasks {
+            shutdown_tx.send(true).expect("rpc shutdown should send");
+            task.await.expect("rpc task should join");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 }
