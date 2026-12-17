@@ -21,7 +21,7 @@ use crate::raft::{
     run_core_watchdog, run_expiration_worker, save_raft_snapshot,
     send_client_batch_request_with_ids, send_client_request_with_id,
     send_transaction_request_with_id, serve_raft_rpc_with_tls, split_client_batch_requests,
-    wait_for_any_leader, watch_key_versions,
+    wait_for_any_leader, watch_cluster_place, watch_key_versions,
 };
 use crate::sentinel::{self, SentinelContext};
 use crate::state_machine::{
@@ -166,6 +166,13 @@ impl Server {
             run_core_watchdog(Arc::clone(&raft), Arc::clone(&closing), critical.clone()),
         );
         if !self.config.cluster_nodes.is_empty() {
+            tokio::spawn(watch_cluster_place(
+                (*raft).clone(),
+                self.config.node_id,
+                |leader_here, leader| info!(leader_here, ?leader, "place in the cluster"),
+            ));
+        }
+        if !self.config.cluster_nodes.is_empty() {
             // A node without a quorum waits here for as long as it takes. A
             // shutdown or a dead task stops it here as much as it would
             // once it serves.
@@ -181,6 +188,7 @@ impl Server {
                 }
             }
         }
+        info!(addr = %self.config.client_addr, "ready to accept connections");
         loop {
             tokio::select! {
                 result = listener.accept() => {

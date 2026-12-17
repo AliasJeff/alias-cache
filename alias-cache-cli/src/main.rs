@@ -157,9 +157,21 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+/// What gets logged. `RUST_LOG` wins when it is set; without it the node's
+/// own doings are shown and the libraries it is built on keep quiet.
+fn log_filter() -> EnvFilter {
+    match std::env::var("RUST_LOG") {
+        Ok(set) => EnvFilter::try_new(set).unwrap_or_else(|error| {
+            eprintln!("alias-cache: RUST_LOG is not a log filter, logging warnings only: {error}");
+            EnvFilter::new("warn")
+        }),
+        Err(_) => EnvFilter::new("alias_cache=info,alias_cache_cli=info"),
+    }
+}
+
 async fn run() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_env_filter(log_filter())
         .init();
     let args = Args::parse();
     let config = build_config(&args)?;

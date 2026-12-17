@@ -2416,6 +2416,36 @@ pub async fn run_core_watchdog(
     }
 }
 
+/// Tell `say` when this node's place in the cluster changes: whether it
+/// leads, and who does. A node campaigning without a quorum does so every
+/// few hundred milliseconds, so the role on its own is not news. Ends when
+/// the raft node is shut down.
+pub async fn watch_cluster_place(
+    raft: RaftHandle,
+    node_id: NodeId,
+    mut say: impl FnMut(bool, Option<NodeId>),
+) {
+    use openraft::rt::WatchReceiver;
+    let mut metrics = raft.metrics();
+    let mut said = None;
+    loop {
+        let now = {
+            let metrics = metrics.borrow_and_update();
+            (
+                metrics.current_leader == Some(node_id),
+                metrics.current_leader,
+            )
+        };
+        if Some(now) != said {
+            said = Some(now);
+            say(now.0, now.1);
+        }
+        if metrics.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Sweeps the expiry worker will start in one tick before it waits for the
 /// next one. A guard against a wheel that never comes clean, not a tuning
 /// knob: ten thousand entries a second is far past any backlog.
@@ -7001,6 +7031,36 @@ mod tests {
             .await
             .expect("the watchdog should stop")
             .expect("the watchdog task should join");
+    }
+
+    #[tokio::test]
+    async fn the_place_in_the_cluster_is_said_when_it_changes() {
+        let peers = Arc::new(Mutex::new(BTreeMap::new()));
+        let raft = new_mem_raft(1, Arc::clone(&peers)).await.unwrap();
+        raft.initialize(BTreeMap::from([(1, Node::default())]))
+            .await
+            .unwrap();
+        let (said, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        let watching = tokio::spawn(watch_cluster_place(raft.clone(), 1, move |here, leader| {
+            let _ = said.send((here, leader));
+        }));
+        let first = timeout(Duration::from_secs(2), heard.recv())
+            .await
+            .expect("the place in the cluster is said")
+            .expect("the watcher is still watching");
+        assert_eq!(first, (true, Some(1)));
+        // Once. The metrics change many times a second; that is not news.
+        assert!(
+            timeout(Duration::from_millis(300), heard.recv())
+                .await
+                .is_err(),
+            "said again without anything changing"
+        );
+        raft.shutdown().await.unwrap();
+        timeout(Duration::from_secs(2), watching)
+            .await
+            .expect("the watcher ends with the raft node")
+            .unwrap();
     }
 
     #[tokio::test]
