@@ -24,5 +24,6 @@ tracing.workspace = true
 mlua.workspace = true
 
 [dev-dependencies]
+fastrand = "2"
 rcgen = "0.14"
 tempfile.workspace = true

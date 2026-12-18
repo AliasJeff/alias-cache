@@ -30,6 +30,7 @@ dependencies = [
  "bincode",
  "bincode2",
  "bytes",
+ "fastrand",
  "futures-util",
  "libc",
  "mlua",

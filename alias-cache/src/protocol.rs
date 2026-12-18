@@ -1265,4 +1265,125 @@ mod tests {
             b"*4\r\n$2\r\nok\r\n:1\r\n$5\r\nvalue\r\n$3\r\n2.5\r\n"
         );
     }
+
+    // Random input with a seed, so a failure repeats. The same properties
+    // a fuzzer goes for: whatever the bytes, the decoder only ever answers
+    // with frames or an error; a command reads back the same however its
+    // bytes are split; and a prefix of valid bytes is never more than the
+    // commands it holds whole.
+
+    /// A command as a client sends it: an array of bulk strings, any bytes.
+    fn random_command(rng: &mut fastrand::Rng, longest: usize) -> Frame {
+        let arguments = (0..rng.usize(1..8))
+            .map(|_| {
+                let length = rng.usize(0..longest);
+                let value: Vec<u8> = (0..length).map(|_| rng.u8(..)).collect();
+                Frame::BulkString(value.into())
+            })
+            .collect();
+        Frame::Array(arguments)
+    }
+
+    fn encoded(frames: &[Frame]) -> Vec<u8> {
+        let mut wire = BytesMut::new();
+        for frame in frames {
+            frame.encode(&mut wire).unwrap();
+        }
+        wire.to_vec()
+    }
+
+    /// What a decoder makes of `wire` when it arrives in random pieces,
+    /// none longer than seven bytes.
+    fn read_in_pieces(wire: &[u8], rng: &mut fastrand::Rng) -> Vec<Frame> {
+        let mut decoder = Decoder::new(ProtocolLimits::default());
+        let mut frames = Vec::new();
+        let mut fed = 0;
+        while fed < wire.len() {
+            let take = rng.usize(1..=7).min(wire.len() - fed);
+            frames.extend(decoder.push(&wire[fed..fed + take]).unwrap());
+            fed += take;
+        }
+        frames
+    }
+
+    #[test]
+    fn random_commands_read_back_the_same_however_their_bytes_arrive() {
+        let mut rng = fastrand::Rng::with_seed(0x5eed);
+        for _ in 0..3_000 {
+            let commands: Vec<Frame> = (0..rng.usize(1..=4))
+                .map(|_| random_command(&mut rng, 300))
+                .collect();
+            assert_eq!(read_in_pieces(&encoded(&commands), &mut rng), commands);
+        }
+    }
+
+    #[test]
+    fn a_prefix_of_commands_holds_whole_commands_and_nothing_else() {
+        let mut rng = fastrand::Rng::with_seed(0xfed);
+        for _ in 0..400 {
+            let commands: Vec<Frame> = (0..rng.usize(1..=3))
+                .map(|_| random_command(&mut rng, 40))
+                .collect();
+            let wire = encoded(&commands);
+            let mut ends = Vec::new();
+            for command in &commands {
+                ends.push(
+                    ends.last().copied().unwrap_or(0)
+                        + encoded(std::slice::from_ref(command)).len(),
+                );
+            }
+            for prefix in 0..=wire.len() {
+                let whole = ends.iter().filter(|end| **end <= prefix).count();
+                let decoded = Decoder::new(ProtocolLimits::default())
+                    .push(&wire[..prefix])
+                    .unwrap_or_else(|error| panic!("a valid prefix is refused: {error}"));
+                assert_eq!(decoded, commands[..whole], "the first {prefix} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn arbitrary_bytes_only_ever_get_an_error() {
+        let mut rng = fastrand::Rng::with_seed(0xbad5eed);
+        let small = ProtocolLimits {
+            max_frame_size: 4_096,
+            max_array_len: 16,
+            max_nesting_depth: 4,
+            max_pipeline_len: 4,
+        };
+        for round in 0..30_000 {
+            let limits = if round % 2 == 0 {
+                ProtocolLimits::default()
+            } else {
+                small
+            };
+            let mut bytes: Vec<u8> = (0..rng.usize(0..600)).map(|_| rng.u8(..)).collect();
+            if rng.bool() {
+                // A real command with a few of its bytes changed, dropped or
+                // added: the shape a bug in a client or on the wire makes.
+                bytes = encoded(&[random_command(&mut rng, 30)]);
+                for _ in 0..rng.usize(0..=3) {
+                    if bytes.is_empty() {
+                        break;
+                    }
+                    let at = rng.usize(0..bytes.len());
+                    match rng.u8(0..3) {
+                        0 => bytes[at] = rng.u8(..),
+                        1 => {
+                            bytes.remove(at);
+                        }
+                        _ => bytes.insert(at, rng.u8(..)),
+                    }
+                }
+                if rng.bool() {
+                    bytes.truncate(rng.usize(0..=bytes.len()));
+                }
+            }
+            // An error is an answer. A panic, a hang or a frame past the
+            // limits is not.
+            if let Ok(frames) = Decoder::new(limits).push(&bytes) {
+                assert!(frames.len() <= limits.max_pipeline_len);
+            }
+        }
+    }
 }

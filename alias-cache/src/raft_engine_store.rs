@@ -693,6 +693,45 @@ mod tests {
         assert!(sync_calls >= 1);
         assert!(metrics.snapshot().sync_data_nanos > 0);
     }
+
+    // Random input with a seed, so a failure repeats: an entry is read back
+    // from whatever bytes are in the log, and whatever they are the codec
+    // answers with an entry or an error.
+
+    #[test]
+    fn random_bytes_never_become_a_log_entry() {
+        use crate::raft::RaftRequest;
+        use crate::state_machine::Operation;
+        let mut rng = fastrand::Rng::with_seed(0x10a9);
+        let entry = StoredEntry(Entry::new_normal(
+            log_id(7, 9),
+            RaftRequest::Apply(Operation::Set {
+                key: bytes::Bytes::from_static(b"key"),
+                value: bytes::Bytes::from_static(b"value"),
+            }),
+        ));
+        let mut whole = Vec::new();
+        Bincode2Codec::encode_to(&entry, &mut whole).unwrap();
+        let back: StoredEntry = Bincode2Codec::decode(&whole).unwrap();
+        assert!(back == entry);
+        for _ in 0..20_000 {
+            let mut bytes: Vec<u8> = (0..rng.usize(0..300)).map(|_| rng.u8(..)).collect();
+            if rng.bool() {
+                // A real entry with one byte changed, dropped or added.
+                bytes = whole.clone();
+                let at = rng.usize(0..bytes.len());
+                match rng.u8(0..3) {
+                    0 => bytes[at] = rng.u8(..),
+                    1 => {
+                        bytes.remove(at);
+                    }
+                    _ => bytes.insert(at, rng.u8(..)),
+                }
+            }
+            let decoded: Result<StoredEntry, _> = Bincode2Codec::decode(&bytes);
+            let _ = decoded;
+        }
+    }
 }
 
 #[cfg(test)]

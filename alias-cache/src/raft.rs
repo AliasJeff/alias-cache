@@ -11802,6 +11802,236 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    // Random input with a seed, so a failure repeats, in the places where
+    // bytes from another node become things: raft rpc frames and the
+    // snapshot blob. Whatever the bytes, a decoder answers with a value or
+    // an error; what was encoded whole comes back the same; and a byte
+    // changed anywhere in a snapshot blob is refused.
+
+    fn random_bytes(rng: &mut fastrand::Rng, longest: usize) -> Vec<u8> {
+        (0..rng.usize(0..longest)).map(|_| rng.u8(..)).collect()
+    }
+
+    /// `bytes` with one byte changed, dropped or added.
+    fn knocked(bytes: &[u8], rng: &mut fastrand::Rng) -> Vec<u8> {
+        let mut bytes = bytes.to_vec();
+        if !bytes.is_empty() {
+            let at = rng.usize(0..bytes.len());
+            match rng.u8(0..3) {
+                0 => bytes[at] ^= 1 << rng.u8(0..8),
+                1 => {
+                    bytes.remove(at);
+                }
+                _ => bytes.insert(at, rng.u8(..)),
+            }
+        }
+        bytes
+    }
+
+    /// A batch of commands as a follower really forwards one: any bytes in
+    /// the commands.
+    fn random_batch(rng: &mut fastrand::Rng) -> NetworkRequest {
+        let items = (0..rng.usize(1..6))
+            .map(|_| {
+                let arguments = (0..rng.usize(1..5))
+                    .map(|_| Bytes::from(random_bytes(rng, 40)))
+                    .collect();
+                (new_client_request_id(), Request::Command(arguments))
+            })
+            .collect();
+        NetworkRequest::ClientBatch { items }
+    }
+
+    #[test]
+    fn random_bytes_only_ever_decode_into_an_error_or_a_message() {
+        let mut rng = fastrand::Rng::with_seed(0xa7c);
+        for _ in 0..20_000 {
+            let payload = if !rng.bool() {
+                random_bytes(&mut rng, 300)
+            } else {
+                let whole = bincode::serialize(&random_batch(&mut rng)).unwrap();
+                if rng.bool() {
+                    whole
+                } else {
+                    knocked(&whole, &mut rng)
+                }
+            };
+            // No panic is the point: an error or a message, never a crash.
+            let _ = decode_raft_rpc_frame::<NetworkRequest>(&payload);
+        }
+        // What was encoded whole comes back as the same bytes.
+        for _ in 0..2_000 {
+            let payload = bincode::serialize(&random_batch(&mut rng)).unwrap();
+            let message: NetworkRequest = decode_raft_rpc_frame(&payload).unwrap();
+            assert_eq!(bincode::serialize(&message).unwrap(), payload);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_frame_is_read_whole_or_not_at_all() {
+        let mut rng = fastrand::Rng::with_seed(0xf4a3);
+        for _ in 0..300 {
+            let wire = encode_raft_rpc_frame(&random_batch(&mut rng)).unwrap();
+            let mut stream = std::io::Cursor::new(wire.clone());
+            let read: Option<NetworkRequest> = read_network_message(&mut stream).await.unwrap();
+            assert_eq!(
+                bincode::serialize(&read.unwrap()).unwrap(),
+                wire[4..],
+                "the message, whole"
+            );
+            let ended: Option<NetworkRequest> = read_network_message(&mut stream).await.unwrap();
+            assert!(ended.is_none(), "then the end of the session");
+            // Any cut of it is an error or the end of a session, never part
+            // of a message.
+            for _ in 0..8 {
+                let cut = rng.usize(0..wire.len());
+                let mut stream = std::io::Cursor::new(wire[..cut].to_vec());
+                let read: Option<NetworkRequest> =
+                    read_network_message(&mut stream).await.unwrap_or(None);
+                assert!(
+                    read.is_none(),
+                    "{cut} of {} bytes came back as a message",
+                    wire.len()
+                );
+            }
+        }
+        let mut stream = std::io::Cursor::new(Vec::new());
+        let nothing: Option<NetworkRequest> = read_network_message(&mut stream).await.unwrap();
+        assert!(nothing.is_none());
+        let past_the_maximum = (NETWORK_MAX_FRAME as u32 + 1).to_be_bytes();
+        let mut stream = std::io::Cursor::new(past_the_maximum.to_vec());
+        assert!(
+            read_network_message::<NetworkRequest>(&mut stream)
+                .await
+                .is_err()
+        );
+        for _ in 0..5_000 {
+            let mut stream = std::io::Cursor::new(random_bytes(&mut rng, 200));
+            let _ = read_network_message::<NetworkRequest>(&mut stream).await;
+        }
+    }
+
+    /// `payload`, and `after` it, in the checksummed envelope a leader
+    /// sends, put together the way `build_snapshot_envelope` does.
+    fn envelope(payload: &[u8], after: &[u8]) -> Vec<u8> {
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&RAFT_SNAPSHOT_ENVELOPE_MAGIC);
+        blob.extend_from_slice(&RAFT_SNAPSHOT_ENVELOPE_VERSION.to_le_bytes());
+        blob.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        blob.extend_from_slice(payload);
+        blob.extend_from_slice(after);
+        let checksum = snapshot_checksum(&blob);
+        blob.extend_from_slice(&checksum.to_le_bytes());
+        blob
+    }
+
+    /// The base of a snapshot as it lies in the file: the state, and the
+    /// log position and membership it reached.
+    fn stored_of(state: &StateMachine) -> Vec<u8> {
+        bincode::serialize(&StoredSnapshot {
+            data: encode_raft_snapshot(state, Vec::new()).unwrap(),
+            last_log_id: None,
+            membership: StoredMembership::default(),
+        })
+        .unwrap()
+    }
+
+    fn held(state: &StateMachine) -> Vec<(Bytes, crate::state_machine::Value)> {
+        let mut held: Vec<_> = state.snapshot().into_iter().collect();
+        held.sort_by(|(one, _), (other, _)| one.cmp(other));
+        held
+    }
+
+    fn setting(key: &'static [u8], value: &'static [u8]) -> Operation {
+        Operation::Set {
+            key: Bytes::from_static(key),
+            value: Bytes::from_static(value),
+        }
+    }
+
+    fn state_with_a_few_things() -> StateMachine {
+        let mut state = StateMachine::default();
+        for (key, value) in [("one", "first"), ("two", "second"), ("three", "third")] {
+            state.apply(setting(key.as_bytes(), value.as_bytes()));
+        }
+        state
+    }
+
+    #[test]
+    fn a_snapshot_blob_reads_back_and_a_byte_changed_anywhere_is_refused() {
+        let state = state_with_a_few_things();
+        let stored = stored_of(&state);
+        // What a node had before the envelope: still loads.
+        let (old, pending) =
+            decode_snapshot_blob(&encode_raft_snapshot(&state, Vec::new()).unwrap()).unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(held(&old), held(&state));
+
+        let base = envelope(&stored, &[]);
+        let (back, pending) = decode_snapshot_blob(&base).unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(held(&back), held(&state));
+
+        // A base and the delta records after it: everything comes back.
+        let delta = DeltaSegment {
+            version: RAFT_DELTA_FILE_VERSION,
+            last_log_id: None,
+            membership: StoredMembership::default(),
+            operations: vec![
+                setting(b"four", b"fourth"),
+                setting(b"one", "once more".as_bytes()),
+            ],
+        };
+        let record = encode_delta_record(&delta).unwrap();
+        let whole = envelope(&stored, &[record.clone(), record].concat());
+        let (back, _) = decode_snapshot_blob(&whole).unwrap();
+        let mut expected = state.clone();
+        expected.apply(setting(b"four", b"fourth"));
+        expected.apply(setting(b"one", b"once more"));
+        expected.apply(setting(b"four", b"fourth"));
+        expected.apply(setting(b"one", b"once more"));
+        assert_eq!(held(&back), held(&expected));
+
+        // A byte changed anywhere, or the end missing, is refused.
+        for blob in [&base, &whole] {
+            for at in 0..blob.len() {
+                let mut changed = blob.clone();
+                changed[at] ^= 0x80;
+                assert!(
+                    decode_snapshot_blob(&changed).is_err(),
+                    "byte {at} of {}",
+                    blob.len()
+                );
+            }
+            for cut in 0..blob.len() {
+                assert!(
+                    decode_snapshot_blob(&blob[..cut]).is_err(),
+                    "{cut} of {} bytes",
+                    blob.len()
+                );
+            }
+        }
+
+        let mut rng = fastrand::Rng::with_seed(0x5aab);
+        for _ in 0..20_000 {
+            let _ = decode_snapshot_blob(&random_bytes(&mut rng, 600));
+        }
+        // The envelope sound around what it carries: it says the bytes came
+        // as they were sent. A delta record with a byte changed, dropped or
+        // added is still refused, and whatever became of the base is an
+        // answer or an error, never a crash.
+        let sound = encode_delta_record(&delta).unwrap();
+        assert!(decode_snapshot_blob(&envelope(&sound, &sound)).is_err());
+        for _ in 0..2_000 {
+            let changed = knocked(&sound, &mut rng);
+            assert!(decode_snapshot_blob(&envelope(&stored, &changed)).is_err());
+        }
+        for _ in 0..20_000 {
+            let changed = knocked(&stored, &mut rng);
+            let _ = decode_snapshot_blob(&envelope(&changed, &sound));
+        }
+    }
+
     #[tokio::test]
     async fn a_request_that_left_whole_is_never_said_to_be_refused() {
         // A peer that takes a request, answers nothing and is gone for good,

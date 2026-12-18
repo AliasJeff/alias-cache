@@ -219,4 +219,30 @@ mod tests {
         assert_eq!(fs::read(store.path()).unwrap(), previous);
         let _ = fs::remove_dir_all(directory);
     }
+
+    #[test]
+    fn a_byte_changed_anywhere_in_the_file_is_refused() {
+        let directory = temp_dir("snapshot-knocked");
+        let _ = fs::remove_dir_all(&directory);
+        let store = SnapshotStore::new(&directory).unwrap();
+        store.save(&populated_state()).unwrap();
+        let whole = fs::read(store.path()).unwrap();
+        for at in 0..whole.len() {
+            let mut changed = whole.clone();
+            changed[at] ^= 0x5a;
+            fs::write(store.path(), &changed).unwrap();
+            assert!(store.load().is_err(), "byte {at} of {}", whole.len());
+        }
+        for cut in 0..whole.len() {
+            fs::write(store.path(), &whole[..cut]).unwrap();
+            assert!(store.load().is_err(), "{cut} of {} bytes", whole.len());
+        }
+        let mut rng = fastrand::Rng::with_seed(0xa5a9);
+        for _ in 0..10_000 {
+            let bytes: Vec<u8> = (0..rng.usize(0..400)).map(|_| rng.u8(..)).collect();
+            fs::write(store.path(), &bytes).unwrap();
+            let _ = store.load();
+        }
+        let _ = fs::remove_dir_all(directory);
+    }
 }
