@@ -130,6 +130,28 @@ fn frame_length(buffer: &[u8]) -> Option<usize> {
     }
 }
 
+/// What one request of a run is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    Set,
+    Get,
+    Ping,
+}
+
+/// A mixed run is mixed whatever the command: a write is a `SET`, the rest
+/// are reads, a `ping` included. Only a run without a share of writes
+/// sends the one command it was given.
+fn pick(command: Command, write_percent: Option<u64>, roll: u64) -> Pick {
+    let writes = write_percent.map_or(matches!(command, Command::Set), |percent| {
+        roll % 100 < percent
+    });
+    match (writes, command) {
+        (true, _) => Pick::Set,
+        (false, Command::Ping) => Pick::Ping,
+        (false, _) => Pick::Get,
+    }
+}
+
 /// Result of one worker's run.
 #[derive(Debug, Default)]
 pub struct WorkerStats {
@@ -228,14 +250,16 @@ async fn run_batch_worker(config: &WorkerConfig, worker_id: usize) -> std::io::R
             let key = format!("benchmark-key-{}", sequence % key_space);
             request_index = request_index.wrapping_add(1);
             let started = tokio::time::Instant::now();
-            let is_write = write_percent.map_or(matches!(command, Command::Set), |percent| {
-                (request_index.wrapping_mul(2654435761) % 100) < percent
-            });
-            match (command, is_write) {
-                (Command::Set, _) | (Command::Get, true) | (Command::Ping, true) => {
-                    encode(&[b"SET", key.as_bytes(), &value], &mut write_buffer)
-                }
-                _ => encode(&[b"GET", key.as_bytes()], &mut write_buffer),
+            let picked = pick(
+                *command,
+                *write_percent,
+                request_index.wrapping_mul(2654435761),
+            );
+            let is_write = picked == Pick::Set;
+            match picked {
+                Pick::Set => encode(&[b"SET", key.as_bytes(), &value], &mut write_buffer),
+                Pick::Get => encode(&[b"GET", key.as_bytes()], &mut write_buffer),
+                Pick::Ping => encode(&[b"PING"], &mut write_buffer),
             }
             pending.push_back(SentRequest {
                 started,
@@ -329,15 +353,13 @@ async fn run_pwrite_worker(
                 .wrapping_add(1);
             request_index = request_index.wrapping_add(1);
             let key = format!("benchmark-key-{}", sequence % config.key_space);
-            let is_write = config
-                .write_percent
-                .is_none_or(|percent| (sequence % 100) < percent);
+            let picked = pick(config.command, config.write_percent, sequence);
+            let is_write = picked == Pick::Set;
             let mut payload = Vec::with_capacity(WRITE_BUFFER);
-            match config.command {
-                Command::Set if is_write => encode(&[b"SET", key.as_bytes(), &value], &mut payload),
-                Command::Set => encode(&[b"GET", key.as_bytes()], &mut payload),
-                Command::Get => encode(&[b"GET", key.as_bytes()], &mut payload),
-                Command::Ping => encode(&[b"PING"], &mut payload),
+            match picked {
+                Pick::Set => encode(&[b"SET", key.as_bytes(), &value], &mut payload),
+                Pick::Get => encode(&[b"GET", key.as_bytes()], &mut payload),
+                Pick::Ping => encode(&[b"PING"], &mut payload),
             }
             let job = RequestJob {
                 payload,
@@ -615,6 +637,22 @@ mod tests {
         assert_eq!(errors, 0, "the truncated error reply is not counted");
         assert_eq!(first_error, None);
         assert_eq!(consumed, 18, "only the three complete frames count");
+    }
+
+    #[test]
+    fn a_mixed_run_is_mixed_whatever_the_command() {
+        // `--write-percent 0` with the default `--command set` reads.
+        for roll in 0..100_u64 {
+            assert_eq!(pick(Command::Set, Some(0), roll), Pick::Get);
+            assert_eq!(pick(Command::Ping, Some(0), roll), Pick::Ping);
+            assert_eq!(pick(Command::Get, Some(100), roll), Pick::Set);
+        }
+        let writes = (0..100_u64).filter(|roll| pick(Command::Set, Some(30), *roll) == Pick::Set);
+        assert_eq!(writes.count(), 30);
+        // A run without a share of writes sends its one command.
+        assert_eq!(pick(Command::Set, None, 7), Pick::Set);
+        assert_eq!(pick(Command::Get, None, 7), Pick::Get);
+        assert_eq!(pick(Command::Ping, None, 7), Pick::Ping);
     }
 
     #[test]
