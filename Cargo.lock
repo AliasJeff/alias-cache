@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "alias-cache"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "bincode",
  "bincode2",
@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "alias-cache-benchmark"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "alias-cache",
  "bytes",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "alias-cache-cli"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "alias-cache",
  "bytes",
