@@ -20,7 +20,7 @@ And it's fast. Not "fast for a consistent database". Fast:
 
 3-node cluster, 512 connections pipelined 16 deep, 400k keys, every number zero-error under full Raft majority replication. Each write is durable on a quorum before it's acknowledged — a guarantee an async-replica Redis setup cannot make at any throughput.
 
-Latency holds up where throughput numbers say nothing. One connection sending one command at a time and waiting for each answer gets a linearizable GET back in 0.017 ms and an acknowledged SET back in 0.16 ms, p50. Group commit has no timer in it: a batch commits with whatever is queued the moment it is formed, so a lone write doesn't wait for one.
+Latency holds up where throughput numbers say nothing. One connection sending one command at a time and waiting for each answer gets a linearizable GET back in 0.017 ms and an acknowledged SET back in 0.16 ms, p50. Group commit has no timer in it: a batch commits with whatever is queued the moment it is formed, so a lone write doesn't wait for one. Under load, latency is concurrency divided by throughput, the same as anywhere else: 32 connections each waiting for their answer get a GET back in 0.16 ms at p50 and 128 connections in 0.59 ms, next to 0.14 ms and 0.60 ms from redis-server on the same machine.
 
 Expiry at scale is a solved problem too: 100,000 keys expiring in the same second are reclaimed through a hierarchical timing wheel that finds due keys in O(1) amortized time, one Raft log entry per thousand timers — no keyspace scanning, no latency spikes, and no entry per key.
 
@@ -56,7 +56,7 @@ for i in 1 2 3; do
 done
 ```
 
-Writes to any node are forwarded to the leader and committed by majority. Reads from any node are linearizable. Kill the leader — the survivors elect a new one in under a second and keep serving. `SENTINEL GET-MASTER-ADDR-BY-NAME` discovers the current leader, so Sentinel-based clients work out of the box.
+Writes to any node are forwarded to the leader and committed by majority. Reads from any node are linearizable. Kill the leader — the survivors elect a new one in about half a second and keep serving: across 72 failovers under the fault injector below (leaders killed, nodes frozen and restarted) the median was 0.55 s and the worst 1.5 s. `SENTINEL GET-MASTER-ADDR-BY-NAME` discovers the current leader, so Sentinel-based clients work out of the box.
 
 Or with Docker:
 
@@ -80,7 +80,7 @@ docker compose up --build --detach
 
 ## How it stays fast
 
-- **TiKV raft-engine as the WAL** — segmented log with group-commit fsync; write throughput doesn't decay as the log grows.
+- **TiKV raft-engine as the WAL** — segmented log with group-commit fsync; write throughput doesn't decay as the log grows, and once the log passes 256 MB the files behind a snapshot are deleted, so a node's disk use doesn't grow with its age.
 - **Pipelined replication** — each replication stream is one persistent connection with bounded in-flight AppendEntries and in-order streaming responses, instead of the default send-one-wait-one round trips. The other RPCs between nodes go over kept connections as well, each with its length prefix and its payload in a single write.
 - **Group commit without a timer** — the leader merges every connection's pipeline into batched commits, and a batch goes the moment it is formed, with whatever is queued: a lone SET isn't held for a timer, and a burst isn't held for company.
 - **Reads where the data is** — a read takes the state lock on its own connection's task, sixty-four reads to a taking of it, instead of queueing on the state machine's worker behind every apply. A read that has to wait for a committed entry to be applied stands in a queue keyed by log index and is woken by that entry alone.
@@ -90,10 +90,11 @@ docker compose up --build --detach
 ## Verify it yourself
 
 ```bash
-cargo test --workspace --locked      # 314 tests, including OpenRaft's full storage contract suite
-python3 scripts/smoke_cluster.py     # real 3-node failover: kill the leader, watch recovery
-
+cargo test --workspace --locked      # 342 tests, including OpenRaft's full storage contract suite
 cargo build --release
+python3 scripts/smoke_cluster.py     # real 3-node failover: kill the leader, watch recovery
+python3 scripts/lincheck.py run --fault-every 2   # clients under kills, freezes and restarts, every call checked
+python3 scripts/soak.py --minutes 30              # reads, writes and TTL renewals, one node restarted every 5 minutes
 # Four load generators, 128 connections each, streamed without waiting for replies.
 # The table above is their throughput summed: one generator on its own runs out of
 # steam before the cluster does.
