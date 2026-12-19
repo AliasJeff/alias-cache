@@ -32,21 +32,37 @@ use meta::StoreMeta;
 /// Every alias-cache node runs a single raft group.
 const RAFT_GROUP_ID: u64 = 1;
 
+/// The raft-engine settings, with the file size and the purge threshold as
+/// arguments so that a test can shrink them.
+fn engine_config(
+    dir: &Path,
+    target_file_size: ReadableSize,
+    purge_threshold: ReadableSize,
+) -> Config {
+    Config {
+        dir: dir.to_string_lossy().into_owned(),
+        target_file_size,
+        purge_threshold,
+        // Compression stays off: its CPU cost is measurable at the
+        // throughputs this node targets.
+        batch_compression_threshold: ReadableSize::kb(0),
+        // A purged file is deleted, not kept to be filled again. Recycling
+        // is the engine's default, and it holds on to one and a half times
+        // the purge threshold in spent files.
+        enable_log_recycle: false,
+        ..Default::default()
+    }
+}
+
 /// Create the raft-engine instance rooted at `path` (a directory owned by the
-/// engine). `purge_threshold` keeps closed segments compacted before they grow
-/// into the multi-hundred-MB WAL ranges that degraded the previous
-/// store's fsyncs; compression stays off because its CPU cost is measurable at the
-/// throughputs this node targets.
+/// engine), in 128 MB files. Once the log is past 256 MB a purge takes the
+/// files of purged entries off the disk (`RaftEngineLogStore::purge`), so the
+/// directory stays around that size however long the node runs.
 pub fn create_raft_engine(path: impl AsRef<Path>) -> CacheResult<Arc<Engine>> {
     let path = path.as_ref();
     std::fs::create_dir_all(path)
         .map_err(|source| Error::io("create raft engine directory", source))?;
-    let config = Config {
-        dir: path.to_string_lossy().into_owned(),
-        purge_threshold: ReadableSize::gb(2),
-        batch_compression_threshold: ReadableSize::kb(0),
-        ..Default::default()
-    };
+    let config = engine_config(path, ReadableSize::mb(128), ReadableSize::mb(256));
     let engine = Engine::open(config).map_err(|error| {
         Error::server(format!("open raft engine at {}: {error}", path.display()))
     })?;
@@ -153,6 +169,18 @@ impl RaftEngineLogStore {
         .map_err(|error| io::Error::other(format!("raft engine sync task: {error}")))?;
         metrics.record_sync_data(started.elapsed());
         result
+    }
+
+    /// `compact_to` only makes the entries unreadable; the files holding them
+    /// stay on disk until the engine is asked, and nothing else asks. Without
+    /// this call the log directory grows with every write ever made. The
+    /// engine unlinks whole files once the queue is past `purge_threshold`, so
+    /// disk use stays under that and no entry is ever rewritten after a
+    /// purge: what is left alive is the tail, in the newest files. Off the
+    /// async worker threads because it deletes files; a failure only costs
+    /// disk space, so it is nobody's to report.
+    async fn drop_dead_files(engine: Arc<Engine>) {
+        let _ = tokio::task::spawn_blocking(move || engine.purge_expired_files()).await;
     }
 
     fn get_meta<M: StoreMeta<TypeConfig>>(&self) -> Result<Option<M::Value>, io::Error> {
@@ -394,7 +422,21 @@ impl RaftLogStorage<TypeConfig> for RaftEngineLogStore {
         // it, and `get_log_state` reports it after a restart.
         self.put_meta::<meta::LastPurged>(&log_id)?;
         self.engine.compact_to(RAFT_GROUP_ID, log_id.index + 1);
-        // Purging does not need to be durable.
+        // The purge itself does not need to be durable: a mark lost to a
+        // crash only brings the entries back. The files holding them must not
+        // go before the mark is on disk, or the crash leaves neither. That
+        // is an fsync and a few unlinks, and the raft core has nothing to
+        // wait for in it: it runs on its own.
+        let engine = Arc::clone(&self.engine);
+        let metrics = Arc::clone(&self.metrics);
+        tokio::task::spawn(async move {
+            if Self::sync_engine(Arc::clone(&engine), metrics)
+                .await
+                .is_ok()
+            {
+                Self::drop_dead_files(engine).await;
+            }
+        });
         Ok(())
     }
 
@@ -692,6 +734,114 @@ mod tests {
         }
         assert!(sync_calls >= 1);
         assert!(metrics.snapshot().sync_data_nanos > 0);
+    }
+
+    // A store over the node's settings with the sizes shrunk, so a few
+    // thousand entries fill as many files as a loaded node would.
+    fn small_store(dir: &Path) -> RaftEngineLogStore {
+        let root = dir.join("raft-engine");
+        let config = engine_config(&root, ReadableSize::kb(64), ReadableSize::kb(256));
+        RaftEngineLogStore {
+            engine: Arc::new(Engine::open(config).unwrap()),
+            committed_path: root.with_extension("committed"),
+            committed: None,
+            metrics: Arc::new(LogStoreMetrics::default()),
+            last_sidecar_flush: None,
+        }
+    }
+
+    fn bytes_on_disk(root: &Path) -> u64 {
+        std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum()
+    }
+
+    fn files_on_disk(root: &Path) -> usize {
+        std::fs::read_dir(root).unwrap().count()
+    }
+
+    /// Wait for the purge's files to go: it drops them on its own, a moment
+    /// after it answers.
+    async fn bytes_once_dropped(root: &Path, limit: u64) -> u64 {
+        for _ in 0..400 {
+            if bytes_on_disk(root) <= limit {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                return bytes_on_disk(root);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        bytes_on_disk(root)
+    }
+
+    #[tokio::test]
+    async fn a_purge_takes_the_dead_files_off_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("raft-engine");
+        let mut store = small_store(dir.path());
+        let threshold = 256 * 1024;
+        let mut last = 0;
+        while bytes_on_disk(&root) <= 2 * threshold {
+            last += 100;
+            append(
+                &mut store,
+                (last - 99..=last).map(|i| blank(1, i)).collect(),
+            )
+            .await;
+        }
+        let before = bytes_on_disk(&root);
+        let files_before = files_on_disk(&root);
+        assert!(
+            files_before > 4,
+            "only {files_before} files, {before} bytes"
+        );
+        let purged = last - 50;
+        store.purge(log_id(1, purged)).await.unwrap();
+        let after = bytes_once_dropped(&root, threshold).await;
+        assert!(
+            after <= threshold,
+            "still {after} bytes in {} files, was {before} in {files_before}",
+            files_on_disk(&root)
+        );
+        let alive = (purged + 1..=last).collect::<Vec<_>>();
+        assert_eq!(indexes(&mut store).await, alive);
+        // What is left reads back the same after a reopen.
+        drop(store);
+        let mut store = small_store(dir.path());
+        let state = store.get_log_state().await.unwrap();
+        assert_eq!(state.last_purged_log_id, Some(log_id(1, purged)));
+        assert_eq!(state.last_log_id, Some(log_id(1, last)));
+        assert_eq!(indexes(&mut store).await, alive);
+    }
+
+    // Under the threshold the files stay, and the next purge past it takes
+    // them all, the long dead with the rest.
+    #[tokio::test]
+    async fn a_log_under_the_threshold_keeps_its_files_until_a_later_purge() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("raft-engine");
+        let mut store = small_store(dir.path());
+        append(&mut store, (1..=300).map(|i| blank(1, i)).collect()).await;
+        let files_before = files_on_disk(&root);
+        assert!(bytes_on_disk(&root) < 256 * 1024);
+        store.purge(log_id(1, 250)).await.unwrap();
+        assert_eq!(files_on_disk(&root), files_before);
+        let mut last = 300;
+        while bytes_on_disk(&root) <= 2 * 256 * 1024 {
+            last += 100;
+            append(
+                &mut store,
+                (last - 99..=last).map(|i| blank(1, i)).collect(),
+            )
+            .await;
+        }
+        store.purge(log_id(1, last - 50)).await.unwrap();
+        let after = bytes_once_dropped(&root, 256 * 1024).await;
+        assert!(after <= 256 * 1024, "{after} bytes");
+        assert_eq!(
+            indexes(&mut store).await,
+            (last - 49..=last).collect::<Vec<_>>()
+        );
     }
 
     // Random input with a seed, so a failure repeats: an entry is read back
