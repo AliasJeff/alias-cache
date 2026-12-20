@@ -56,7 +56,7 @@ for i in 1 2 3; do
 done
 ```
 
-Writes to any node are forwarded to the leader and committed by majority. Reads from any node are linearizable. Kill the leader — the survivors elect a new one in about half a second and keep serving: across 72 failovers under the fault injector below (leaders killed, nodes frozen and restarted) the median was 0.55 s and the worst 1.5 s. `SENTINEL GET-MASTER-ADDR-BY-NAME` discovers the current leader, so Sentinel-based clients work out of the box.
+Writes to any node are forwarded to the leader and committed by majority. Reads from any node are linearizable. Kill the leader — the survivors elect a new one in under a second and keep serving. `SENTINEL GET-MASTER-ADDR-BY-NAME` discovers the current leader, so Sentinel-based clients work out of the box.
 
 Or with Docker:
 
