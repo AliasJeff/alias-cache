@@ -1,14 +1,14 @@
 # alias-cache
 
-A Redis-compatible key-value store where your data doesn't disappear. Every write goes through Raft majority replication before it's acknowledged — kill the leader mid-write, fail over, restart nodes, and nothing you got an `OK` for is ever lost. Linearizable reads at more than a million ops per second, on the same storage engine TiKV uses for its own WAL.
+A Redis-compatible key-value store where your data doesn't disappear. Every write goes through Raft majority replication before it's acknowledged — kill the leader mid-write, fail over, restart nodes, and nothing you got an `OK` for is ever lost. Linearizable reads run at more than a million ops per second. The WAL is the same storage engine TiKV uses for its own.
 
 https://aliasjeff.github.io/alias-cache/
 
 ## Why
 
-Redis is fast, but its replication is asynchronous. When a failover happens, writes that were acknowledged to clients can simply vanish. alias-cache closes that hole: every write is committed by a Raft quorum before the client sees an `OK`. You get Redis-protocol compatibility, linearizable reads, and automatic leader failover — with durability that async replication fundamentally cannot offer.
+Redis is fast, but its replication is asynchronous. When a failover happens, writes that were acknowledged to clients can vanish. alias-cache doesn't have that problem: every write is committed by a Raft quorum before the client sees an `OK`. You get Redis-protocol compatibility, linearizable reads and automatic leader failover, with durability that async replication cannot offer.
 
-And it's fast. Not "fast for a consistent database". Fast:
+And it's fast. Not just "fast for a consistent database":
 
 | Workload | Throughput |
 | --- | ---: |
@@ -20,9 +20,9 @@ And it's fast. Not "fast for a consistent database". Fast:
 
 3-node cluster, 512 connections pipelined 16 deep, 400k keys, every number zero-error under full Raft majority replication. Each write is durable on a quorum before it's acknowledged — a guarantee an async-replica Redis setup cannot make at any throughput.
 
-Latency holds up where throughput numbers say nothing. One connection sending one command at a time and waiting for each answer gets a linearizable GET back in 0.017 ms and an acknowledged SET back in 0.16 ms, p50. Group commit has no timer in it: a batch commits with whatever is queued the moment it is formed, so a lone write doesn't wait for one. Under load, latency is concurrency divided by throughput, the same as anywhere else: 32 connections each waiting for their answer get a GET back in 0.16 ms at p50 and 128 connections in 0.59 ms, next to 0.14 ms and 0.60 ms from redis-server on the same machine.
+The numbers above say nothing about latency, which holds up too. One connection sending one command at a time and waiting for each answer gets a linearizable GET back in 0.017 ms and an acknowledged SET back in 0.16 ms, p50. Group commit has no timer in it: a batch commits with whatever is queued the moment it is formed, so a lone write doesn't wait for one. Under load, latency is concurrency divided by throughput, the same as anywhere else: 32 connections each waiting for their answer get a GET back in 0.16 ms at p50 and 128 connections in 0.59 ms, next to 0.14 ms and 0.60 ms from redis-server on the same machine.
 
-Expiry at scale is a solved problem too: 100,000 keys expiring in the same second are reclaimed through a hierarchical timing wheel that finds due keys in O(1) amortized time, one Raft log entry per thousand timers — no keyspace scanning, no latency spikes, and no entry per key.
+Expiry at scale is not a problem here either: 100,000 keys expiring in the same second are reclaimed through a hierarchical timing wheel that finds due keys in O(1) amortized time, one Raft log entry per thousand timers — no keyspace scanning, no latency spikes, and no entry per key.
 
 ## Quick start
 
@@ -67,11 +67,11 @@ docker compose up --build --detach
 ## What you get
 
 - **Durability that survives failover** — every acknowledged write is on a Raft quorum. Leader death, network partitions, node restarts: nothing acknowledged is lost.
-- **Linearizable reads at scale** — lease-based reads serve straight from the leader's state machine at ~1,380,000 GETs/s, falling back to ReadIndex with fail-closed semantics under partitions.
+- **Linearizable reads at scale** — lease-based reads come straight from the leader's state machine at ~1,380,000 GETs/s, falling back to ReadIndex with fail-closed semantics under partitions.
 - **Full RESP2/RESP3 protocol** — pipelines, inline commands, `HELLO` negotiation. Standard Redis clients connect without modification.
 - **Rich data types** — Strings with the full SET option matrix, Hash, List, Set, Sorted Set, Bitmap (including BITOP), Streams, and Bloom filters with deterministic cross-replica hashing. Sets and hashes are insertion-ordered arrays with an O(1) side index: SPOP/SRANDMEMBER/HRANDFIELD sample at O(1), and the sampling seed rides in the Raft entry, so every replica pops the same members without replicating the choice.
 - **Transactions without races** — MULTI/EXEC with WATCH optimistic locking; the CAS check and the writes commit in the same log entry, so there is no check-then-write window on any replica.
-- **Lua scripting** — EVAL/EVALSHA/SCRIPT, inside MULTI too. A script runs on the leader against a private view of the state, so it reads what it wrote, and what its commands did goes into the log as one transaction of concrete operations: a random pop replays the same on every replica. A script asked of a follower is run by the leader, with its source attached. Sandboxed interpreter, memory cap, instruction budget, SCRIPT KILL.
+- **Lua scripting** — EVAL/EVALSHA/SCRIPT, inside MULTI too. A script runs on the leader against a private view of the state, so it reads what it wrote. What its commands did goes into the log as one transaction of concrete operations, so a random pop replays the same on every replica. A script asked of a follower is run by the leader, with its source attached. Sandboxed interpreter, memory cap, instruction budget, SCRIPT KILL.
 - **TTL done right** — a hierarchical timing wheel tracks every TTL'd key with O(1) amortized discovery; a mass expiration is reclaimed a thousand keys at a time, in back-to-back log entries, and WAL fsync stays flat at ~0.3ms even as the log grows to gigabytes.
 - **Fast crash recovery** — incremental snapshots (base + delta segments) bring a restarted node back in seconds, not minutes.
 - **Security & operations** — password auth, client TLS, mTLS for replication traffic, max-memory and max-connection limits, five-section `INFO`, Sentinel-style discovery.
