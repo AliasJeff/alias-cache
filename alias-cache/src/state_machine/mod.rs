@@ -2362,13 +2362,12 @@ impl StateMachine {
                     if iterator != 1 {
                         return ApplyResult::Response(Frame::error(NOT_FOUND));
                     }
-                    let bloom = match ScalableBloom::from_dump_header(&data) {
-                        Ok(bloom) => bloom,
+                    let admit = |bytes| !self.exceeds_memory(bytes);
+                    let bloom = match ScalableBloom::from_dump_header(&data, admit) {
+                        Ok(Some(bloom)) => bloom,
+                        Ok(None) => return ApplyResult::Response(oom_frame()),
                         Err(message) => return ApplyResult::Response(Frame::error(message)),
                     };
-                    if self.exceeds_memory(bloom.bitmap_bytes() as u64) {
-                        return ApplyResult::Response(oom_frame());
-                    }
                     self.insert_entry(
                         key,
                         Entry {
@@ -3239,8 +3238,19 @@ impl StateMachine {
             logical_time: self.logical_time,
             replicated_time: self.replicated_time,
             observed_now: ObservedNow(AtomicU64::new(self.observed_now.0.load(Ordering::Relaxed))),
+            // The view is empty, but what it writes lands next to all of this.
+            memory_bytes: self.memory_bytes,
+            max_memory: self.max_memory,
             ..Self::default()
         }
+    }
+
+    /// `take_key_from` for a view: the key is in its memory count already,
+    /// with everything else the source holds.
+    pub fn borrow_key_from(&mut self, source: &StateMachine, key: &Bytes) {
+        let counted = self.memory_bytes;
+        self.take_key_from(source, key);
+        self.memory_bytes = counted;
     }
 
     /// Bring one key over from another state, as it is there: value, expiry
@@ -3346,17 +3356,17 @@ impl StateMachine {
                 None
             }
         };
-        // One timer per expiry change: rewrites that keep a TTL (INCR on a
-        // TTL'd counter) do not re-arm, and persisting (expire_at -> None)
-        // leaves the old timer to be discarded by the fire-time guard.
+        // Rewrites that keep a TTL (INCR on a TTL'd counter) do not touch the
+        // wheel, and persisting (expire_at -> None) leaves the timer to find
+        // out when it fires.
         if new_expire_at != old_expire_at {
             self.schedule_expiry(&key, new_expire_at);
         }
     }
 
     /// Arm the expiry wheel for a key whose expiration changed. Timers are
-    /// advisory: the fire-time guard compares the entry's current expire_at,
-    /// so overwrites, persists, and deletes render stale timers harmless.
+    /// advisory: one that fires asks for the entry's current expire_at, so
+    /// overwrites, persists, and deletes render an early one harmless.
     fn schedule_expiry(&mut self, key: &Bytes, expire_at: Option<u64>) {
         if let Some(expire_at) = expire_at {
             // The replicated clock, so the timer lands in the same bucket
@@ -3391,11 +3401,7 @@ impl StateMachine {
         self.expiry_wheel.advance_to(
             self.logical_time,
             EXPIRY_SWEEP_SLICE,
-            |key, expire_at| {
-                self.values
-                    .get(key)
-                    .is_some_and(|entry| entry.expire_at == Some(expire_at))
-            },
+            |key| self.values.get(key).and_then(|entry| entry.expire_at),
             |key, _| due.push(key),
         );
         let mut unlinked = 0;
@@ -3495,7 +3501,13 @@ impl StateMachine {
                 iterator,
                 data,
             } if self.live_entry(key).is_none() && *iterator == 1 => {
-                ScalableBloom::from_dump_header(data).map_or(0, |bloom| bloom.bitmap_bytes() as u64)
+                // Asked for its size and turned down: nothing is built.
+                let mut asked = 0;
+                let _ = ScalableBloom::from_dump_header(data, |bytes| {
+                    asked = bytes;
+                    false
+                });
+                asked
             }
             // A bit past the end grows the string; anything else flips in
             // place.

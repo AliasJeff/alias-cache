@@ -1513,6 +1513,30 @@ fn bloom_filters_scale_and_answer_like_redisbloom() {
         committed(&mut state, &[b"BF.ADD", b"copy", b"item-5"]),
         int(0)
     );
+    // A header asks for no more work or memory than BF.RESERVE hands out,
+    // and is turned down before any of it is allocated.
+    let forged = |at: usize, value: &[u8]| {
+        let mut header = header.to_vec();
+        header[20 + at..20 + at + value.len()].copy_from_slice(value);
+        header
+    };
+    for header in [
+        forged(40, &u32::MAX.to_ne_bytes()),
+        forged(8, &(1_u64 << 50).to_ne_bytes()),
+        forged(44, &u64::MAX.to_ne_bytes()),
+    ] {
+        assert_eq!(
+            committed_error(&mut state, &[b"BF.LOADCHUNK", b"forged", b"1", &header]),
+            "ERR received bad data"
+        );
+    }
+    let full = state.memory_usage();
+    state.set_max_memory(Some(full + 8));
+    assert!(
+        committed_error(&mut state, &[b"BF.LOADCHUNK", b"forged", b"1", &header])
+            .starts_with("OOM")
+    );
+    state.set_max_memory(None);
     // What LOADCHUNK refuses.
     let junk = [0_u8; 21];
     assert_eq!(
@@ -7634,7 +7658,7 @@ fn expire_arms_the_wheel_and_reclaims_the_key() {
 }
 
 #[test]
-fn a_refreshed_key_leaves_a_stale_timer_that_a_sweep_takes_out() {
+fn a_refreshed_key_keeps_one_timer_and_a_sweep_moves_it_along() {
     let mut state = StateMachine::default();
     state.apply(Operation::AdvanceTime { write_time: 1_000 });
     let set = |state: &mut StateMachine, seconds: &str| {
@@ -7644,11 +7668,10 @@ fn a_refreshed_key_leaves_a_stale_timer_that_a_sweep_takes_out() {
     };
     set(&mut state, "10");
     set(&mut state, "3600");
-    // Two timers for one key, and only the second is still the key's.
-    assert_eq!(state.expiry_timers(), 2);
+    assert_eq!(state.expiry_timers(), 1);
 
-    // The first timer's time arrives. Nothing expires because of it, but
-    // it is at the clock, so a sweep comes and takes it out.
+    // The timer's time arrives. The key has longer to live by now, so a
+    // sweep puts the timer back in for that.
     state.advance_logical_time(11_000);
     assert!(state.expiration_due());
     state.apply(Operation::ExpireSweep { write_time: 11_000 });

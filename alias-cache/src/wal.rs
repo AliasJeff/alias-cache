@@ -27,7 +27,11 @@ impl Wal {
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
-            .append(true)
+            // Not `append`: Windows lets such a handle add to the file but
+            // not cut a torn record off its end. Every record is written at
+            // the end anyway, where recovery and replay leave the cursor.
+            .write(true)
+            .truncate(false)
             .open(&path)
             .map_err(|source| Error::io("open WAL", source))?;
         let next_index = scan_and_recover(&mut file)?;

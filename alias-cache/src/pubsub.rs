@@ -12,10 +12,10 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use crate::tls::PeerConnector;
 use bytes::Bytes;
 use openraft::rt::WatchReceiver;
 use tokio::sync::{Notify, mpsc};
-use tokio_rustls::TlsConnector;
 
 use crate::protocol::{Frame, Request};
 use crate::raft::RaftHandle;
@@ -551,7 +551,7 @@ impl PubSub {
         peers: &[String],
         channel: &Bytes,
         message: &Bytes,
-        tls_connector: Option<TlsConnector>,
+        peer_connector: Option<PeerConnector>,
     ) {
         let mut hand_offs = self
             .peers
@@ -563,7 +563,7 @@ impl PubSub {
         for address in peers {
             let hand_off = hand_offs
                 .entry(address.clone())
-                .or_insert_with(|| Self::hand_off(address, tls_connector.clone()));
+                .or_insert_with(|| Self::hand_off(address, peer_connector.clone()));
             let queued = hand_off.offer(channel, message);
             if !queued && hand_off.sender.is_closed() {
                 // Its task is gone, which is to say the runtime is. The next
@@ -580,17 +580,17 @@ impl PubSub {
         raft: &RaftHandle,
         channel: &Bytes,
         message: &Bytes,
-        tls_connector: Option<TlsConnector>,
+        peer_connector: Option<PeerConnector>,
     ) {
         let peers = Self::peer_addresses(raft);
-        self.hand_out(&peers, channel, message, tls_connector);
+        self.hand_out(&peers, channel, message, peer_connector);
     }
 
     /// The queue to one node, with the task that empties it. The task sends
     /// what it is given a lot at a time, each lot in order: two messages
     /// published in order reach the node in order, and a burst costs one
     /// round trip.
-    fn hand_off(address: &str, tls_connector: Option<TlsConnector>) -> HandOff {
+    fn hand_off(address: &str, peer_connector: Option<PeerConnector>) -> HandOff {
         let (sender, mut receiver) = mpsc::unbounded_channel::<(Bytes, Bytes)>();
         let waiting = Arc::new(AtomicUsize::new(0));
         let task_waiting = Arc::clone(&waiting);
@@ -599,7 +599,7 @@ impl PubSub {
             while let Some(first) = receiver.recv().await {
                 let (messages, bytes) = lot(&mut receiver, first);
                 task_waiting.fetch_sub(bytes, Ordering::Relaxed);
-                if crate::raft::send_publish(&target, messages, tls_connector.clone())
+                if crate::raft::send_publish(&target, messages, peer_connector.clone())
                     .await
                     .is_err()
                 {
@@ -829,12 +829,12 @@ pub(crate) async fn execute(
     registry: &PubSub,
     subscriber: &Arc<Subscriber>,
     request: &Request,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> Option<Outcome> {
     let (outcome, published) = run(registry, subscriber, request)?;
     if let Some((channel, message)) = published {
         registry
-            .hand_to_peers(raft, &channel, &message, tls_connector)
+            .hand_to_peers(raft, &channel, &message, peer_connector)
             .await;
     }
     Some(outcome)

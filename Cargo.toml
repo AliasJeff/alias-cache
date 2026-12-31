@@ -13,6 +13,7 @@ rust-version = "1.88"
 version = "0.4.2"
 
 [workspace.dependencies]
+aws-lc-rs = { version = "1", default-features = false }
 bytes = { version = "1.10", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "std", "help", "usage", "error-context", "env"], default-features = false }
 serde = { version = "1.0", features = ["derive"] }

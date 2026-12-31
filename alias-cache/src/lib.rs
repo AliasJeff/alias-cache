@@ -1,6 +1,8 @@
+pub mod cluster_auth;
 pub mod collections;
 pub mod config;
 pub mod error;
+mod fsync;
 pub mod info;
 pub mod lua;
 pub mod node_state;

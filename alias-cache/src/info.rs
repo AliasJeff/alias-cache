@@ -35,6 +35,16 @@ pub struct StatsContext {
     pub saving: Arc<AtomicBool>,
 }
 
+/// One live client connection.
+#[derive(Debug)]
+pub struct ConnectionPlace(Arc<AtomicUsize>);
+
+impl Drop for ConnectionPlace {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl StatsContext {
     pub fn new(
         data_dir: impl Into<PathBuf>,
@@ -50,6 +60,20 @@ impl StatsContext {
             log_store_metrics: Arc::new(LogStoreMetrics::default()),
             saving: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Count a client in, unless the node is full. It is counted out when
+    /// the place is dropped, however its connection ended.
+    pub fn admit_connection(&self) -> Option<ConnectionPlace> {
+        let place = ConnectionPlace(Arc::clone(&self.live_connections));
+        let before = self.live_connections.fetch_add(1, Ordering::Relaxed);
+        let full = self.max_connections > 0 && before >= self.max_connections as usize;
+        (!full).then_some(place)
+    }
+
+    pub fn count_requests(&self, requests: usize) {
+        self.requests_served
+            .fetch_add(requests as u64, Ordering::Relaxed);
     }
 
     fn file_bytes(&self, relative: &str) -> u64 {
@@ -396,6 +420,19 @@ mod tests {
         std::env::temp_dir().join(format!("alias-cache-info-{name}-{}", std::process::id()))
     }
 
+    #[test]
+    fn a_connection_is_counted_for_as_long_as_it_holds_its_place() {
+        let stats = StatsContext::new("target/stats-test", 2, None);
+        let first = stats.admit_connection().expect("the first fits");
+        let second = stats.admit_connection().expect("the second fits");
+        assert!(stats.admit_connection().is_none(), "two is the limit");
+        assert_eq!(stats.live_connections.load(Ordering::Relaxed), 2);
+        drop(first);
+        let third = stats.admit_connection().expect("a place is free again");
+        drop((second, third));
+        assert_eq!(stats.live_connections.load(Ordering::Relaxed), 0);
+    }
+
     #[tokio::test]
     async fn single_node_info_reports_leader_and_membership() {
         let data_dir = temp_dir("single");
@@ -553,9 +590,9 @@ mod tests {
         };
         assert_eq!(count().await, 0);
 
-        // One key, two deadlines, plus a key without any: the wheel holds a
-        // timer for every deadline ever set, not one per key.
-        for expire_at in [60_000, 120_000] {
+        // One key whose deadline moves out and then in, plus a key without
+        // any: only moving it in takes another timer.
+        for expire_at in [60_000, 120_000, 30_000] {
             raft.client_write(crate::raft::RaftRequest::Apply(
                 crate::state_machine::Operation::SetWithExpiration {
                     key: Bytes::from_static(b"key"),

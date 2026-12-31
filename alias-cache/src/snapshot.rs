@@ -3,6 +3,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
+use crate::fsync::sync_parent;
 use crate::state_machine::StateMachine;
 
 const MAGIC: [u8; 4] = *b"ASNP";
@@ -52,8 +53,7 @@ impl SnapshotStore {
         drop(file);
         fs::rename(&temporary_path, &self.path)
             .map_err(|source| Error::io("publish snapshot", source))?;
-        sync_parent(&self.path)?;
-        Ok(())
+        sync_parent(&self.path).map_err(|source| Error::io("sync snapshot directory", source))
     }
 
     pub fn load(&self) -> Result<Option<StateMachine>> {
@@ -93,17 +93,6 @@ impl SnapshotStore {
             .map_err(|error| Error::server(format!("snapshot payload is invalid: {error}")))?;
         Ok(Some(state))
     }
-}
-
-fn sync_parent(path: &Path) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| Error::server("snapshot has no parent directory"))?;
-    let directory =
-        File::open(parent).map_err(|source| Error::io("open snapshot directory", source))?;
-    directory
-        .sync_all()
-        .map_err(|source| Error::io("sync snapshot directory", source))
 }
 
 fn checksum(bytes: &[u8]) -> u32 {

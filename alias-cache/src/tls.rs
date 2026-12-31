@@ -1,11 +1,16 @@
-use std::io::Cursor;
+use std::io::{self, Cursor};
+use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+use crate::cluster_auth::ClusterSecret;
 use crate::config::Config;
 use crate::error::{Error, Result};
 
@@ -104,15 +109,79 @@ pub fn client_acceptor(config: &Config) -> Result<Option<TlsAcceptor>> {
 #[derive(Clone, Default)]
 pub struct TlsContext {
     client_acceptor: Option<TlsAcceptor>,
-    replication_acceptor: Option<TlsAcceptor>,
-    replication_connector: Option<TlsConnector>,
+    peer_acceptor: Option<PeerAcceptor>,
+    peer_connector: Option<PeerConnector>,
+}
+
+/// A connection between two nodes, whatever it is wrapped in.
+pub type PeerStream = Pin<Box<dyn PeerIo>>;
+
+pub trait PeerIo: AsyncRead + AsyncWrite + Send {}
+impl<T: AsyncRead + AsyncWrite + Send> PeerIo for T {}
+
+/// How this node calls another: under TLS, with the cluster secret, or both.
+#[derive(Clone)]
+pub struct PeerConnector {
+    tls: Option<TlsConnector>,
+    secret: Option<ClusterSecret>,
+}
+
+/// How it answers one that calls.
+#[derive(Clone)]
+pub struct PeerAcceptor {
+    tls: Option<TlsAcceptor>,
+    secret: Option<ClusterSecret>,
+}
+
+impl PeerConnector {
+    /// `None` when there is nothing to do to a connection.
+    pub fn new(tls: Option<TlsConnector>, secret: Option<ClusterSecret>) -> Option<Self> {
+        (tls.is_some() || secret.is_some()).then_some(Self { tls, secret })
+    }
+
+    pub async fn connect(&self, address: SocketAddr, stream: TcpStream) -> io::Result<PeerStream> {
+        let mut stream: PeerStream = match &self.tls {
+            Some(tls) => {
+                let name = rustls::pki_types::ServerName::IpAddress(address.ip().into());
+                Box::pin(tls.connect(name, stream).await?)
+            }
+            None => Box::pin(stream),
+        };
+        if let Some(secret) = &self.secret {
+            secret.call(&mut stream).await?;
+        }
+        Ok(stream)
+    }
+}
+
+impl PeerAcceptor {
+    /// `None` when there is nothing to ask of a connection.
+    pub fn new(tls: Option<TlsAcceptor>, secret: Option<ClusterSecret>) -> Option<Self> {
+        (tls.is_some() || secret.is_some()).then_some(Self { tls, secret })
+    }
+
+    pub async fn accept(&self, stream: TcpStream) -> io::Result<PeerStream> {
+        let mut stream: PeerStream = match &self.tls {
+            Some(tls) => Box::pin(tls.accept(stream).await?),
+            None => Box::pin(stream),
+        };
+        if let Some(secret) = &self.secret {
+            secret.answer(&mut stream).await?;
+        }
+        Ok(stream)
+    }
 }
 
 impl TlsContext {
     pub fn load(config: &Config) -> Result<Self> {
+        let secret = config.peer_secret().map(ClusterSecret::new);
         let (Some(cert_file), Some(key_file)) = (&config.tls_cert_file, &config.tls_key_file)
         else {
-            return Ok(Self::default());
+            return Ok(Self {
+                client_acceptor: None,
+                peer_acceptor: PeerAcceptor::new(None, secret.clone()),
+                peer_connector: PeerConnector::new(None, secret),
+            });
         };
 
         let certificates = load_certificates(cert_file)?;
@@ -143,8 +212,8 @@ impl TlsContext {
 
         Ok(Self {
             client_acceptor,
-            replication_acceptor,
-            replication_connector,
+            peer_acceptor: PeerAcceptor::new(replication_acceptor, secret.clone()),
+            peer_connector: PeerConnector::new(replication_connector, secret),
         })
     }
 
@@ -152,12 +221,12 @@ impl TlsContext {
         self.client_acceptor.clone()
     }
 
-    pub fn replication_connector(&self) -> Option<TlsConnector> {
-        self.replication_connector.clone()
+    pub fn peer_connector(&self) -> Option<PeerConnector> {
+        self.peer_connector.clone()
     }
 
-    pub fn replication_acceptor(&self) -> Option<TlsAcceptor> {
-        self.replication_acceptor.clone()
+    pub fn peer_acceptor(&self) -> Option<PeerAcceptor> {
+        self.peer_acceptor.clone()
     }
 }
 
@@ -174,7 +243,7 @@ mod tests {
 
     #[tokio::test]
     async fn replication_context_performs_mutual_tls_handshake() {
-        let certificate = generate_simple_self_signed(vec!["localhost".to_string()])
+        let certificate = generate_simple_self_signed(vec!["127.0.0.1".to_string()])
             .expect("test certificate should generate");
         let directory = std::env::temp_dir().join(format!(
             "alias-cache-tls-test-{}-{}",
@@ -202,10 +271,10 @@ mod tests {
         };
         let context = TlsContext::load(&config).expect("TLS context should load");
         let acceptor = context
-            .replication_acceptor()
+            .peer_acceptor()
             .expect("replication acceptor should be configured");
         let connector = context
-            .replication_connector()
+            .peer_connector()
             .expect("replication connector should be configured");
 
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -223,10 +292,8 @@ mod tests {
         let stream = TcpStream::connect(address)
             .await
             .expect("client TCP connection should succeed");
-        let server_name = rustls::pki_types::ServerName::try_from("localhost")
-            .expect("test server name should parse");
         let mut stream = connector
-            .connect(server_name, stream)
+            .connect(address, stream)
             .await
             .expect("mTLS client handshake should succeed");
         let mut response = [0_u8; 2];

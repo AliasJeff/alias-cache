@@ -27,6 +27,7 @@ dependencies = [
 name = "alias-cache"
 version = "0.4.2"
 dependencies = [
+ "aws-lc-rs",
  "bincode",
  "bincode2",
  "bytes",

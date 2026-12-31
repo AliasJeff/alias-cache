@@ -10,7 +10,7 @@ use alias_cache::{Error, Result};
 use bytes::Bytes;
 use clap::Parser;
 use tokio::sync::watch;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 /// Redis-compatible, strongly consistent in-memory KV store backed by Raft.
@@ -41,6 +41,12 @@ struct Args {
     /// accepted so credentials do not need to appear in the process command line.
     #[arg(long, env = "ALIAS_CACHE_PASSWORD", hide_env_values = true)]
     password: Option<String>,
+
+    /// Secret the nodes of a cluster prove to each other before any raft
+    /// traffic, the same on every node. Defaults to the password, unless
+    /// --tls-replication already authenticates peers.
+    #[arg(long, env = "ALIAS_CACHE_CLUSTER_SECRET", hide_env_values = true)]
+    cluster_secret: Option<String>,
 
     /// PEM certificate chain for the client-facing TLS listener.
     #[arg(long, value_name = "FILE")]
@@ -102,6 +108,10 @@ fn build_config(args: &Args) -> Result<Config> {
         sentinel_master_name: args.sentinel_master_name.clone(),
         password: args
             .password
+            .as_ref()
+            .map(|value| Bytes::copy_from_slice(value.as_bytes())),
+        cluster_secret: args
+            .cluster_secret
             .as_ref()
             .map(|value| Bytes::copy_from_slice(value.as_bytes())),
         tls_cert_file: args.tls_cert_file.clone(),
@@ -183,6 +193,13 @@ async fn run() -> Result<()> {
         bootstrap = config.bootstrap,
         "starting alias-cache"
     );
+
+    if config.raft_port_is_open() {
+        warn!(
+            raft_addr = %config.raft_addr,
+            "anyone who reaches the raft port controls this node: set --cluster-secret or --tls-replication"
+        );
+    }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let server = Server::new(config, shutdown_rx)?;
