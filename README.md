@@ -74,8 +74,8 @@ docker compose up --build --detach
 - **Lua scripting** — EVAL/EVALSHA/SCRIPT, inside MULTI too. A script runs on the leader against a private view of the state, so it reads what it wrote. What its commands did goes into the log as one transaction of concrete operations, so a random pop replays the same on every replica. A script asked of a follower is run by the leader, with its source attached. Sandboxed interpreter, memory cap, instruction budget, SCRIPT KILL.
 - **TTL done right** — a hierarchical timing wheel tracks every TTL'd key with O(1) amortized discovery; a mass expiration is reclaimed a thousand keys at a time, in back-to-back log entries, and WAL fsync stays flat at ~0.3ms even as the log grows to gigabytes.
 - **Fast crash recovery** — incremental snapshots (base + delta segments) bring a restarted node back in seconds, not minutes.
-- **Security & operations** — password auth, client TLS, mTLS for replication traffic, max-memory and max-connection limits, five-section `INFO`, Sentinel-style discovery.
-- **Idempotent writes** — client request IDs deduplicate retried commands at the state machine.
+- **Security & operations** — password auth, client TLS, a cluster secret peers prove to each other before any raft traffic (the password unless `--cluster-secret` is set), mTLS to encrypt it as well, max-memory and max-connection limits, five-section `INFO`, Sentinel-style discovery.
+- **No write done twice behind your back** — a write that a node forwards or resends carries a request ID the state machine deduplicates. When a leader change leaves the outcome unknown the client is told exactly that, never `MOVED`: whether to send it again is the caller's to decide.
 - **Pub/Sub across the cluster** — channels, patterns and shard channels. A message reaches a subscriber once whichever node it was published on: each node keeps an ordered queue per peer and hands a whole burst over in a single round trip. None of it goes through the log, so a publish is answered at once.
 
 ## How it stays fast
@@ -90,7 +90,7 @@ docker compose up --build --detach
 ## Verify it yourself
 
 ```bash
-cargo test --workspace --locked      # 342 tests, including OpenRaft's full storage contract suite
+cargo test --workspace --locked      # 353 tests, including OpenRaft's full storage contract suite
 cargo build --release
 python3 scripts/smoke_cluster.py     # real 3-node failover: kill the leader, watch recovery
 python3 scripts/lincheck.py run --fault-every 2   # clients under kills, freezes and restarts, every call checked
@@ -108,6 +108,10 @@ wait
 ```
 
 Every number in this README comes from that benchmark tool, on the cluster sizes and conditions stated, with the three nodes and the four generators sharing one 10-core Apple M4. Run it on your own hardware.
+
+## Design notes
+
+[docs/design-highlights.md](docs/design-highlights.md) goes through the hard parts (in Chinese), [docs/known-issues.md](docs/known-issues.md) through what is wrong or missing.
 
 ## Building
 
