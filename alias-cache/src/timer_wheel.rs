@@ -8,9 +8,14 @@
 //! before now, so it costs time in what falls due around now, never in how
 //! many timers the wheel holds — no full-keyspace scan. A sweep looks at a
 //! bounded number of timers and the next one carries on from where it
-//! stopped, and a stale timer (the key's TTL was overwritten or the key
-//! deleted) is discarded when a sweep reaches it instead of being cancelled
-//! eagerly.
+//! stopped.
+//!
+//! A key's timer may be early, never late. Moving a deadline out, which is
+//! what every renewed session, lease and cache entry does, leaves the timer
+//! where it is: when it fires it asks for the deadline as it is by then, and
+//! goes back in for that. So a key renewed a thousand times a second holds
+//! one timer and not a thousand. Only moving a deadline in arms another, and
+//! the one it replaces is dropped when a sweep reaches it.
 
 const WHEEL_LEVELS: usize = 8;
 const WHEEL_BITS: usize = 8;
@@ -22,6 +27,7 @@ const WHEEL_MASK: u64 = (WHEEL_SIZE as u64) - 1;
 const IDLE_TICKS_BEFORE_JUMPING: u32 = 32;
 
 use bytes::Bytes;
+use std::collections::HashMap;
 use std::mem;
 
 #[derive(Debug, Clone)]
@@ -43,8 +49,10 @@ pub struct TimerWheel {
     /// that bucket as if it were this list would keep handing those timers
     /// up and down without end.
     parked: Vec<TimerEntry>,
-    /// Timers held, live and stale alike. One per TTL set: a deadline that
-    /// changes adds another, and the old one leaves when a sweep reaches it.
+    /// When the timer that counts goes off, for every key that has one. Any
+    /// other timer of the key's was replaced and is stale.
+    armed: HashMap<Bytes, u64>,
+    /// Timers held, live and stale alike.
     timers: usize,
 }
 
@@ -68,6 +76,7 @@ impl TimerWheel {
             current: now,
             wheels,
             parked: Vec::new(),
+            armed: HashMap::new(),
             timers: 0,
         }
     }
@@ -93,7 +102,8 @@ impl TimerWheel {
         self.insert_at(self.current, key, expire_at);
     }
 
-    /// Arm a timer due at `expire_at` when the time is `now`.
+    /// See that a timer goes off for `key` no later than `expire_at`, when
+    /// the time is `now`. One that goes off earlier will do.
     ///
     /// A wheel that holds nothing takes the time it is told: it has no
     /// timers to walk past, so it loses nothing by jumping its clock there.
@@ -104,6 +114,13 @@ impl TimerWheel {
     pub fn insert_at(&mut self, now: u64, key: Bytes, expire_at: u64) {
         if self.timers == 0 {
             self.current = self.current.max(now);
+        }
+        match self.armed.get_mut(&key) {
+            Some(armed) if *armed <= expire_at => return,
+            Some(armed) => *armed = expire_at,
+            None => {
+                self.armed.insert(key.clone(), expire_at);
+            }
         }
         self.place(self.current, TimerEntry { key, expire_at });
         self.timers += 1;
@@ -125,11 +142,10 @@ impl TimerWheel {
     /// Whether the wheel holds a timer at or before `now`. A peek: does not
     /// advance the wheel or fire anything.
     ///
-    /// Stale timers count on purpose. Nothing but a sweep takes one out
-    /// again, and a sweep is only asked for when this says yes. Left out
-    /// here, every timer whose key was refreshed before it ran out was found
-    /// and looked past again once a second, for as long as the keyspace
-    /// lived.
+    /// Early and stale timers count on purpose. Nothing but a sweep moves
+    /// or drops one, and a sweep is only asked for when this says yes. Left
+    /// out here, they were found and looked past again once a second, for
+    /// as long as the keyspace lived.
     pub fn needs_sweep(&self, now: u64) -> bool {
         self.parked.iter().any(|item| item.expire_at <= now)
             || self.any_at_or_before(now, |item| item.expire_at <= now)
@@ -173,10 +189,10 @@ impl TimerWheel {
         false
     }
 
-    /// Advance the clock to `now`, firing every due timer whose entry still
-    /// matches and dropping the stale ones. `is_current` guards against stale
-    /// timers (TTL overwritten, key deleted, persisted); `on_due` performs the
-    /// unlink.
+    /// Advance the clock to `now` and settle every timer due by then.
+    /// `deadline` says when a key expires as things stand (`None`: it does
+    /// not, or is gone); a key whose deadline has come goes to `on_due`,
+    /// which performs the unlink.
     ///
     /// At most `budget` timers are looked at. A sweep runs inside apply,
     /// where every read and write waits for it, so a mass expiry is taken in
@@ -187,11 +203,11 @@ impl TimerWheel {
         &mut self,
         now: u64,
         budget: usize,
-        mut is_current: F,
+        mut deadline: F,
         mut on_due: G,
     ) -> bool
     where
-        F: FnMut(&Bytes, u64) -> bool,
+        F: FnMut(&Bytes) -> Option<u64>,
         G: FnMut(Bytes, u64),
     {
         let mut left = budget;
@@ -202,7 +218,7 @@ impl TimerWheel {
             &mut parked,
             self.current,
             &mut left,
-            &mut is_current,
+            &mut deadline,
             &mut on_due,
         );
         self.parked = parked;
@@ -220,12 +236,12 @@ impl TimerWheel {
                 // A higher-level bucket's span rolled over: cascade it down
                 // so timers land where their remaining span belongs.
                 let slot = Self::slot_for(tick, level);
-                if !self.empty_bucket(level, slot, tick, &mut left, &mut is_current, &mut on_due) {
+                if !self.empty_bucket(level, slot, tick, &mut left, &mut deadline, &mut on_due) {
                     return false;
                 }
             }
             let slot = Self::slot_for(tick, 0);
-            if !self.empty_bucket(0, slot, tick, &mut left, &mut is_current, &mut on_due) {
+            if !self.empty_bucket(0, slot, tick, &mut left, &mut deadline, &mut on_due) {
                 return false;
             }
             self.current = tick;
@@ -257,15 +273,15 @@ impl TimerWheel {
         slot: usize,
         clock: u64,
         left: &mut usize,
-        is_current: &mut F,
+        deadline: &mut F,
         on_due: &mut G,
     ) -> bool
     where
-        F: FnMut(&Bytes, u64) -> bool,
+        F: FnMut(&Bytes) -> Option<u64>,
         G: FnMut(Bytes, u64),
     {
         let mut lifted = mem::take(&mut self.wheels[level][slot]);
-        let empty = self.empty_list(&mut lifted, clock, left, is_current, on_due);
+        let empty = self.empty_list(&mut lifted, clock, left, deadline, on_due);
         self.wheels[level][slot].extend(lifted);
         empty
     }
@@ -277,11 +293,11 @@ impl TimerWheel {
         list: &mut Vec<TimerEntry>,
         clock: u64,
         left: &mut usize,
-        is_current: &mut F,
+        deadline: &mut F,
         on_due: &mut G,
     ) -> bool
     where
-        F: FnMut(&Bytes, u64) -> bool,
+        F: FnMut(&Bytes) -> Option<u64>,
         G: FnMut(Bytes, u64),
     {
         while let Some(item) = list.pop() {
@@ -290,27 +306,41 @@ impl TimerWheel {
                 return false;
             }
             *left -= 1;
-            self.settle(clock, item, is_current, on_due);
+            self.settle(clock, item, deadline, on_due);
         }
         true
     }
 
     /// Deal with one timer taken out of a bucket while the clock reads
-    /// `clock`: not due yet goes back where it belongs now, due fires when
-    /// its deadline is still the key's, and a stale one is dropped.
-    fn settle<F, G>(&mut self, clock: u64, item: TimerEntry, is_current: &mut F, on_due: &mut G)
+    /// `clock`. One that is not due goes back where it belongs now, and one
+    /// that was replaced is dropped. One that is due fires if its key is
+    /// too, and goes back in for a key whose deadline has moved out.
+    fn settle<F, G>(&mut self, clock: u64, mut item: TimerEntry, deadline: &mut F, on_due: &mut G)
     where
-        F: FnMut(&Bytes, u64) -> bool,
+        F: FnMut(&Bytes) -> Option<u64>,
         G: FnMut(Bytes, u64),
     {
-        if item.expire_at > clock {
-            self.place(clock, item);
+        if self.armed.get(&item.key) != Some(&item.expire_at) {
+            self.timers -= 1;
             return;
         }
-        self.timers = self.timers.saturating_sub(1);
-        if is_current(&item.key, item.expire_at) {
-            on_due(item.key, item.expire_at);
+        if item.expire_at <= clock {
+            match deadline(&item.key) {
+                Some(later) if later > clock => {
+                    self.armed.insert(item.key.clone(), later);
+                    item.expire_at = later;
+                }
+                due => {
+                    self.armed.remove(&item.key);
+                    self.timers -= 1;
+                    if let Some(due) = due {
+                        on_due(item.key, due);
+                    }
+                    return;
+                }
+            }
         }
+        self.place(clock, item);
     }
 
     /// The first tick after `after` that has work in it: one whose level-0
@@ -377,13 +407,23 @@ mod tests {
         TimerWheel::new(now)
     }
 
-    fn fired(wheel: &mut TimerWheel, until: u64, live: &[(u64, u64)]) -> Vec<u64> {
+    /// Every key is due: for the tests that ask which timers go off, and
+    /// not why.
+    fn due(_: &Bytes) -> Option<u64> {
+        Some(0)
+    }
+
+    /// Advance to `until` over keys that expire when `live` says.
+    fn fired(wheel: &mut TimerWheel, until: u64, live: &[(&str, u64)]) -> Vec<u64> {
         let mut out = Vec::new();
         wheel.advance_to(
             until,
             usize::MAX,
-            |_, expire_at| live.iter().any(|(at, _)| *at == expire_at),
-            |_, expire_at| out.push(expire_at),
+            |key| {
+                let found = live.iter().find(|(name, _)| name.as_bytes() == key);
+                found.map(|(_, at)| *at)
+            },
+            |_, at| out.push(at),
         );
         out.sort_unstable();
         out
@@ -395,7 +435,7 @@ mod tests {
         w.insert(Bytes::from_static(b"a"), 100 + 5);
         w.insert(Bytes::from_static(b"b"), 100 + 300);
         w.insert(Bytes::from_static(b"c"), 100 + 70_000);
-        let live = [(100 + 5, 105), (100 + 300, 400), (100 + 70_000, 70_100)];
+        let live = [("a", 105), ("b", 400), ("c", 70_100)];
         assert!(fired(&mut w, 104, &live).is_empty());
         assert_eq!(fired(&mut w, 400, &live), vec![105, 400]);
         // Level-3 timers survive the cascade down to their slot.
@@ -403,16 +443,34 @@ mod tests {
     }
 
     #[test]
-    fn stale_timers_are_guarded_not_fired() {
+    fn an_early_timer_goes_back_in_for_the_deadline_the_key_has() {
         let mut w = wheel(0);
         w.insert(Bytes::from_static(b"k"), 50);
-        // The key's TTL was overwritten to a later time: the old timer must
-        // not fire (the live list only contains the new expiry).
-        let live = [(80, 80)];
-        assert!(fired(&mut w, 100, &live).is_empty());
-        assert_eq!(fired(&mut w, 100, &[(80, 80), (50, 50)]).len(), 0);
-        w.insert(Bytes::from_static(b"k"), 80);
-        assert_eq!(fired(&mut w, 100, &[(80, 80)]), vec![80]);
+        assert!(fired(&mut w, 60, &[("k", 80)]).is_empty());
+        assert_eq!(w.len(), 1);
+        assert!(!w.needs_sweep(79));
+        assert_eq!(fired(&mut w, 80, &[("k", 80)]), vec![80]);
+        // A key that is gone, or no longer expires, just loses its timer.
+        w.insert(Bytes::from_static(b"k"), 90);
+        assert!(fired(&mut w, 90, &[]).is_empty());
+        assert_eq!(w.len(), 0);
+    }
+
+    #[test]
+    fn a_deadline_renewed_over_and_over_holds_one_timer() {
+        let mut w = wheel(0);
+        for now in 0..10_000 {
+            w.insert_at(now, Bytes::from_static(b"session"), now + 1_800_000);
+        }
+        assert_eq!(w.len(), 1);
+        // Set without a TTL and given one again, as `SET` and `EXPIRE` do.
+        assert!(fired(&mut w, 1_800_000, &[("session", 1_809_999)]).is_empty());
+        assert_eq!(w.len(), 1);
+        assert_eq!(
+            fired(&mut w, 1_809_999, &[("session", 1_809_999)]),
+            vec![1_809_999]
+        );
+        assert_eq!((w.len(), w.armed.len()), (0, 0));
     }
 
     #[test]
@@ -425,7 +483,7 @@ mod tests {
             );
         }
         let mut fired = 0;
-        w.advance_to(1_000 + 6_000, usize::MAX, |_, _| true, |_, _| fired += 1);
+        w.advance_to(1_000 + 6_000, usize::MAX, due, |_, _| fired += 1);
         assert_eq!(fired, 1_000);
     }
 
@@ -438,32 +496,23 @@ mod tests {
         // Peek left the timer in place.
         assert!(w.needs_sweep(10));
         let mut fired = 0;
-        w.advance_to(10, usize::MAX, |_, _| true, |_, _| fired += 1);
+        w.advance_to(10, usize::MAX, due, |_, _| fired += 1);
         assert_eq!(fired, 1);
         assert!(!w.needs_sweep(10));
     }
 
     #[test]
-    fn a_stale_timer_is_swept_too_and_then_gone() {
+    fn a_deadline_moved_in_replaces_the_timer_it_had() {
         let mut w = wheel(0);
-        w.insert(Bytes::from_static(b"k"), 10);
-        // The key's deadline moved before the first one ran out.
         w.insert(Bytes::from_static(b"k"), 1_000);
-        assert!(w.needs_sweep(10), "the old timer still asks for a sweep");
-        assert_eq!(w.len(), 2);
-        let mut fired = 0;
-        assert!(w.advance_to(
-            10,
-            usize::MAX,
-            |_, expire_at| expire_at == 1_000,
-            |_, _| fired += 1,
-        ));
-        assert_eq!(fired, 0, "nothing was due that still matched");
-        assert!(
-            !w.needs_sweep(10),
-            "and the stale timer left with the sweep"
-        );
-        assert_eq!(w.len(), 1);
+        w.insert(Bytes::from_static(b"k"), 10);
+        assert_eq!(w.len(), 2, "the first one is still in its bucket");
+        assert_eq!(fired(&mut w, 10, &[("k", 10)]), vec![10]);
+        // It asks for a sweep once more, and leaves with it.
+        assert!(w.needs_sweep(1_000));
+        assert!(fired(&mut w, 1_000, &[("k", 5_000)]).is_empty());
+        assert!(!w.needs_sweep(1_000));
+        assert_eq!((w.len(), w.armed.len()), (0, 0));
     }
 
     #[test]
@@ -475,7 +524,7 @@ mod tests {
         w.advance_to(
             1_001,
             usize::MAX,
-            |_, _| true,
+            |_| Some(500),
             |_, expire_at| fired.push(expire_at),
         );
         assert_eq!(fired, vec![500]);
@@ -495,7 +544,8 @@ mod tests {
         w.insert(Bytes::from_static(b"early"), 300);
         let mut fired = Vec::new();
         let mut slices = 0;
-        while !w.advance_to(600, 4, |_, _| true, |_, at| fired.push(at)) {
+        let deadline = |key: &Bytes| Some(if key == "early" { 300 } else { 511 });
+        while !w.advance_to(600, 4, deadline, |_, at| fired.push(at)) {
             slices += 1;
             assert!(
                 slices < 20,
@@ -522,12 +572,7 @@ mod tests {
         // fire it. Armed from zero it would be carried down from the top
         // first, a level at a time.
         let mut slices = 0;
-        while !w.advance_to(
-            start + 301,
-            1,
-            |_, _| true,
-            |key, _| fired.push(key.clone()),
-        ) {
+        while !w.advance_to(start + 301, 1, due, |key, _| fired.push(key.clone())) {
             slices += 1;
             assert!(slices < 3, "the clock is at {}", w.current);
         }
@@ -548,7 +593,7 @@ mod tests {
         let mut slices = 0;
         // 10,000 timers, 350 to a slice: 28 slices stop short, the 29th
         // finishes and brings the clock in.
-        while !w.advance_to(1_600, 350, |_, _| true, |_, _| fired += 1) {
+        while !w.advance_to(1_600, 350, due, |_, _| fired += 1) {
             slices += 1;
             assert_eq!(fired, slices * 350, "a slice fires exactly its budget");
             assert_eq!(w.current, 1_499, "the clock waits just before the tick");
@@ -569,11 +614,11 @@ mod tests {
         let mut fired = 0;
         // Their 256-tick window starts at 1280: there they come down a level,
         // 350 of them in the first slice, and nothing fires yet.
-        assert!(!w.advance_to(1_600, 350, |_, _| true, |_, _| fired += 1));
+        assert!(!w.advance_to(1_600, 350, due, |_, _| fired += 1));
         assert_eq!((fired, w.len(), w.current), (0, 1_000, 1_279));
-        assert!(!w.advance_to(1_600, 350, |_, _| true, |_, _| fired += 1));
+        assert!(!w.advance_to(1_600, 350, due, |_, _| fired += 1));
         assert_eq!((fired, w.len(), w.current), (0, 1_000, 1_279));
-        assert!(w.advance_to(1_600, usize::MAX, |_, _| true, |_, _| fired += 1));
+        assert!(w.advance_to(1_600, usize::MAX, due, |_, _| fired += 1));
         assert_eq!((fired, w.len(), w.current), (1_000, 0, 1_600));
     }
 
@@ -588,24 +633,11 @@ mod tests {
         w.insert(Bytes::from_static(b"fourth"), 1_000 + 3_655_536);
         w.insert(Bytes::from_static(b"last"), 1_000 + 7_200_000);
         let mut fired = Vec::new();
-        assert!(w.advance_to(
-            1_000 + 3_599_999,
-            usize::MAX,
-            |_, _| true,
-            |key, at| fired.push((key, at)),
-        ));
-        assert_eq!(fired, vec![(Bytes::from_static(b"first"), 1_500)]);
+        assert!(w.advance_to(1_000 + 3_599_999, usize::MAX, due, |key, _| fired.push(key),));
+        assert_eq!(fired, vec!["first"]);
         assert_eq!(w.len(), 4);
-        assert!(w.advance_to(
-            1_000 + 7_200_000,
-            usize::MAX,
-            |_, _| true,
-            |key, at| fired.push((key, at)),
-        ));
-        assert_eq!(
-            fired.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>(),
-            vec!["first", "second", "third", "fourth", "last"]
-        );
+        assert!(w.advance_to(1_000 + 7_200_000, usize::MAX, due, |key, _| fired.push(key),));
+        assert_eq!(fired, vec!["first", "second", "third", "fourth", "last"]);
         assert_eq!(w.len(), 0);
     }
 
@@ -654,10 +686,12 @@ mod tests {
                 };
                 w.insert(Bytes::from(format!("{index}")), start + offset);
             }
-            // Most of them are stale the moment a sweep reaches them, which
+            // Many are early or for nothing when a sweep reaches them, which
             // is the case the question used to miss.
-            let live = |key: &Bytes, expire_at: u64| {
-                key[0].is_multiple_of(2) && !expire_at.is_multiple_of(3)
+            let live = |key: &Bytes| match key[0] % 3 {
+                0 => None,
+                1 => Some(0),
+                _ => Some(start + (1 << 30)),
             };
             for _ in 0..12 {
                 let now = start
@@ -687,103 +721,75 @@ mod tests {
         }
     }
 
-    /// Every timer the wheel was ever given, checked against what a plain
-    /// list of them says should have fired and what should be left.
+    /// Deadlines set, moved either way and dropped at random, against a plain
+    /// map of them: a key fires once its deadline has come, once, and never
+    /// before.
     #[test]
-    fn a_random_wheel_drains_the_way_a_list_of_its_timers_would() {
-        for seed in 0..8_u64 {
+    fn a_random_wheel_fires_the_way_a_map_of_deadlines_would() {
+        for seed in 0..200_u64 {
             let mut rng =
                 Rng(0x2545_F491_4F6C_DD1D ^ (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            for round in 0..25 {
-                let start = 1_u64 << 40;
-                let mut w = TimerWheel::new(start);
-                // Timers armed and not reached by the clock yet, what has fired,
-                // and what a list of the timers says should have.
-                let (mut ahead, mut fired, mut expected) = (Vec::new(), Vec::new(), Vec::new());
-                let mut deadline: HashMap<Vec<u8>, u64> = HashMap::new();
-                let mut clock = start;
-                let mut last = start;
-                for _ in 0..30 {
-                    // Arm a few, some of them moving a deadline that is set
-                    // already, and half of them bunched on the tick before.
-                    for _ in 0..rng.below(12) {
-                        let key = format!("k{}", rng.below(12));
-                        let expire_at = if rng.below(2) == 0 {
-                            last
-                        } else {
-                            start
-                                + match rng.below(4) {
-                                    0 => rng.below(600),
-                                    1 => rng.below(70_000),
-                                    2 => rng.below(1 << 24),
-                                    _ => rng.below(1 << 32),
-                                }
-                        };
-                        last = expire_at;
-                        w.insert(Bytes::from(key.clone()), expire_at);
-                        ahead.push((key.clone().into_bytes(), expire_at));
-                        deadline.insert(key.into_bytes(), expire_at);
+            let start = 1_u64 << 40;
+            let mut w = TimerWheel::new(start);
+            let mut deadlines: HashMap<Bytes, u64> = HashMap::new();
+            let mut clock = start;
+            let mut last = start;
+            for round in 0..30 {
+                let at = format!("seed {seed}, round {round}, at {clock}");
+                for _ in 0..rng.below(12) {
+                    let key = Bytes::from(format!("k{}", rng.below(12)));
+                    if rng.below(5) == 0 {
+                        deadlines.remove(&key);
+                        continue;
                     }
-                    // Move the clock on, a thin slice at a time.
-                    clock = clock.max(start + rng.below(1 << 30));
-                    let mut slices = 0;
-                    loop {
-                        let done = w.advance_to(
-                            clock,
-                            1 + rng.below(8) as usize,
-                            |key, expire_at| deadline.get(&key[..]) == Some(&expire_at),
-                            |key, expire_at| fired.push((key.to_vec(), expire_at)),
-                        );
-                        if done {
-                            break;
-                        }
-                        slices += 1;
-                        assert!(
-                            slices < 4_000,
-                            "seed {seed}, round {round} at {clock}: the clock stopped getting anywhere"
-                        );
+                    // Half of them bunched on the tick before.
+                    if rng.below(2) == 0 {
+                        last = start
+                            + match rng.below(4) {
+                                0 => rng.below(600),
+                                1 => rng.below(70_000),
+                                2 => rng.below(1 << 24),
+                                _ => rng.below(1 << 32),
+                            };
                     }
-                    // The worker keeps sweeping until the wheel says this.
+                    w.insert(key.clone(), last);
+                    deadlines.insert(key, last);
+                }
+                // Move the clock on, a thin slice at a time.
+                clock = clock.max(start + rng.below(1 << 30));
+                let mut slices = 0;
+                loop {
+                    let mut fired = Vec::new();
+                    let done = w.advance_to(
+                        clock,
+                        1 + rng.below(8) as usize,
+                        |key| deadlines.get(key).copied(),
+                        |key, due| fired.push((key, due)),
+                    );
+                    for (key, due) in fired {
+                        assert!(due <= clock, "{at}: {key:?} fired early");
+                        assert_eq!(deadlines.remove(&key), Some(due), "{at}: {key:?}");
+                    }
+                    if done {
+                        break;
+                    }
+                    slices += 1;
+                    assert!(slices < 4_000, "{at}: the clock stopped getting anywhere");
+                }
+                assert_eq!(w.current, clock, "{at}: the clock arrived");
+                assert!(deadlines.values().all(|due| *due > clock), "{at}: overdue");
+                assert!(!w.needs_sweep(clock), "{at}: a finished sweep left work");
+                // Every key that expires has a timer in time for it.
+                for (key, due) in &deadlines {
+                    let armed = w.armed.get(key).copied();
+                    assert!(armed.is_some_and(|armed| armed <= *due), "{at}: {key:?}");
                     assert!(
-                        !w.needs_sweep(clock),
-                        "seed {seed}, round {round} at {clock}: a finished sweep leaves nothing at or before the clock"
-                    );
-                    // What the clock has passed is judged by the deadline its key
-                    // carries now: the live ones fired, the rest were dropped.
-                    let (passed, still_ahead): (Vec<_>, Vec<_>) =
-                        ahead.iter().partition(|(_, at)| *at <= clock);
-                    expected.extend(
-                        passed
-                            .into_iter()
-                            .filter(|(key, at)| deadline.get(key) == Some(at))
-                            .cloned(),
-                    );
-                    ahead = still_ahead.into_iter().cloned().collect();
-                    expected.sort();
-                    fired.sort();
-                    assert_eq!(
-                        fired, expected,
-                        "seed {seed}, round {round} at {clock}: what fired"
-                    );
-                    let mut left: Vec<_> = every_timer(&w)
-                        .map(|item| (item.key.to_vec(), item.expire_at))
-                        .collect();
-                    left.sort();
-                    ahead.sort();
-                    assert_eq!(
-                        left, ahead,
-                        "seed {seed}, round {round} at {clock}: what is left"
-                    );
-                    assert_eq!(
-                        w.len(),
-                        ahead.len(),
-                        "seed {seed}, round {round} at {clock}: the count"
-                    );
-                    assert_eq!(
-                        w.current, clock,
-                        "seed {seed}, round {round}: the clock arrived"
+                        every_timer(&w)
+                            .any(|item| item.key == key && Some(item.expire_at) == armed),
+                        "{at}: {key:?} is armed without a timer"
                     );
                 }
+                assert_eq!(w.len(), every_timer(&w).count(), "{at}: the count");
             }
         }
     }

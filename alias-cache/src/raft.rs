@@ -1,12 +1,14 @@
 //! OpenRaft type configuration and an in-memory storage vertical slice.
 
 use crate::error::{Error, Result as CacheResult};
+use crate::fsync::sync_parent;
 use crate::protocol::{Frame, Request};
 use crate::state_machine::{
     ApplyResult, ClientRequestId, Operation, StateMachine, batchable_write_has_bounded_response,
     is_replicated_write,
 };
 use crate::tasks::CriticalTasks;
+use crate::tls::{PeerAcceptor, PeerConnector, PeerStream};
 use bytes::{Buf, Bytes};
 use futures_util::StreamExt;
 use openraft::entry::RaftEntry;
@@ -31,7 +33,6 @@ use std::io;
 use std::io::{Read, Write};
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -40,7 +41,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, RwLock, Semaphore, watch};
 use tokio::time::interval;
 use tokio::time::timeout;
-use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 pub type NodeId = u64;
 
@@ -321,33 +321,13 @@ fn stage_raft_snapshot(path: &Path, snapshot: &StoredSnapshot) -> io::Result<()>
 /// itself durable.
 fn commit_raft_snapshot(path: &Path) -> io::Result<()> {
     fs::rename(path.with_extension("tmp"), path)?;
-    sync_directory(path)
-}
-
-fn sync_directory(path: &Path) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
-    }
-    Ok(())
-}
-
-fn load_persisted_raft_snapshot(path: &Path) -> io::Result<Option<StoredSnapshot>> {
-    let Some(payload) = read_persisted_snapshot_payload(path)? else {
-        return Ok(None);
-    };
-    let snapshot = bincode::deserialize(&payload).map_err(io::Error::other)?;
-    Ok(Some(snapshot))
+    sync_parent(path)
 }
 
 /// Read and validate one persisted snapshot file, returning its raw bincode
 /// payload without the framing header/checksum. Envelope builders reuse these
 /// bytes directly so an incremental build never re-serializes the base.
-fn read_persisted_snapshot_payload(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
+fn read_snapshot_payload(mut file: File) -> io::Result<Vec<u8>> {
     let mut record = Vec::new();
     file.read_to_end(&mut record)?;
     if record.len() < RAFT_SNAPSHOT_FILE_HEADER_LEN + RAFT_SNAPSHOT_FILE_CHECKSUM_LEN {
@@ -400,9 +380,7 @@ fn read_persisted_snapshot_payload(path: &Path) -> io::Result<Option<Vec<u8>>> {
             "raft snapshot file checksum mismatch",
         ));
     }
-    Ok(Some(
-        record[RAFT_SNAPSHOT_FILE_HEADER_LEN..checksum_offset].to_vec(),
-    ))
+    Ok(record[RAFT_SNAPSHOT_FILE_HEADER_LEN..checksum_offset].to_vec())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -507,12 +485,7 @@ fn append_delta_record(path: &Path, segment: &DeltaSegment) -> io::Result<u64> {
 /// a torn append can only damage the tail, and everything before the last
 /// valid record is durable. Records after a damaged one are unreachable by
 /// construction (append-only), so stopping is lossless for covered state.
-fn load_delta_records(path: &Path) -> io::Result<Vec<(DeltaSegment, u64)>> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
+fn read_delta_records(mut file: File) -> io::Result<Vec<(DeltaSegment, u64)>> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     let mut segments = Vec::new();
@@ -562,23 +535,53 @@ fn load_delta_records(path: &Path) -> io::Result<Vec<(DeltaSegment, u64)>> {
     Ok(segments)
 }
 
-/// The delta records on disk that the base does not already hold. A record
-/// whose last log id is at or before the base's was folded into that base:
-/// a compaction renames the new base in first and drops the records after,
-/// so a crash in between leaves them in the file, and replaying them would
-/// apply every operation in them twice.
-fn uncovered_delta_records(
-    snapshot_path: &Path,
-    base_last_log_id: Option<LogId>,
-) -> io::Result<Vec<(DeltaSegment, u64)>> {
-    let segments = load_delta_records(&delta_file_path(snapshot_path))?;
-    Ok(segments
-        .into_iter()
-        .filter(|(segment, _)| {
-            base_last_log_id.is_none_or(|base_last| segment.last_log_id > Some(base_last))
-        })
-        .collect())
+/// The files of a snapshot, opened together: a base and the records that
+/// came after it. An open file stays what it was when it is renamed over or
+/// removed, so a compaction that lands while these are read cannot take a
+/// record away from between them.
+struct SnapshotFiles {
+    base: Option<File>,
+    deltas: Option<File>,
 }
+
+impl SnapshotFiles {
+    /// Open both. The caller holds the state lock, or is alone with the
+    /// files: a compaction swaps them under that lock.
+    fn open(snapshot_path: &Path) -> io::Result<Self> {
+        let open = |path: &Path| match File::open(path) {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        };
+        Ok(Self {
+            base: open(snapshot_path)?,
+            deltas: open(&delta_file_path(snapshot_path))?,
+        })
+    }
+
+    /// The base as it was stored, and the records it does not hold yet.
+    ///
+    /// A record at or before the base's last log id was folded into it: a
+    /// compaction renames the new base in first and drops the records after,
+    /// so a crash in between leaves them in the file, and replaying them
+    /// would apply every operation in them twice.
+    fn read(self) -> io::Result<Option<(Vec<u8>, StoredSnapshot, DeltaRecords)>> {
+        let Some(base) = self.base else {
+            return Ok(None);
+        };
+        let payload = read_snapshot_payload(base)?;
+        let stored: StoredSnapshot = bincode::deserialize(&payload).map_err(io::Error::other)?;
+        let mut records = match self.deltas {
+            Some(deltas) => read_delta_records(deltas)?,
+            None => Vec::new(),
+        };
+        records.retain(|(segment, _)| segment.last_log_id > stored.last_log_id);
+        Ok(Some((payload, stored, records)))
+    }
+}
+
+/// Delta records in the order they were written, each with its size on disk.
+type DeltaRecords = Vec<(DeltaSegment, u64)>;
 
 const RAFT_SNAPSHOT_ENVELOPE_MAGIC: [u8; 4] = *b"ARSE";
 const RAFT_SNAPSHOT_ENVELOPE_VERSION: u16 = 1;
@@ -586,25 +589,29 @@ const RAFT_SNAPSHOT_ENVELOPE_HEADER_LEN: usize = 4 + 2 + 8;
 const RAFT_SNAPSHOT_ENVELOPE_CHECKSUM_LEN: usize = 8;
 
 /// Assemble the incremental snapshot blob without touching the state machine:
-/// the validated base payload bytes followed by the delta records, wrapped in
-/// a checksummed envelope. This runs only when a snapshot blob is actually
-/// needed (follower catch-up, startup install), never on a build, so the
-/// steady-state snapshot cost is one small append.
-fn build_snapshot_envelope(snapshot_path: &Path) -> io::Result<Vec<u8>> {
+/// the validated base payload bytes followed by the delta records up to
+/// `upto`, wrapped in a checksummed envelope. This runs only when a snapshot
+/// blob is actually needed (follower catch-up, startup install), never on a
+/// build, so the steady-state snapshot cost is one small append.
+///
+/// `upto` is what the blob will be said to cover. A build appends its record
+/// before it moves the coverage, so the file may already hold more; whoever
+/// installs the blob is sent the log from `upto` on, and would apply that
+/// record's operations a second time.
+fn build_snapshot_envelope(files: SnapshotFiles, upto: Option<LogId>) -> io::Result<Vec<u8>> {
     // The envelope embeds the base file's raw payload bytes (a StoredSnapshot
     // serialization), copied as they are: the state inside them is not
     // decoded here. The decoder unwraps the wrapper at install/read time.
-    let base_payload = read_persisted_snapshot_payload(snapshot_path)?
+    let (base_payload, _, records) = files
+        .read()?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "raft snapshot base is missing"))?;
-    let base_last_log_id = bincode::deserialize::<StoredSnapshot>(&base_payload)
-        .map_err(io::Error::other)?
-        .last_log_id;
     let base_len = u64::try_from(base_payload.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "base length overflows u64"))?;
-    // Only the records the base does not already hold.
     let mut delta_bytes = Vec::new();
-    for (segment, _) in uncovered_delta_records(snapshot_path, base_last_log_id)? {
-        delta_bytes.extend_from_slice(&encode_delta_record(&segment)?);
+    for (segment, _) in records {
+        if segment.last_log_id <= upto {
+            delta_bytes.extend_from_slice(&encode_delta_record(&segment)?);
+        }
     }
     let mut blob = Vec::with_capacity(
         RAFT_SNAPSHOT_ENVELOPE_HEADER_LEN
@@ -1103,26 +1110,23 @@ const RAFT_DELTA_COMPACTION_COUNT: u64 = 512;
 impl MemStateMachine {
     fn persistent(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
-        let base = load_persisted_raft_snapshot(&path)?;
-        let segments =
-            uncovered_delta_records(&path, base.as_ref().and_then(|stored| stored.last_log_id))?;
+        let stored = SnapshotFiles::open(&path)?.read()?;
         // The state machine itself starts empty here: openraft's startup
         // reads this coverage through applied_state/get_current_snapshot and
         // installs the snapshot into us, then replays the log after it.
         let mut coverage = SnapshotCoverage::default();
         let mut covered = false;
-        if let Some(stored) = &base {
-            coverage.last_log_id = stored.last_log_id;
-            coverage.membership = stored.membership.clone();
+        if let Some((_, base, records)) = stored {
+            coverage.last_log_id = base.last_log_id;
+            coverage.membership = base.membership;
+            coverage.delta_count = records.len() as u64;
+            for (segment, record_bytes) in records {
+                coverage.last_log_id = segment.last_log_id;
+                coverage.membership = segment.membership;
+                coverage.delta_bytes += record_bytes;
+            }
             covered = true;
         }
-        for (segment, record_bytes) in &segments {
-            coverage.last_log_id = segment.last_log_id;
-            coverage.membership = segment.membership.clone();
-            coverage.delta_bytes += record_bytes;
-            covered = true;
-        }
-        coverage.delta_count = segments.len() as u64;
         Ok(Self {
             inner: Arc::new(RwLock::new(MemState {
                 snapshot: covered.then_some(coverage),
@@ -1344,9 +1348,8 @@ pub enum ClientBatchOutcome {
 }
 
 /// What a write gets when it left this node and no answer came back. It
-/// may still be committed: another leader finishes what a quorum holds. A
-/// repeated request id is answered from the record, a script is not run
-/// again.
+/// may still be committed: another leader finishes what a quorum holds. Only
+/// the one who asked knows whether doing it twice would hurt.
 const LEADER_CHANGED_BEFORE_ANSWERED: &str = "raft leader changed before the write was answered";
 
 /// The leader lease, `election_timeout_max` in the raft config: a leader
@@ -1503,7 +1506,7 @@ pub async fn read_run(
 pub async fn send_read_request(
     address: &str,
     reads: &[Request],
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> CacheResult<Vec<Frame>> {
     let _turn = READ_FORWARDS
         .acquire()
@@ -1514,7 +1517,7 @@ pub async fn send_read_request(
         address,
         NetworkRequest::Reads(reads.to_vec()),
         &option,
-        tls_connector,
+        peer_connector,
     )
     .await
     .map_err(|error| Error::server(format!("send read request: {error}")))?;
@@ -1530,14 +1533,14 @@ pub async fn send_read_request(
 pub async fn send_publish(
     address: &str,
     messages: Vec<(Bytes, Bytes)>,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> CacheResult<()> {
     let option = RPCOption::new(Duration::from_secs(1));
     match send_rpc(
         address,
         NetworkRequest::Publish(messages),
         &option,
-        tls_connector,
+        peer_connector,
     )
     .await
     {
@@ -1645,13 +1648,10 @@ pub async fn execute_client_request_with_id(
             RaftResponse::Noop => Err("raft write produced no response".to_string()),
         },
         Err(error) => {
-            if let Some(forward) = error.forward_to_leader() {
+            if error.forward_to_leader().is_some() {
                 // Sent. The leader that comes next finishes what a quorum
-                // holds, this node included if a snapshot reaches it, and
-                // answers a repeat of the request id from its record.
-                if let Some(node) = &forward.leader_node {
-                    return Ok(ClientRequestOutcome::Redirect(node.addr.clone()));
-                }
+                // holds, so the write may be done already. A redirect would
+                // say it is not: whoever follows one sends the write again.
                 return Err(LEADER_CHANGED_BEFORE_ANSWERED.to_string());
             }
             Err(format!("raft write failed: {error}"))
@@ -2119,15 +2119,8 @@ async fn commit_batch_items(
         let result =
             match result.map_err(|error| format!("raft batch response stream failed: {error}"))? {
                 Ok(result) => result,
-                Err(forward) => {
-                    // Sent: see `execute_client_request_with_id`.
-                    return Ok(ClientBatchOutcome::Redirect(
-                        forward
-                            .leader_node
-                            .map(|node| node.addr)
-                            .ok_or_else(|| LEADER_CHANGED_BEFORE_ANSWERED.to_string())?,
-                    ));
-                }
+                // Sent: see `execute_client_request_with_id`.
+                Err(_) => return Err(LEADER_CHANGED_BEFORE_ANSWERED.to_string()),
             };
         match result.response {
             RaftResponse::Applied(response) => responses.push(response),
@@ -2192,11 +2185,8 @@ pub async fn execute_transaction_request_with_id(
             RaftResponse::Noop => Err("transaction produced no response".to_string()),
         },
         Err(error) => {
-            if let Some(forward) = error.forward_to_leader() {
+            if error.forward_to_leader().is_some() {
                 // Sent: see `execute_client_request_with_id`.
-                if let Some(node) = &forward.leader_node {
-                    return Ok(ClientRequestOutcome::Redirect(node.addr.clone()));
-                }
                 return Err(LEADER_CHANGED_BEFORE_ANSWERED.to_string());
             }
             Err(format!("transaction failed: {error}"))
@@ -2315,7 +2305,7 @@ impl ScriptView {
             }
             self.touched
                 .insert(key.clone(), source.state.key_version(key));
-            self.state.take_key_from(&source.state, key);
+            self.state.borrow_key_from(&source.state, key);
         }
     }
 
@@ -2710,18 +2700,24 @@ impl RaftStateMachine<TypeConfig> for MemStateMachine {
         // Coverage metadata comes from memory; durable instances materialize
         // the blob from disk (base + deltas merged) only when someone asks.
         // Pathless instances keep their payload in memory.
-        let inner_guard = self.inner.read().await;
-        let (snapshot_path, coverage, data) = match &inner_guard.snapshot {
-            Some(coverage) => (
-                self.snapshot_path.clone(),
-                coverage.clone(),
-                inner_guard.snapshot_data.clone(),
-            ),
-            None => return Ok(None),
+        //
+        // The files are opened under the lock the coverage is read under,
+        // and read after it: the two belong together, and nobody waits for
+        // the disk.
+        let (coverage, files, data) = {
+            let inner = self.inner.read().await;
+            let Some(coverage) = inner.snapshot.clone() else {
+                return Ok(None);
+            };
+            let files = self
+                .snapshot_path
+                .as_deref()
+                .map(SnapshotFiles::open)
+                .transpose()?;
+            (coverage, files, inner.snapshot_data.clone())
         };
-        drop(inner_guard);
-        let data = match snapshot_path {
-            Some(snapshot_path) => build_snapshot_envelope(&snapshot_path)?,
+        let data = match files {
+            Some(files) => build_snapshot_envelope(files, coverage.last_log_id)?,
             None => data.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "raft snapshot payload is missing")
             })?,
@@ -2799,10 +2795,10 @@ impl RaftSnapshotBuilder<TypeConfig> for MemStateMachine {
 /// and written where a compaction commits it from. Files only; the live
 /// state is nowhere in it.
 fn fold_delta_records_into_base(snapshot_path: &Path) -> io::Result<SnapshotCoverage> {
-    let stored = load_persisted_raft_snapshot(snapshot_path)?
+    let (_, stored, segments) = SnapshotFiles::open(snapshot_path)?
+        .read()?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "raft snapshot base is missing"))?;
     let (mut state, _) = decode_raft_snapshot(&stored.data)?;
-    let segments = uncovered_delta_records(snapshot_path, stored.last_log_id)?;
     for (segment, _) in &segments {
         for operation in &segment.operations {
             state.advance_logical_time(operation.write_time());
@@ -2926,7 +2922,7 @@ impl MemStateMachine {
         }
         inner.last_full_build = Some(std::time::Instant::now());
         drop(inner);
-        sync_directory(snapshot_path)
+        sync_parent(snapshot_path)
     }
 
     /// A node's first snapshot, an in-memory instance's, or one made because
@@ -3211,6 +3207,8 @@ impl MemStateMachine {
             )?;
         }
         let mut inner = self.inner.write().await;
+        // The limit is this node's own and not in any snapshot.
+        state.set_max_memory(inner.state.max_memory_limit());
         inner.state = state;
         inner.last_applied = meta.last_log_id;
         inner.membership = meta.last_membership.clone();
@@ -3345,7 +3343,7 @@ impl Default for TcpNetworkControl {
 pub struct TcpNetworkFactory {
     source: NodeId,
     control: TcpNetworkControl,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 }
 
 #[derive(Clone)]
@@ -3354,19 +3352,19 @@ pub struct TcpNetwork {
     target: NodeId,
     address: String,
     control: TcpNetworkControl,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 }
 
 impl TcpNetworkFactory {
     fn new(
         source: NodeId,
         control: TcpNetworkControl,
-        tls_connector: Option<TlsConnector>,
+        peer_connector: Option<PeerConnector>,
     ) -> Self {
         Self {
             source,
             control,
-            tls_connector,
+            peer_connector,
         }
     }
 }
@@ -3380,7 +3378,7 @@ impl RaftNetworkFactory<TypeConfig> for TcpNetworkFactory {
             target,
             address: node.addr.clone(),
             control: self.control.clone(),
-            tls_connector: self.tls_connector.clone(),
+            peer_connector: self.peer_connector.clone(),
         }
     }
 }
@@ -3397,20 +3395,16 @@ impl TcpNetwork {
                 self.source, self.target
             ))));
         }
-        send_rpc(&self.address, request, option, self.tls_connector.clone()).await
+        send_rpc(&self.address, request, option, self.peer_connector.clone()).await
     }
 }
 
-trait AsyncNetworkStream: AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
-
-impl<T> AsyncNetworkStream for T where T: AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
-
-type NetworkStream = Pin<Box<dyn AsyncNetworkStream>>;
+type NetworkStream = PeerStream;
 
 async fn connect(
     address: &str,
     option: &RPCOption,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> Result<NetworkStream, RPCError<TypeConfig>> {
     let stream = timeout(option.soft_ttl(), TcpStream::connect(address))
         .await
@@ -3426,29 +3420,26 @@ async fn connect(
             "enable TCP_NODELAY on raft rpc connection: {error}"
         )))
     })?;
-    if let Some(connector) = tls_connector {
-        let socket_addr = address.parse::<std::net::SocketAddr>().map_err(|error| {
-            RPCError::Network(openraft::error::NetworkError::from_string(format!(
-                "TLS peer address is invalid: {error}"
+    let Some(connector) = peer_connector else {
+        return Ok(Box::pin(stream));
+    };
+    let socket_addr = address.parse::<std::net::SocketAddr>().map_err(|error| {
+        RPCError::Network(openraft::error::NetworkError::from_string(format!(
+            "raft peer address is invalid: {error}"
+        )))
+    })?;
+    timeout(option.soft_ttl(), connector.connect(socket_addr, stream))
+        .await
+        .map_err(|error| {
+            RPCError::Unreachable(Unreachable::from_string(format!(
+                "raft peer handshake timed out: {error}"
             )))
-        })?;
-        let server_name = rustls::pki_types::ServerName::IpAddress(socket_addr.ip().into());
-        let stream = timeout(option.soft_ttl(), connector.connect(server_name, stream))
-            .await
-            .map_err(|error| {
-                RPCError::Unreachable(Unreachable::from_string(format!(
-                    "TLS handshake timed out: {error}"
-                )))
-            })?
-            .map_err(|error| {
-                RPCError::Unreachable(Unreachable::from_string(format!(
-                    "TLS handshake failed: {error}"
-                )))
-            })?;
-        Ok(Box::pin(stream))
-    } else {
-        Ok(Box::pin(stream))
-    }
+        })?
+        .map_err(|error| {
+            RPCError::Unreachable(Unreachable::from_string(format!(
+                "raft peer handshake failed: {error}"
+            )))
+        })
 }
 
 /// Connections to peers that finished an exchange and wait for the next one.
@@ -3522,7 +3513,8 @@ enum Answered {
     /// the work and died before it could say so. Either nothing ran, or
     /// what ran was a raft rpc, which says the same thing twice, or a
     /// client request, which is answered again from its request id. So the
-    /// same bytes may go out once more on another connection.
+    /// same bytes may go out once more on another connection, unless they
+    /// are a script.
     Unanswered,
 }
 
@@ -3595,7 +3587,7 @@ async fn send_rpc(
     address: &str,
     request: NetworkRequest,
     option: &RPCOption,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> Result<NetworkResponse, RPCError<TypeConfig>> {
     let payload = bincode::serialize(&request).map_err(|error| {
         RPCError::Network(openraft::error::NetworkError::from_string(
@@ -3609,7 +3601,7 @@ async fn send_rpc(
             ),
         ));
     }
-    let tls = tls_connector.is_some();
+    let tls = peer_connector.is_some();
     let mut waiting = take_connection(address, tls);
     // A connection that waited here may have gone stale while it did, so
     // its request gets a second try on a new one. A connection opened for
@@ -3621,6 +3613,7 @@ async fn send_rpc(
         ))
     };
     let mut second_try = waiting.is_some();
+    let runs_once = matches!(request, NetworkRequest::Script(_));
     // Whether the request already left whole once. A second try that cannot
     // connect then says nothing about the first: the peer may have done the
     // work and died before it could answer, so the caller is told that, and
@@ -3629,7 +3622,7 @@ async fn send_rpc(
     loop {
         let mut stream = match waiting.take() {
             Some(waiting) => waiting,
-            None => match connect(address, option, tls_connector.clone()).await {
+            None => match connect(address, option, peer_connector.clone()).await {
                 Ok(stream) => stream,
                 Err(_) if left_whole => return Err(closed_without_an_answer()),
                 Err(error) => return Err(error),
@@ -3640,6 +3633,9 @@ async fn send_rpc(
                 keep_connection(address, tls, stream);
                 return Ok(response);
             }
+            // A script is known by no request id once it runs: sent again it
+            // would do its writes again.
+            Answered::Unanswered if runs_once => return Err(closed_without_an_answer()),
             Answered::Unanswered => left_whole = true,
             Answered::Unsent => {}
         }
@@ -3657,10 +3653,10 @@ async fn send_snapshot_rpc(
     data: Vec<u8>,
     cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
     option: &RPCOption,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> Result<NetworkResponse, StreamingError<TypeConfig>> {
     tokio::pin!(cancel);
-    let mut stream = connect(address, option, tls_connector)
+    let mut stream = connect(address, option, peer_connector)
         .await
         .map_err(StreamingError::from)?;
     let total_len = u64::try_from(data.len()).map_err(|_| {
@@ -3778,7 +3774,7 @@ pub async fn send_client_request_with_id(
     request_id: ClientRequestId,
     request: Request,
     option: &RPCOption,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> CacheResult<Frame> {
     let response = send_rpc(
         address,
@@ -3787,7 +3783,7 @@ pub async fn send_client_request_with_id(
             request,
         },
         option,
-        tls_connector,
+        peer_connector,
     )
     .await
     .map_err(|error| Error::server(format!("send client request: {error}")))?;
@@ -3821,7 +3817,7 @@ pub async fn send_transaction_request_with_id(
     requests: Vec<Request>,
     watch_expectations: Vec<(Bytes, Option<u64>)>,
     option: &RPCOption,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> CacheResult<Frame> {
     let response = send_rpc(
         address,
@@ -3831,7 +3827,7 @@ pub async fn send_transaction_request_with_id(
             watch_expectations,
         },
         option,
-        tls_connector,
+        peer_connector,
     )
     .await
     .map_err(|error| Error::server(format!("send transaction request: {error}")))?;
@@ -3848,14 +3844,14 @@ pub async fn send_transaction_request_with_id(
 pub async fn send_script_request(
     address: &str,
     plan: crate::lua::ScriptPlan,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> CacheResult<Frame> {
     let option = RPCOption::new(crate::lua::script_rpc_timeout(&plan));
     let response = send_rpc(
         address,
         NetworkRequest::Script(Box::new(plan)),
         &option,
-        tls_connector,
+        peer_connector,
     )
     .await
     .map_err(|error| Error::server(format!("send script request: {error}")))?;
@@ -3882,7 +3878,7 @@ pub async fn send_client_batch_request_with_ids(
     address: &str,
     items: Vec<(ClientRequestId, Request)>,
     option: &RPCOption,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> CacheResult<ClientBatchOutcome> {
     if !client_batch_fits(&items) {
         return Err(Error::protocol("client batch exceeds configured limits"));
@@ -3891,7 +3887,7 @@ pub async fn send_client_batch_request_with_ids(
         address,
         NetworkRequest::ClientBatch { items },
         option,
-        tls_connector,
+        peer_connector,
     )
     .await
     .map_err(|error| Error::server(format!("send client batch request: {error}")))?;
@@ -3962,7 +3958,7 @@ impl RaftNetworkV2<TypeConfig> for TcpNetwork {
         let target = self.target;
         let address = self.address.clone();
         let control = self.control.clone();
-        let tls_connector = self.tls_connector.clone();
+        let peer_connector = self.peer_connector.clone();
 
         Box::pin(async move {
             if control.is_blocked(source, target).await {
@@ -3971,7 +3967,7 @@ impl RaftNetworkV2<TypeConfig> for TcpNetwork {
                 ))));
             }
             let idle_timeout = STREAM_IDLE_TIMEOUT;
-            let stream = connect(&address, &option, tls_connector).await?;
+            let stream = connect(&address, &option, peer_connector).await?;
             let (reader, mut writer) = tokio::io::split(stream);
 
             // (prev, last] per sent request, consumed by the reader in send
@@ -4117,7 +4113,7 @@ impl RaftNetworkV2<TypeConfig> for TcpNetwork {
             data,
             cancel,
             &option,
-            self.tls_connector.clone(),
+            self.peer_connector.clone(),
         )
         .await?;
         match response {
@@ -4140,8 +4136,11 @@ pub async fn serve_raft_rpc(
     raft: RaftHandle,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> CacheResult<()> {
-    serve_raft_rpc_with_tls(listener, raft, shutdown, None).await
+    serve_raft_rpc_with_peers(listener, raft, shutdown, None).await
 }
+
+/// How long a peer has to say who it is.
+const PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a listener that could not accept waits before trying again.
 pub(crate) const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
@@ -4164,17 +4163,17 @@ pub(crate) fn accept_failure_passes(error: &io::Error) -> bool {
     )
 }
 
-pub async fn serve_raft_rpc_with_tls(
+pub async fn serve_raft_rpc_with_peers(
     listener: TcpListener,
     raft: RaftHandle,
     shutdown: tokio::sync::watch::Receiver<bool>,
-    tls_acceptor: Option<TlsAcceptor>,
+    peer_acceptor: Option<PeerAcceptor>,
 ) -> CacheResult<()> {
     let shutdown = Arc::new(shutdown);
     loop {
         tokio::select! {
             result = listener.accept() => {
-                let (stream, _) = match result {
+                let (stream, peer) = match result {
                     Ok(accepted) => accepted,
                     Err(error) if accept_failure_passes(&error) => {
                         tracing::warn!(%error, "accepting a raft connection failed, going on");
@@ -4192,15 +4191,19 @@ pub async fn serve_raft_rpc_with_tls(
                 }
                 let raft = raft.clone();
                 let shutdown = shutdown.clone();
-                let tls_acceptor = tls_acceptor.clone();
+                let peer_acceptor = peer_acceptor.clone();
                 tokio::spawn(async move {
-                    let result = match tls_acceptor {
-                        Some(acceptor) => match acceptor.accept(stream).await {
-                            Ok(stream) => handle_raft_rpc(stream, raft, shutdown).await,
-                            Err(error) => Err(Error::server(format!(
-                                "TLS Raft handshake failed: {error}"
-                            ))),
-                        },
+                    let result = match peer_acceptor {
+                        Some(acceptor) => {
+                            match timeout(PEER_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                                Ok(Ok(stream)) => handle_raft_rpc(stream, raft, shutdown).await,
+                                Ok(Err(error)) => {
+                                    tracing::warn!(%peer, %error, "a raft peer was turned away");
+                                    return;
+                                }
+                                Err(_) => Err(Error::server("raft peer handshake timed out")),
+                            }
+                        }
                         None => handle_raft_rpc(stream, raft, shutdown).await,
                     };
                     if let Err(error) = result {
@@ -4894,7 +4897,7 @@ async fn new_tcp_raft_inner(
     nodes: BTreeMap<NodeId, Node>,
     bootstrap: bool,
     control: TcpNetworkControl,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
     max_memory: Option<u64>,
     snapshot_policy: u64,
 ) -> Result<RaftHandle, openraft::error::Fatal<TypeConfig>> {
@@ -4904,7 +4907,7 @@ async fn new_tcp_raft_inner(
         nodes,
         bootstrap,
         control,
-        tls_connector,
+        peer_connector,
         max_memory,
         snapshot_policy,
     )
@@ -4919,7 +4922,7 @@ async fn new_tcp_raft_inner_with_metrics(
     nodes: BTreeMap<NodeId, Node>,
     bootstrap: bool,
     control: TcpNetworkControl,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
     max_memory: Option<u64>,
     snapshot_policy: u64,
 ) -> Result<(RaftHandle, Arc<LogStoreMetrics>), openraft::error::Fatal<TypeConfig>> {
@@ -4957,7 +4960,7 @@ async fn new_tcp_raft_inner_with_metrics(
     let raft = openraft::Raft::new(
         node_id,
         Arc::new(config),
-        TcpNetworkFactory::new(node_id, control, tls_connector),
+        TcpNetworkFactory::new(node_id, control, peer_connector),
         log_store,
         state_machine,
     )
@@ -5006,7 +5009,7 @@ pub async fn new_tcp_raft_for_server(
     data_dir: impl AsRef<Path>,
     nodes: BTreeMap<NodeId, Node>,
     bootstrap: bool,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
     max_memory: Option<u64>,
     snapshot_policy: u64,
 ) -> CacheResult<RaftHandle> {
@@ -5015,7 +5018,7 @@ pub async fn new_tcp_raft_for_server(
         data_dir,
         nodes,
         bootstrap,
-        tls_connector,
+        peer_connector,
         max_memory,
         snapshot_policy,
     )
@@ -5028,7 +5031,7 @@ pub async fn new_tcp_raft_for_server_with_metrics(
     data_dir: impl AsRef<Path>,
     nodes: BTreeMap<NodeId, Node>,
     bootstrap: bool,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
     max_memory: Option<u64>,
     snapshot_policy: u64,
 ) -> CacheResult<(RaftHandle, Arc<LogStoreMetrics>)> {
@@ -5039,7 +5042,7 @@ pub async fn new_tcp_raft_for_server_with_metrics(
             nodes,
             true,
             TcpNetworkControl::default(),
-            tls_connector,
+            peer_connector,
             max_memory,
             snapshot_policy,
         )
@@ -5052,7 +5055,7 @@ pub async fn new_tcp_raft_for_server_with_metrics(
             nodes,
             false,
             TcpNetworkControl::default(),
-            tls_connector,
+            peer_connector,
             max_memory,
             snapshot_policy,
         )
@@ -5428,7 +5431,7 @@ fn versions_frame(versions: Vec<(Bytes, Option<u64>)>) -> Frame {
 pub async fn watch_key_versions(
     raft: &RaftHandle,
     keys: Vec<Bytes>,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> CacheResult<Vec<(Bytes, Option<u64>)>> {
     let mut arguments = vec![Bytes::from_static(WATCH_VERSIONS_COMMAND)];
     arguments.extend(keys);
@@ -5444,7 +5447,7 @@ pub async fn watch_key_versions(
                 new_client_request_id(),
                 request,
                 &option,
-                tls_connector,
+                peer_connector,
             )
             .await?
         }
@@ -10534,6 +10537,236 @@ mod tests {
         restored.state().await
     }
 
+    /// What a follower holds that installs the snapshot `state_machine`
+    /// hands out now, and is then sent the log from there up to `head`.
+    async fn follower_caught_up(state_machine: &mut MemStateMachine, head: u64) -> Frame {
+        let snapshot = state_machine
+            .get_current_snapshot()
+            .await
+            .expect("snapshot should be readable")
+            .expect("snapshot should exist");
+        let from = snapshot
+            .meta
+            .last_log_id
+            .expect("snapshot covers something");
+        let mut follower = MemStateMachine::default();
+        follower
+            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await
+            .expect("snapshot should install");
+        for index in from.index + 1..=head {
+            apply_without_log(&follower, index, appended_operation(index)).await;
+        }
+        appended_so_far(follower.state().await)
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_holds_what_it_says_it_covers_and_nothing_more() {
+        let path = std::env::temp_dir().join(format!(
+            "alias-cache-raft-coverage-{}-{}",
+            std::process::id(),
+            unique_test_id()
+        ));
+        let mut state_machine =
+            MemStateMachine::persistent(&path).expect("state machine should open");
+        let everything = Frame::bulk_string("123456");
+        for index in 1..=6 {
+            apply_without_log(&state_machine, index, appended_operation(index)).await;
+            match index {
+                2 => drop(state_machine.build_full_snapshot().await.expect("base")),
+                4 => drop(
+                    state_machine
+                        .build_incremental_snapshot()
+                        .await
+                        .expect("delta"),
+                ),
+                _ => {}
+            }
+        }
+        // A build stopped between its two steps: the record is in the file,
+        // the coverage does not know of it yet.
+        append_delta_record(
+            &delta_file_path(&path),
+            &DeltaSegment {
+                version: RAFT_DELTA_FILE_VERSION,
+                last_log_id: Some(test_log_id(6)),
+                membership: StoredMembership::default(),
+                operations: vec![appended_operation(5), appended_operation(6)],
+            },
+        )
+        .expect("record should append");
+        assert_eq!(follower_caught_up(&mut state_machine, 6).await, everything);
+
+        // The files are taken together: a compaction that lands after they
+        // were opened changes nothing about what is read from them.
+        let files = SnapshotFiles::open(&path).expect("files should open");
+        state_machine
+            .compact_snapshot_files()
+            .await
+            .expect("compaction should fold the records");
+        let blob = build_snapshot_envelope(files, Some(test_log_id(4))).expect("envelope");
+        let (state, _) = decode_snapshot_blob(&blob).expect("envelope should decode");
+        assert_eq!(appended_so_far(state), Frame::bulk_string("1234"));
+        let _ = std::fs::remove_file(delta_file_path(&path));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn snapshots_taken_while_builds_run_never_apply_an_entry_twice() {
+        let path = std::env::temp_dir().join(format!(
+            "alias-cache-raft-coverage-race-{}-{}",
+            std::process::id(),
+            unique_test_id()
+        ));
+        let mut state_machine =
+            MemStateMachine::persistent(&path).expect("state machine should open");
+        apply_without_log(&state_machine, 1, appended_operation(1)).await;
+        state_machine
+            .build_full_snapshot()
+            .await
+            .expect("base should build");
+        const HEAD: u64 = 400;
+        let writer = state_machine.clone();
+        let building = tokio::spawn(async move {
+            for index in 2..=HEAD {
+                apply_without_log(&writer, index, appended_operation(index)).await;
+                if index % 4 == 0 {
+                    writer.build_incremental_snapshot().await.expect("delta");
+                }
+                if index % 100 == 0 {
+                    writer.compact_snapshot_files().await.expect("compaction");
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        let everything: String = (1..=HEAD).map(|index| index.to_string()).collect();
+        let everything = Frame::bulk_string(everything);
+        while !building.is_finished() {
+            assert_eq!(
+                follower_caught_up(&mut state_machine, HEAD).await,
+                everything
+            );
+        }
+        building.await.expect("builds should finish");
+        assert_eq!(
+            follower_caught_up(&mut state_machine, HEAD).await,
+            everything
+        );
+        let _ = std::fs::remove_file(delta_file_path(&path));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn an_installed_snapshot_leaves_the_memory_limit_alone() {
+        let mut leader = MemStateMachine::default();
+        apply_without_log(&leader, 1, appended_operation(1)).await;
+        let snapshot = leader.build_snapshot().await.expect("snapshot");
+        let mut node = MemStateMachine::default();
+        node.inner.write().await.state.set_max_memory(Some(64));
+        let taken = leader.get_current_snapshot().await.unwrap().unwrap();
+        node.install_snapshot(&snapshot.meta, taken.snapshot)
+            .await
+            .expect("snapshot should install");
+        assert_eq!(node.max_memory_limit().await, Some(64));
+    }
+
+    #[tokio::test]
+    async fn a_script_cannot_write_past_the_memory_limit() {
+        let root = std::env::temp_dir().join(format!(
+            "alias-cache-script-memory-{}-{}",
+            std::process::id(),
+            unique_test_id()
+        ));
+        let (raft, _) =
+            open_single_node_with_metrics(1, &root, "127.0.0.1:1".to_string(), Some(100), 10_000)
+                .await
+                .expect("node should start");
+        let set = |key: &'static str, len: usize| {
+            Request::Command(vec![
+                Bytes::from_static(b"SET"),
+                Bytes::from_static(key.as_bytes()),
+                Bytes::from(vec![b'x'; len]),
+            ])
+        };
+        execute_client_request(&raft, set("held", 60))
+            .await
+            .expect("the first write fits");
+        let mut view = ScriptView::open(&raft, current_time_millis())
+            .await
+            .expect("view should open");
+        // A key the view borrows is not counted twice.
+        view.load(&[Bytes::from_static(b"held")]).await;
+        view.load(&[Bytes::from_static(b"new")]).await;
+        view.execute(&set("new", 20))
+            .expect("there is room for this");
+        let refused = view.execute(&set("new", 60)).expect_err("and not for this");
+        assert!(matches!(refused, Frame::Error(message) if message.starts_with(b"OOM")));
+        raft.shutdown().await.expect("node should stop");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn the_raft_port_answers_only_peers_that_hold_the_secret() {
+        use crate::cluster_auth::ClusterSecret;
+        let root = std::env::temp_dir().join(format!(
+            "alias-cache-raft-port-{}-{}",
+            std::process::id(),
+            unique_test_id()
+        ));
+        let (raft, _) =
+            open_single_node_with_metrics(1, &root, "127.0.0.1:1".to_string(), None, 10_000)
+                .await
+                .expect("node should start");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let address = listener.local_addr().expect("address").to_string();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let secret =
+            |value: &'static str| Some(ClusterSecret::new(&Bytes::from_static(value.as_bytes())));
+        let serving = tokio::spawn(serve_raft_rpc_with_peers(
+            listener,
+            raft.clone(),
+            stopped,
+            PeerAcceptor::new(None, secret("secret")),
+        ));
+        let set = |key: &'static str, connector: Option<PeerConnector>| {
+            let address = address.clone();
+            async move {
+                send_client_request_with_id(
+                    &address,
+                    new_client_request_id(),
+                    Request::Command(vec![
+                        Bytes::from_static(b"SET"),
+                        Bytes::from_static(key.as_bytes()),
+                        Bytes::from_static(b"value"),
+                    ]),
+                    &RPCOption::new(Duration::from_millis(500)),
+                    connector,
+                )
+                .await
+            }
+        };
+        assert!(set("stranger", None).await.is_err());
+        assert!(
+            set("guess", PeerConnector::new(None, secret("guess")))
+                .await
+                .is_err()
+        );
+        let peer = set("peer", PeerConnector::new(None, secret("secret"))).await;
+        assert_eq!(peer.expect("a peer is served"), Frame::simple_string("OK"));
+
+        let held = raft
+            .with_state_machine(|state_machine| {
+                Box::pin(async move { state_machine.state().await.snapshot() })
+            })
+            .await
+            .expect("state should be readable");
+        assert_eq!(held.len(), 1, "only the peer's write ran: {held:?}");
+        stop.send(true).expect("listener should be told to stop");
+        serving.await.expect("listener task").expect("listener");
+        raft.shutdown().await.expect("node should stop");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn compaction_folds_the_records_into_the_base_from_the_files_alone() {
         let path = std::env::temp_dir().join(format!(
@@ -11326,7 +11559,8 @@ mod tests {
         bytes.truncate(bytes.len() - 8);
         std::fs::write(&deltas_path, &bytes).expect("delta file should write");
 
-        let segments = load_delta_records(&deltas_path).expect("scan should not fail");
+        let segments = read_delta_records(File::open(&deltas_path).expect("records should open"))
+            .expect("scan should not fail");
         assert_eq!(segments.len(), 2, "torn tail must not yield records");
         assert_eq!(
             segments[1].0.last_log_id.map(|log_id| log_id.index),
@@ -12033,6 +12267,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_script_that_left_whole_is_not_sent_twice() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let address = listener.local_addr().expect("address").to_string();
+        let pooled = TcpStream::connect(&address).await.expect("connection");
+        let (peer, _) = listener.accept().await.expect("peer should accept");
+        keep_connection(&address, false, Box::pin(pooled));
+        // The peer takes the script and closes. It would take another.
+        let taking = tokio::spawn(async move {
+            let mut peer = peer;
+            let first: Option<NetworkRequest> = read_network_message(&mut peer).await.unwrap();
+            assert!(matches!(first, Some(NetworkRequest::Script(_))));
+            drop(peer);
+            timeout(Duration::from_millis(300), listener.accept())
+                .await
+                .is_err()
+        });
+        let plan = crate::lua::ScriptPlan {
+            request_id: 1,
+            steps: Vec::new(),
+            multi: false,
+            proto: 2,
+            watch_expectations: Vec::new(),
+        };
+        send_script_request(&address, plan, None)
+            .await
+            .expect_err("nobody answered");
+        assert!(taking.await.unwrap(), "the script went out again");
+    }
+
+    #[tokio::test]
     async fn a_request_that_left_whole_is_never_said_to_be_refused() {
         // A peer that takes a request, answers nothing and is gone for good,
         // on a connection that waited in the pool.
@@ -12077,7 +12341,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_script_commit_that_left_and_got_no_answer_is_not_run_again() {
+    async fn a_write_that_left_and_got_no_answer_is_not_said_to_be_undone() {
         let root = std::env::temp_dir().join(format!(
             "alias-cache-script-commit-unanswered-{}-{}",
             std::process::id(),
@@ -12171,13 +12435,31 @@ mod tests {
             Bytes::from_static(b"from the script"),
         ]))
         .expect("the script's write should run on the view");
-        let commit = timeout(
-            Duration::from_secs(10),
-            commit_view(&rafts[0], &mut view, Vec::new()),
-        )
+        // Every way a write has into the log. By the time they fail node 1
+        // may know who leads now, and still must not send the client there:
+        // for all it knows the write is done.
+        let set = || {
+            Request::Command(vec![
+                Bytes::from_static(b"SET"),
+                Bytes::from_static(b"script-key"),
+                Bytes::from_static(b"from a client"),
+            ])
+        };
+        let batch = vec![(new_client_request_id(), set())];
+        let (commit, single, batch, transaction) = timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                commit_view(&rafts[0], &mut view, Vec::new()),
+                execute_client_request(&rafts[0], set()),
+                execute_client_batch_request_with_ids(&rafts[0], batch),
+                execute_transaction_request(&rafts[0], vec![set()]),
+            )
+        })
         .await
-        .expect("the commit should be answered")
-        .expect_err("a commit nobody answered is not a commit");
+        .expect("the writes should be answered");
+        let commit = commit.expect_err("a commit nobody answered is not a commit");
+        for outcome in [single.map(drop), batch.map(drop), transaction.map(drop)] {
+            assert_eq!(outcome, Err(LEADER_CHANGED_BEFORE_ANSWERED.to_string()));
+        }
         assert_eq!(commit, LEADER_CHANGED_BEFORE_ANSWERED);
 
         let leader = timeout(Duration::from_secs(8), async {

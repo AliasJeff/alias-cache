@@ -70,6 +70,8 @@ pub struct Config {
     pub bootstrap: bool,
     pub sentinel_master_name: String,
     pub password: Option<Bytes>,
+    /// What nodes prove to each other on the raft port that they know.
+    pub cluster_secret: Option<Bytes>,
     pub tls_cert_file: Option<PathBuf>,
     pub tls_key_file: Option<PathBuf>,
     pub tls_ca_file: Option<PathBuf>,
@@ -100,6 +102,7 @@ impl Default for Config {
             bootstrap: false,
             sentinel_master_name: "alias-cache".to_string(),
             password: None,
+            cluster_secret: None,
             tls_cert_file: None,
             tls_key_file: None,
             tls_ca_file: None,
@@ -136,6 +139,9 @@ impl Config {
         }
         if self.password.as_ref().is_some_and(Bytes::is_empty) {
             return Err(Error::invalid_config("password must not be empty"));
+        }
+        if self.cluster_secret.as_ref().is_some_and(Bytes::is_empty) {
+            return Err(Error::invalid_config("cluster_secret must not be empty"));
         }
         match (&self.tls_cert_file, &self.tls_key_file) {
             (Some(_), Some(_)) | (None, None) => {}
@@ -314,6 +320,21 @@ impl Config {
         }
     }
 
+    /// The secret peers have to know. A password that kept strangers off the
+    /// client port and not off the raft port would keep nobody out, so
+    /// without a secret of its own the cluster uses it, unless client
+    /// certificates already say who a peer is.
+    pub fn peer_secret(&self) -> Option<&Bytes> {
+        self.cluster_secret
+            .as_ref()
+            .or(self.password.as_ref().filter(|_| !self.tls_replication))
+    }
+
+    /// Whether anyone who can reach the raft port may give orders on it.
+    pub fn raft_port_is_open(&self) -> bool {
+        self.peer_secret().is_none() && !self.tls_replication && !self.raft_addr.ip().is_loopback()
+    }
+
     /// Effective memory limit: `None` when the configured limit is zero.
     pub fn max_memory_non_zero(&self) -> Option<u64> {
         (self.max_memory_bytes > 0).then_some(self.max_memory_bytes)
@@ -340,6 +361,33 @@ mod tests {
     #[test]
     fn default_config_is_valid() {
         assert!(Config::default().validate().is_ok());
+    }
+
+    #[test]
+    fn the_raft_port_is_guarded_by_whatever_there_is_to_guard_it_with() {
+        let exposed = Config {
+            raft_addr: "10.0.0.1:16379".parse().unwrap(),
+            ..Config::default()
+        };
+        assert!(exposed.raft_port_is_open());
+        assert!(!Config::default().raft_port_is_open(), "loopback only");
+
+        let password = exposed.with_password(Some(Bytes::from_static(b"password")));
+        assert_eq!(password.peer_secret(), password.password.as_ref());
+        assert!(!password.raft_port_is_open());
+
+        let certificates = Config {
+            tls_replication: true,
+            ..password.clone()
+        };
+        assert_eq!(certificates.peer_secret(), None);
+        assert!(!certificates.raft_port_is_open());
+
+        let secret = Config {
+            cluster_secret: Some(Bytes::from_static(b"secret")),
+            ..certificates
+        };
+        assert_eq!(secret.peer_secret(), secret.cluster_secret.as_ref());
     }
 
     #[test]

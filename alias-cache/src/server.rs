@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::tls::PeerConnector;
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tokio_rustls::TlsConnector;
 use tracing::{info, warn};
 
 use crate::config::Config;
@@ -20,7 +20,7 @@ use crate::raft::{
     new_tcp_raft_for_server_with_metrics, open_single_node_with_metrics, run_clock_observer,
     run_core_watchdog, run_expiration_worker, save_raft_snapshot,
     send_client_batch_request_with_ids, send_client_request_with_id,
-    send_transaction_request_with_id, serve_raft_rpc_with_tls, split_client_batch_requests,
+    send_transaction_request_with_id, serve_raft_rpc_with_peers, split_client_batch_requests,
     wait_for_any_leader, watch_cluster_place, watch_key_versions,
 };
 use crate::sentinel::{self, SentinelContext};
@@ -49,7 +49,7 @@ impl Server {
     /// enabled so it can win leadership after it catches up.
     async fn open_raft(
         &self,
-        tls_connector: Option<tokio_rustls::TlsConnector>,
+        peer_connector: Option<PeerConnector>,
     ) -> Result<(Arc<RaftHandle>, Arc<crate::raft::LogStoreMetrics>)> {
         let max_memory = self.config.max_memory_non_zero();
         if self.config.cluster_nodes.is_empty() {
@@ -68,7 +68,7 @@ impl Server {
             &self.config.data_dir,
             self.config.cluster_nodes.clone(),
             self.config.bootstrap,
-            tls_connector,
+            peer_connector,
             max_memory,
             self.config.snapshot_policy(),
         )
@@ -94,8 +94,8 @@ impl Server {
         self.config.ensure_data_dir()?;
         let tls_context = TlsContext::load(&self.config)?;
         let client_tls_acceptor = tls_context.client_acceptor();
-        let raft_tls_acceptor = tls_context.replication_acceptor();
-        let tls_connector = tls_context.replication_connector();
+        let raft_peer_acceptor = tls_context.peer_acceptor();
+        let peer_connector = tls_context.peer_connector();
         let listener = TcpListener::bind(self.config.client_addr)
             .await
             .map_err(|source| Error::io("bind client listener", source))?;
@@ -104,7 +104,7 @@ impl Server {
         let raft_listener = TcpListener::bind(self.config.raft_addr)
             .await
             .map_err(|source| Error::io("bind raft listener", source))?;
-        let (raft, log_store_metrics) = self.open_raft(tls_connector.clone()).await?;
+        let (raft, log_store_metrics) = self.open_raft(peer_connector.clone()).await?;
         // What the node cannot do without is started through `critical`:
         // when one of those tasks dies, `stopped` says so and the node goes
         // down with an error instead of serving on without it.
@@ -113,11 +113,11 @@ impl Server {
         let raft_shutdown = shutdown.as_ref().clone();
         let rpc_raft = raft.clone();
         critical.spawn_fallible("raft rpc listener", async move {
-            serve_raft_rpc_with_tls(
+            serve_raft_rpc_with_peers(
                 raft_listener,
                 (*rpc_raft).clone(),
                 raft_shutdown,
-                raft_tls_acceptor,
+                raft_peer_acceptor,
             )
             .await
         });
@@ -141,7 +141,6 @@ impl Server {
             self.config.max_memory_non_zero(),
         );
         stats.log_store_metrics = log_store_metrics;
-        let live_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         // What SHUTDOWN raises: the listener stops and the node goes down.
         let stop_server = Arc::new(tokio::sync::Notify::new());
         critical.spawn(
@@ -215,11 +214,9 @@ impl Server {
                     let sentinel_context = sentinel_context.clone();
                     let password = self.config.password.clone();
                     let tls_acceptor = client_tls_acceptor.clone();
-                    let tls_connector = tls_connector.clone();
+                    let peer_connector = peer_connector.clone();
                     let connection_stats = stats.clone();
                     let connection_committer = batch_committer.clone();
-                    let max_connections = self.config.max_connections as usize;
-                    let live_connections = Arc::clone(&live_connections);
                     let child_stop = Arc::clone(&stop_server);
                     let endpoints = stream
                         .peer_addr()
@@ -229,19 +226,16 @@ impl Server {
                     tokio::spawn(async move {
                         // Connection cap: a rejected peer gets the Redis
                         // error reply and an immediate close.
-                        if max_connections > 0
-                            && live_connections.load(std::sync::atomic::Ordering::SeqCst)
-                                >= max_connections
-                        {
-                            warn!(%peer, limit = max_connections, "rejecting client connection");
+                        let Some(_place) = connection_stats.admit_connection() else {
+                            let limit = connection_stats.max_connections;
+                            warn!(%peer, limit, "rejecting client connection");
                             let mut rejected = stream;
                             let _ = rejected
                                 .write_all(b"-ERR max number of clients reached\r\n")
                                 .await;
                             let _ = rejected.shutdown().await;
                             return;
-                        }
-                        live_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        };
                         let client = ClientState::new(endpoints, child_stop);
                         let result = match tls_acceptor {
                             Some(acceptor) => match acceptor.accept(stream).await {
@@ -253,9 +247,9 @@ impl Server {
                                         limits,
                                         sentinel_context,
                                         password,
-                                        tls_connector.clone(),
-                                        connection_stats.clone(),
-                                        connection_committer.clone(),
+                                        peer_connector.clone(),
+                                        connection_stats,
+                                        connection_committer,
                                         client,
                                     )
                                     .await
@@ -272,7 +266,7 @@ impl Server {
                                     limits,
                                     sentinel_context,
                                     password,
-                                    tls_connector.clone(),
+                                    peer_connector.clone(),
                                     connection_stats,
                                     connection_committer,
                                     client,
@@ -283,7 +277,6 @@ impl Server {
                         if let Err(error) = result {
                             warn!(%peer, %error, "client connection failed");
                         }
-                        live_connections.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                     });
                 }
                 _ = stop_server.notified() => {
@@ -435,7 +428,7 @@ async fn handle_raft_connection(
     limits: crate::protocol::ProtocolLimits,
     sentinel_context: SentinelContext,
     password: Option<Bytes>,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
     stats: crate::info::StatsContext,
     batch_committer: BatchCommitterHandle,
     client: ClientState,
@@ -497,6 +490,7 @@ async fn handle_raft_connection(
                         parsed.truncate(index + 1);
                         true
                     });
+                stats.count_requests(parsed.len());
                 // An unauthenticated connection always takes the ordered
                 // path: that is where the NOAUTH gate lives. So does a
                 // RESP2 subscriber: every command of theirs is checked there
@@ -559,7 +553,7 @@ async fn handle_raft_connection(
                                     &raft,
                                     batch,
                                     &batch_committer,
-                                    tls_connector.clone(),
+                                    peer_connector.clone(),
                                 )
                                 .await
                                 {
@@ -576,7 +570,7 @@ async fn handle_raft_connection(
                                 let response = execute_client_command_with_tls(
                                     &raft,
                                     request,
-                                    tls_connector.clone(),
+                                    peer_connector.clone(),
                                 )
                                 .await;
                                 buffer_response(&mut stream, &mut output, &response, resp_version)
@@ -588,7 +582,7 @@ async fn handle_raft_connection(
                                         &raft,
                                         live.as_ref(),
                                         run,
-                                        tls_connector.clone(),
+                                        peer_connector.clone(),
                                     )
                                         .await?;
                                 for response in replies {
@@ -617,7 +611,7 @@ async fn handle_raft_connection(
                             transaction.is_some(),
                             resp_version,
                             password.is_none() || authenticated,
-                            tls_connector.clone(),
+                            peer_connector.clone(),
                         )
                         .await
                         {
@@ -633,7 +627,7 @@ async fn handle_raft_connection(
                                     &mut resp_version,
                                     &mut authenticated,
                                     password.as_deref(),
-                                    tls_connector.clone(),
+                                    peer_connector.clone(),
                                 )
                                 .await,
                             ),
@@ -724,7 +718,7 @@ async fn pubsub_step(
     in_multi: bool,
     resp_version: RespVersion,
     authenticated: bool,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> PubSubStep {
     let crate::protocol::Request::Command(arguments) = request;
     let Some(command) = arguments.first() else {
@@ -755,7 +749,7 @@ async fn pubsub_step(
     if in_multi || !authenticated || !crate::pubsub::is_command(command) {
         return PubSubStep::Pass;
     }
-    match crate::pubsub::execute(raft, &client.pubsub, subscriber, request, tls_connector).await {
+    match crate::pubsub::execute(raft, &client.pubsub, subscriber, request, peer_connector).await {
         Some(crate::pubsub::Outcome::Reply(frame)) => PubSubStep::Answered(frame),
         Some(crate::pubsub::Outcome::Confirmations(frames)) => {
             subscriber.queue(frames);
@@ -1839,7 +1833,7 @@ async fn local_command(
     resp_version: &mut RespVersion,
     authenticated: &mut bool,
     configured_password: Option<&[u8]>,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> Option<Frame> {
     if let Some(response) = connection_command(
         request,
@@ -1857,7 +1851,7 @@ async fn local_command(
         &client.pubsub,
         &client.record.subscriber,
         request,
-        tls_connector,
+        peer_connector,
     )
     .await
     {
@@ -1945,7 +1939,7 @@ async fn handle_transaction_command(
     resp_version: &mut RespVersion,
     authenticated: &mut bool,
     configured_password: Option<&[u8]>,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> Frame {
     let crate::protocol::Request::Command(arguments) = &request;
     let command = arguments.first().map(|argument| argument.as_ref());
@@ -1988,7 +1982,7 @@ async fn handle_transaction_command(
             resp_version,
             authenticated,
             configured_password,
-            tls_connector.clone(),
+            peer_connector.clone(),
         )
         .await
     {
@@ -2054,7 +2048,7 @@ async fn handle_transaction_command(
                 resp_version,
                 authenticated,
                 configured_password,
-                tls_connector,
+                peer_connector,
             )
             .await;
         }
@@ -2078,7 +2072,7 @@ async fn handle_transaction_command(
                 raft,
                 requests,
                 expectations,
-                tls_connector.clone(),
+                peer_connector.clone(),
             )
             .await
             {
@@ -2101,7 +2095,7 @@ async fn handle_transaction_command(
                 resp_version,
                 authenticated,
                 configured_password,
-                tls_connector.clone(),
+                peer_connector.clone(),
             )
             .await
             .unwrap_or_else(|| {
@@ -2162,7 +2156,7 @@ async fn handle_transaction_command(
         return Frame::simple_string("OK");
     }
     if command.is_some_and(is_script_command) {
-        return script_command(raft, stats, tls_connector, request.clone(), resp_version).await;
+        return script_command(raft, stats, peer_connector, request.clone(), resp_version).await;
     }
     if command.is_some_and(|command| command.eq_ignore_ascii_case(b"WATCH")) {
         if arguments.len() < 2 {
@@ -2172,7 +2166,7 @@ async fn handle_transaction_command(
             return Frame::error("ERR WATCH inside MULTI is not allowed");
         }
         let keys: Vec<Bytes> = arguments[1..].to_vec();
-        return match watch_key_versions(raft, keys, tls_connector).await {
+        return match watch_key_versions(raft, keys, peer_connector).await {
             Ok(versions) => {
                 for (key, version) in versions {
                     watched.insert(key, version);
@@ -2182,7 +2176,7 @@ async fn handle_transaction_command(
             Err(error) => crate::protocol::error_frame(error),
         };
     }
-    execute_client_command_with_tls(raft, request, tls_connector).await
+    execute_client_command_with_tls(raft, request, peer_connector).await
 }
 
 /// An EXEC with a script in the queue. Redis runs the queue in order, so
@@ -2199,7 +2193,7 @@ async fn exec_with_scripts(
     resp_version: &mut RespVersion,
     authenticated: &mut bool,
     configured_password: Option<&[u8]>,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> Frame {
     let (mut steps, mut locals) = (Vec::with_capacity(queued.len()), Vec::new());
     for (position, queued) in queued.into_iter().enumerate() {
@@ -2233,7 +2227,7 @@ async fn exec_with_scripts(
         },
         watch_expectations: expectations.into_iter().collect(),
     };
-    let mut replies = match run_script_plan(raft, stats, tls_connector.clone(), plan).await {
+    let mut replies = match run_script_plan(raft, stats, peer_connector.clone(), plan).await {
         Frame::Array(replies) => replies,
         frame => return frame,
     };
@@ -2249,7 +2243,7 @@ async fn exec_with_scripts(
             resp_version,
             authenticated,
             configured_password,
-            tls_connector.clone(),
+            peer_connector.clone(),
         )
         .await
         .unwrap_or_else(|| {
@@ -2268,7 +2262,7 @@ async fn exec_with_scripts(
 async fn script_command(
     raft: &RaftHandle,
     stats: &crate::info::StatsContext,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
     request: crate::protocol::Request,
     resp_version: &RespVersion,
 ) -> Frame {
@@ -2291,19 +2285,19 @@ async fn script_command(
         },
         watch_expectations: Vec::new(),
     };
-    run_script_plan(raft, stats, tls_connector.clone(), plan).await
+    run_script_plan(raft, stats, peer_connector.clone(), plan).await
 }
 
 async fn run_script_plan(
     raft: &RaftHandle,
     stats: &crate::info::StatsContext,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
     plan: crate::lua::ScriptPlan,
 ) -> Frame {
     match crate::lua::run(raft, Some(stats), plan.clone()).await {
         Ok(crate::lua::ScriptOutcome::Applied(frame)) => frame,
         Ok(crate::lua::ScriptOutcome::Redirect(address)) => {
-            match crate::raft::send_script_request(&address, plan, tls_connector).await {
+            match crate::raft::send_script_request(&address, plan, peer_connector).await {
                 Ok(frame) => frame,
                 Err(error) => crate::protocol::error_frame(error),
             }
@@ -2316,7 +2310,7 @@ async fn execute_transaction_with_tls(
     raft: &RaftHandle,
     requests: Vec<crate::protocol::Request>,
     watch_expectations: Vec<(Bytes, Option<u64>)>,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> Frame {
     let request_id = new_client_request_id();
     match execute_transaction_request_with_id(
@@ -2336,7 +2330,7 @@ async fn execute_transaction_with_tls(
             requests,
             watch_expectations,
             &openraft::network::RPCOption::new(std::time::Duration::from_secs(1)),
-            tls_connector,
+            peer_connector,
         )
         .await
         {
@@ -2364,9 +2358,9 @@ async fn execute_read_run_with_tls(
     raft: &RaftHandle,
     live: Option<&crate::raft::LiveState>,
     reads: Vec<crate::protocol::Request>,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> Result<Vec<Frame>> {
-    let mut frames = execute_read_run_once(raft, live, &reads, tls_connector.clone()).await?;
+    let mut frames = execute_read_run_once(raft, live, &reads, peer_connector.clone()).await?;
     for (request, frame) in reads.into_iter().zip(&mut frames) {
         if !matches!(frame, Frame::NullArray) {
             continue;
@@ -2376,7 +2370,7 @@ async fn execute_read_run_with_tls(
             continue;
         };
         *frame =
-            wait_for_stream_entries(raft, request, &keys, block_ms, tls_connector.clone()).await;
+            wait_for_stream_entries(raft, request, &keys, block_ms, peer_connector.clone()).await;
     }
     Ok(frames)
 }
@@ -2388,7 +2382,7 @@ async fn execute_read_run_with_tls(
 async fn pin_xread_tails(
     raft: &RaftHandle,
     mut arguments: Vec<bytes::Bytes>,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> Vec<bytes::Bytes> {
     let Some(streams_at) = arguments
         .iter()
@@ -2412,7 +2406,7 @@ async fn pin_xread_tails(
                 bytes::Bytes::from_static(b"COUNT"),
                 bytes::Bytes::from_static(b"1"),
             ]),
-            tls_connector.clone(),
+            peer_connector.clone(),
         )
         .await;
         arguments[cursor_at] = match newest {
@@ -2441,11 +2435,11 @@ async fn wait_for_stream_entries(
     request: crate::protocol::Request,
     keys: &[bytes::Bytes],
     block_ms: u64,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> Frame {
     let request = match request {
         crate::protocol::Request::Command(arguments) => crate::protocol::Request::Command(
-            pin_xread_tails(raft, arguments, tls_connector.clone()).await,
+            pin_xread_tails(raft, arguments, peer_connector.clone()).await,
         ),
     };
     let deadline =
@@ -2458,7 +2452,7 @@ async fn wait_for_stream_entries(
                 let _ = receiver.changed().await;
             }
         }
-        match execute_client_command_with_tls(raft, request.clone(), tls_connector.clone()).await {
+        match execute_client_command_with_tls(raft, request.clone(), peer_connector.clone()).await {
             Frame::NullArray => {}
             response => break response,
         }
@@ -2493,7 +2487,7 @@ async fn execute_read_run_once(
     raft: &RaftHandle,
     live: Option<&crate::raft::LiveState>,
     reads: &[crate::protocol::Request],
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> Result<Vec<Frame>> {
     let failed = |message: String| vec![crate::protocol::error_frame(message); reads.len()];
     let frames = match crate::raft::read_run(raft, live, reads).await {
@@ -2502,7 +2496,7 @@ async fn execute_read_run_once(
             let Some(address) = message.strip_prefix("MOVED ") else {
                 return Ok(failed(message));
             };
-            match crate::raft::send_read_request(address, reads, tls_connector).await {
+            match crate::raft::send_read_request(address, reads, peer_connector).await {
                 Ok(frames) => frames,
                 Err(error) => failed(error.to_string()),
             }
@@ -2514,7 +2508,7 @@ async fn execute_read_run_once(
 async fn execute_client_command_with_tls(
     raft: &RaftHandle,
     request: crate::protocol::Request,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> Frame {
     let request_id = new_client_request_id();
     match execute_client_request_with_id(raft, request_id, request.clone()).await {
@@ -2525,7 +2519,7 @@ async fn execute_client_command_with_tls(
                 request_id,
                 request,
                 &openraft::network::RPCOption::new(std::time::Duration::from_secs(1)),
-                tls_connector,
+                peer_connector,
             )
             .await
             {
@@ -2541,7 +2535,7 @@ async fn execute_client_batch_with_tls(
     raft: &RaftHandle,
     requests: Vec<Request>,
     batch_committer: &BatchCommitterHandle,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> Vec<Frame> {
     let mut responses = Vec::with_capacity(requests.len());
     for chunk in split_client_batch_requests(requests) {
@@ -2552,7 +2546,7 @@ async fn execute_client_batch_with_tls(
         if !client_batch_fits(&items) {
             for (_, request) in items {
                 responses.push(
-                    execute_client_command_with_tls(raft, request, tls_connector.clone()).await,
+                    execute_client_command_with_tls(raft, request, peer_connector.clone()).await,
                 );
             }
             continue;
@@ -2562,7 +2556,7 @@ async fn execute_client_batch_with_tls(
                 raft,
                 items,
                 batch_committer,
-                tls_connector.clone(),
+                peer_connector.clone(),
             )
             .await,
         );
@@ -2574,7 +2568,7 @@ async fn execute_client_batch_chunk_with_tls(
     raft: &RaftHandle,
     items: Vec<(crate::state_machine::ClientRequestId, Request)>,
     batch_committer: &BatchCommitterHandle,
-    tls_connector: Option<TlsConnector>,
+    peer_connector: Option<PeerConnector>,
 ) -> Vec<Frame> {
     let request_count = items.len();
     let option = openraft::network::RPCOption::new(std::time::Duration::from_secs(1));
@@ -2589,7 +2583,7 @@ async fn execute_client_batch_chunk_with_tls(
             ),
         ),
         Ok(ClientBatchOutcome::Redirect(address)) => {
-            match send_client_batch_request_with_ids(&address, items, &option, tls_connector).await
+            match send_client_batch_request_with_ids(&address, items, &option, peer_connector).await
             {
                 Ok(ClientBatchOutcome::Applied(responses)) if responses.len() == request_count => {
                     responses

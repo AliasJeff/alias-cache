@@ -220,9 +220,17 @@ impl ScalableBloom {
     /// assume bitmaps laid out as 64-bit words, so that is required;
     /// the recorded byte count is not (RedisBloom counts struct
     /// overhead into it).
-    pub(super) fn from_dump_header(data: &[u8]) -> BloomResult<Self> {
+    ///
+    /// The header is a client's word for how large the filter is and how
+    /// much work a lookup does, so it may ask for no more than BF.RESERVE
+    /// hands out: at most the hashes its error rate takes, and at most twice
+    /// the bits (RedisBloom can round them up to a power of two). Nothing is
+    /// allocated before `admit` has agreed to the size of all of it.
+    pub(super) fn from_dump_header(
+        data: &[u8],
+        admit: impl FnOnce(u64) -> bool,
+    ) -> BloomResult<Option<Self>> {
         const LINK: usize = 53;
-        let bad = |_| BLOOM_BAD_DUMP;
         if data.len() < 20 {
             return Err(BLOOM_BAD_DUMP);
         }
@@ -238,6 +246,7 @@ impl ScalableBloom {
         layers
             .try_reserve_exact(layer_count)
             .map_err(|_| BLOOM_BAD_DUMP)?;
+        let mut total = 0_u64;
         for link in data[20..].chunks_exact(LINK) {
             let read_u64 =
                 |at: usize| u64::from_ne_bytes(link[at..at + 8].try_into().expect("eight bytes"));
@@ -257,17 +266,15 @@ impl ScalableBloom {
                 || error >= 1.0
                 || !bits_per_item.is_finite()
                 || bits_per_item <= 0.0
+                || capacity > MAX_BLOOM_CAPACITY
+                || hashes > bloom_shape(error).1
+                || bits / 8 > BloomLayer::shape_bytes(capacity, error).saturating_mul(2)
             {
                 return Err(BLOOM_BAD_DUMP);
             }
-            let bytes = usize::try_from(bits / 8).map_err(bad)?;
-            let mut bitmap = Vec::new();
-            bitmap
-                .try_reserve_exact(bytes)
-                .map_err(|_| BLOOM_BAD_DUMP)?;
-            bitmap.resize(bytes, 0);
+            total = total.saturating_add(bits / 8);
             layers.push(BloomLayer {
-                bitmap,
+                bitmap: Vec::new(),
                 capacity,
                 size,
                 error,
@@ -277,12 +284,23 @@ impl ScalableBloom {
                 hash: BloomHash::Murmur,
             });
         }
-        Ok(Self {
+        if !admit(total) {
+            return Ok(None);
+        }
+        for layer in &mut layers {
+            let bytes = usize::try_from(layer.bits / 8).map_err(|_| BLOOM_BAD_DUMP)?;
+            layer
+                .bitmap
+                .try_reserve_exact(bytes)
+                .map_err(|_| BLOOM_BAD_DUMP)?;
+            layer.bitmap.resize(bytes, 0);
+        }
+        Ok(Some(Self {
             layers,
             items,
             growth,
             non_scaling: options & 8 != 0,
-        })
+        }))
     }
 
     /// One BF.SCANDUMP step: the header for iterator 0, then up to
